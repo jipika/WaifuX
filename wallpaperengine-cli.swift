@@ -1509,14 +1509,15 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
               var nextId = 1;
               var scheduled = false;
               var nextDue = 0;
+              var paused = !!window.__waifuxPagePaused;
               function schedule() {
-                if (scheduled || !pending.size) return;
+                if (paused || scheduled || !pending.size) return;
                 scheduled = true;
                 nativeRequest(pump);
               }
               function pump(timestamp) {
                 scheduled = false;
-                if (!pending.size) return;
+                if (paused || !pending.size) return;
                 if (timestamp + 0.5 < nextDue) { schedule(); return; }
                 nextDue = timestamp - nextDue > interval ? timestamp + interval : nextDue + interval;
                 var callbacks = Array.from(pending.entries());
@@ -1530,6 +1531,15 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
                 }
                 schedule();
               }
+              window.__waifuxSetAnimationPaused = function(flag) {
+                var next = !!flag;
+                if (paused === next) return;
+                paused = next;
+                if (!paused) {
+                  nextDue = 0;
+                  schedule();
+                }
+              };
               window.requestAnimationFrame = function(callback) {
                 if (typeof callback !== 'function') throw new TypeError('Callback must be a function');
                 var id = nextId++;
@@ -2346,23 +2356,16 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         forMainFrameOnly: false
     )
 
-    /// documentStart 注入：包装 AudioContext / webkitAudioContext，把 ctx.destination 路由到一个
-    /// master GainNode；同时维护 window.__waifuxAudioMuted / __waifuxAudioVolume 状态，
-    /// 暴露 window.__waifuxSetAudio({muted?, volume?}) 供 native 通过 evaluateJavaScript 调用。
-    /// 静音也走这里——有效输出 = muted ? 0 : volume。绕开 WKWebView 私有 SPI _setPageMuted
-    /// （KVC 不兼容 setter=_setPageMuted: 的命名约定，setValue:forKey: 会抛 NSUnknownKeyException）。
+    /// documentStart 注入：包装 AudioContext / webkitAudioContext（路由到 master GainNode）
+    /// 与 HTMLMediaElement / window.Audio（追踪含游离 `new Audio()` 在内的全部媒体元素）。
+    /// 静音时对纯音频元素（HTMLAudioElement）直接拦截原生 `play()` 并暂停已播实例，
+    /// 避免仅靠 `_setPageMuted:` 消音时 `com.apple.WebKit.GPU` 仍拉起 CoreAudio 输出流与
+    /// `coreaudiod` 音频占用断言；带 `loop` 的背景音轨记下播放意图，解除静音后恢复。
+    /// `<video>` 仍允许静音播放以保画面；离线烘焙阶段放行，不干扰烘焙采音/静默管线。
     private static let audioWrapperScript = WKUserScript(
         source: """
         (function() {
             'use strict';
-            var ACtor = window.AudioContext || window.webkitAudioContext;
-            if (!ACtor) return;
-            try {
-                if (!window.__waifuxOriginalAudioContext) {
-                    window.__waifuxOriginalAudioContext = ACtor;
-                }
-            } catch (_) {}
-
             if (typeof window.__waifuxAudioVolume !== 'number') {
                 window.__waifuxAudioVolume = 1.0;
             }
@@ -2370,17 +2373,194 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
                 // 新文档先关闭音频总闸门，直到宿主显式同步；与 ScreenState 默认值一致。
                 window.__waifuxAudioMuted = true;
             }
+            if (typeof window.__waifuxPagePaused !== 'boolean') {
+                window.__waifuxPagePaused = false;
+            }
+
             var wrappedRefs = [];
+            var pausedAudioContexts = new WeakSet();
             var hostMutedElements = new WeakMap();
+            var trackedMedia = [];
+            var trackedMediaSet = new WeakSet();
+            var deferredLoopAudio = new WeakSet();
+            var unloadedLoopAudio = new WeakMap();
+            var hasNativePlayed = new WeakSet();
+            var origMediaPlay = HTMLMediaElement && HTMLMediaElement.prototype
+                ? HTMLMediaElement.prototype.play : null;
+            var origMediaPause = HTMLMediaElement && HTMLMediaElement.prototype
+                ? HTMLMediaElement.prototype.pause : null;
+
+            function isOfflineBake() {
+                return !!(window.__wxBakeSilentMediaInstalled
+                    || (window.__wxBakeAudio && window.__wxBakeAudio.isOfflineBake));
+            }
 
             function effectiveVolume() {
-                if (window.__wxBakeAudio && window.__wxBakeAudio.isOfflineBake) {
+                if (isOfflineBake()) {
                     return 0;
                 }
                 return window.__waifuxAudioMuted ? 0 : window.__waifuxAudioVolume;
             }
 
-            function applyAudio() {
+            function isPureAudioElement(el) {
+                if (!el) return false;
+                if (typeof HTMLAudioElement === 'function' && el instanceof HTMLAudioElement) {
+                    return true;
+                }
+                return !!(el.tagName && String(el.tagName).toUpperCase() === 'AUDIO');
+            }
+
+            function trackMedia(el) {
+                if (!el || trackedMediaSet.has(el)) return;
+                trackedMediaSet.add(el);
+                if (typeof WeakRef === 'function') {
+                    trackedMedia.push(new WeakRef(el));
+                }
+            }
+
+            function allTrackedMedia() {
+                var out = [];
+                var seen = new Set();
+                try {
+                    document.querySelectorAll('video,audio').forEach(function(e) {
+                        trackMedia(e);
+                        if (!seen.has(e)) {
+                            seen.add(e);
+                            out.push(e);
+                        }
+                    });
+                } catch (_) {}
+                var alive = [];
+                for (var i = 0; i < trackedMedia.length; i++) {
+                    var ref = trackedMedia[i];
+                    var el = ref && typeof ref.deref === 'function' ? ref.deref() : null;
+                    if (el) {
+                        alive.push(ref);
+                        if (!seen.has(el)) {
+                            seen.add(el);
+                            out.push(el);
+                        }
+                    }
+                }
+                trackedMedia = alive;
+                return out;
+            }
+
+            function pauseElementQuietly(el) {
+                try {
+                    if (origMediaPause) {
+                        origMediaPause.call(el);
+                    } else if (typeof el.pause === 'function') {
+                        el.pause();
+                    }
+                } catch (_) {}
+            }
+
+            function canSafelyUnloadAudioSrc(el) {
+                if (!el || el.srcObject) return false;
+                try {
+                    if (el.querySelector && el.querySelector('source')) return false;
+                } catch (_) {}
+                return true;
+            }
+
+            function releaseAudioPipelineIfLoaded(el, preserveForLoopResume) {
+                if (!canSafelyUnloadAudioSrc(el)) return;
+                var hasLoaded = false;
+                var src = '';
+                try {
+                    src = el.getAttribute('src') || el.currentSrc || '';
+                    hasLoaded = el.readyState > 0 || !!src;
+                } catch (_) {}
+                if (!hasLoaded) return;
+                if (preserveForLoopResume) {
+                    if (!src) return;
+                    if (!unloadedLoopAudio.has(el)) {
+                        var t = 0;
+                        try { t = Number.isFinite(el.currentTime) ? el.currentTime : 0; } catch (_) {}
+                        unloadedLoopAudio.set(el, { src: src, time: t });
+                    }
+                }
+                try {
+                    el.removeAttribute('src');
+                    el.load();
+                    hasNativePlayed.delete(el);
+                } catch (_) {}
+            }
+
+            function restoreLoopAudioIfUnloaded(el) {
+                var saved = unloadedLoopAudio.get(el);
+                if (!saved) return;
+                unloadedLoopAudio.delete(el);
+                try {
+                    if (!el.getAttribute('src') && saved.src) {
+                        el.setAttribute('src', saved.src);
+                        if (saved.time > 0) {
+                            var targetTime = saved.time;
+                            el.addEventListener('loadedmetadata', function() {
+                                try {
+                                    if (Number.isFinite(el.duration) && targetTime < el.duration) {
+                                        el.currentTime = targetTime;
+                                    }
+                                } catch (_) {}
+                            }, { once: true });
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            function applyMediaElementPolicy(e) {
+                if (!e || isOfflineBake()) return;
+                try {
+                    if (window.__waifuxAudioMuted) {
+                        if (!hostMutedElements.has(e)) hostMutedElements.set(e, e.muted);
+                        if (!e.muted || e.volume !== 0) {
+                            e.muted = true;
+                            e.volume = 0;
+                        }
+                        if (isPureAudioElement(e)) {
+                            var wasPlaying = !e.paused;
+                            if (wasPlaying) {
+                                if (e.loop) deferredLoopAudio.add(e);
+                                pauseElementQuietly(e);
+                            }
+                            // 仅 pause() 不会让 WebKit.GPU 释放 CoreAudio 输出流；
+                            // 仅对实际进过原生 play() 的音轨执行卸载，避免误清尚未设 loop 的预加载 Audio。
+                            if (hasNativePlayed.has(e)) {
+                                if (!e.loop && !e.isConnected) {
+                                    releaseAudioPipelineIfLoaded(e, false);
+                                } else if (e.loop && (wasPlaying || deferredLoopAudio.has(e))) {
+                                    releaseAudioPipelineIfLoaded(e, true);
+                                }
+                            }
+                        }
+                    } else {
+                        if (hostMutedElements.has(e)) {
+                            e.muted = hostMutedElements.get(e);
+                            hostMutedElements.delete(e);
+                        }
+                        var v = window.__waifuxAudioVolume;
+                        if (e.volume !== v) e.volume = v;
+                        if (isPureAudioElement(e) && deferredLoopAudio.has(e)) {
+                            deferredLoopAudio.delete(e);
+                            restoreLoopAudioIfUnloaded(e);
+                            if (e.paused && e.loop && !window.__waifuxPagePaused && origMediaPlay) {
+                                hasNativePlayed.add(e);
+                                var p = origMediaPlay.call(e);
+                                if (p && typeof p.catch === 'function') p.catch(function() {});
+                            }
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            // 页面自己的静音按钮只控制页面偏好，不得覆盖宿主音频总闸门。
+            // 每次换装、重建音轨、暂停恢复都重新落到同一份宿主状态。
+            function enforceAudio() {
+                var media = allTrackedMedia();
+                for (var m = 0; m < media.length; m++) {
+                    applyMediaElementPolicy(media[m]);
+                }
                 var v = effectiveVolume();
                 for (var i = 0; i < wrappedRefs.length; i++) {
                     try {
@@ -2388,58 +2568,115 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
                         if (g && g.gain) g.gain.value = v;
                     } catch (_) {}
                 }
-                try {
-                    document.querySelectorAll('video,audio').forEach(function(e) {
-                        e.volume = v;
-                    });
-                } catch (_) {}
             }
 
-            function wrapContext(ctx) {
-                try {
-                    var origDest = ctx.destination;
-                    var gain = ctx.createGain();
-                    gain.connect(origDest);
-                    gain.gain.value = effectiveVolume();
-                    Object.defineProperty(ctx, '__waifuxGain', {
-                        value: gain, writable: false, configurable: false
-                    });
-                    Object.defineProperty(ctx, '__waifuxOrigDestination', {
-                        value: origDest, writable: false, configurable: false
-                    });
-                    Object.defineProperty(ctx, 'destination', {
-                        get: function() { return gain; },
-                        configurable: true
-                    });
-                    wrappedRefs.push(ctx);
-                } catch (e) {
-                    try { console.warn('[waifux] wrap AudioContext failed:', e); } catch (_) {}
-                }
-            }
-
-            function makeWrapped(Original) {
-                var Wrapped = function() {
-                    var inst;
-                    switch (arguments.length) {
-                        case 0: inst = new Original(); break;
-                        case 1: inst = new Original(arguments[0]); break;
-                        default: inst = new (Function.prototype.bind.apply(
-                            Original, [null].concat(Array.prototype.slice.call(arguments))
-                        ))();
+            if (origMediaPlay && !window.__waifuxMediaPatched) {
+                window.__waifuxMediaPatched = true;
+                HTMLMediaElement.prototype.play = function() {
+                    trackMedia(this);
+                    if (!isOfflineBake()) {
+                        if (isPureAudioElement(this)) {
+                            if (window.__waifuxAudioMuted) {
+                                // 循环 BGM 保留恢复意图；点击语音/一次性音效直接拦截，不拉起 CoreAudio。
+                                if (this.loop) deferredLoopAudio.add(this);
+                                try {
+                                    if (!hostMutedElements.has(this)) hostMutedElements.set(this, this.muted);
+                                    this.muted = true;
+                                    this.volume = 0;
+                                    if (!this.paused) pauseElementQuietly(this);
+                                } catch (_) {}
+                                return Promise.resolve();
+                            }
+                            deferredLoopAudio.delete(this);
+                            restoreLoopAudioIfUnloaded(this);
+                        }
+                        applyMediaElementPolicy(this);
                     }
-                    wrapContext(inst);
-                    return inst;
+                    if (isPureAudioElement(this)) hasNativePlayed.add(this);
+                    return origMediaPlay.apply(this, arguments);
                 };
-                Wrapped.prototype = Original.prototype;
-                try { Object.setPrototypeOf(Wrapped, Original); } catch (_) {}
-                return Wrapped;
+                if (origMediaPause) {
+                    HTMLMediaElement.prototype.pause = function() {
+                        deferredLoopAudio.delete(this);
+                        restoreLoopAudioIfUnloaded(this);
+                        return origMediaPause.apply(this, arguments);
+                    };
+                }
+                if (typeof window.Audio === 'function') {
+                    var OrigAudio = window.Audio;
+                    var WrappedAudio = function() {
+                        var inst = arguments.length > 0 ? new OrigAudio(arguments[0]) : new OrigAudio();
+                        trackMedia(inst);
+                        applyMediaElementPolicy(inst);
+                        return inst;
+                    };
+                    WrappedAudio.prototype = OrigAudio.prototype;
+                    try { Object.setPrototypeOf(WrappedAudio, OrigAudio); } catch (_) {}
+                    window.Audio = WrappedAudio;
+                }
+                document.addEventListener('play', function(ev) {
+                    var el = ev && ev.target;
+                    if (!el) return;
+                    trackMedia(el);
+                    if (isPureAudioElement(el)) hasNativePlayed.add(el);
+                    applyMediaElementPolicy(el);
+                }, true);
             }
 
-            if (window.AudioContext) {
-                window.AudioContext = makeWrapped(window.AudioContext);
-            }
-            if (window.webkitAudioContext) {
-                window.webkitAudioContext = makeWrapped(window.webkitAudioContext);
+            var ACtor = window.AudioContext || window.webkitAudioContext;
+            if (ACtor) {
+                try {
+                    if (!window.__waifuxOriginalAudioContext) {
+                        window.__waifuxOriginalAudioContext = ACtor;
+                    }
+                } catch (_) {}
+
+                function wrapContext(ctx) {
+                    try {
+                        var origDest = ctx.destination;
+                        var gain = ctx.createGain();
+                        gain.connect(origDest);
+                        gain.gain.value = effectiveVolume();
+                        Object.defineProperty(ctx, '__waifuxGain', {
+                            value: gain, writable: false, configurable: false
+                        });
+                        Object.defineProperty(ctx, '__waifuxOrigDestination', {
+                            value: origDest, writable: false, configurable: false
+                        });
+                        Object.defineProperty(ctx, 'destination', {
+                            get: function() { return gain; },
+                            configurable: true
+                        });
+                        wrappedRefs.push(ctx);
+                    } catch (e) {
+                        try { console.warn('[waifux] wrap AudioContext failed:', e); } catch (_) {}
+                    }
+                }
+
+                function makeWrapped(Original) {
+                    var Wrapped = function() {
+                        var inst;
+                        switch (arguments.length) {
+                            case 0: inst = new Original(); break;
+                            case 1: inst = new Original(arguments[0]); break;
+                            default: inst = new (Function.prototype.bind.apply(
+                                Original, [null].concat(Array.prototype.slice.call(arguments))
+                            ))();
+                        }
+                        wrapContext(inst);
+                        return inst;
+                    };
+                    Wrapped.prototype = Original.prototype;
+                    try { Object.setPrototypeOf(Wrapped, Original); } catch (_) {}
+                    return Wrapped;
+                }
+
+                if (window.AudioContext) {
+                    window.AudioContext = makeWrapped(window.AudioContext);
+                }
+                if (window.webkitAudioContext) {
+                    window.webkitAudioContext = makeWrapped(window.webkitAudioContext);
+                }
             }
 
             window.__waifuxSetAudio = function(opts) {
@@ -2450,36 +2687,64 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
                 if (typeof opts.volume === 'number') {
                     window.__waifuxAudioVolume = Math.max(0, Math.min(1, opts.volume));
                 }
-                applyAudio();
+                enforceAudio();
             };
-            // 页面自己的静音按钮只控制页面偏好，不得覆盖宿主音频总闸门。
-            // 每次换装、重建音轨、暂停恢复都重新落到同一份宿主状态。
-            function enforceAudio() {
-                try {
-                    document.querySelectorAll('video,audio').forEach(function(e) {
-                        if (window.__waifuxAudioMuted) {
-                            if (!hostMutedElements.has(e)) hostMutedElements.set(e, e.muted);
-                            if (!e.muted || e.volume !== 0) {
-                                e.muted = true;
-                                e.volume = 0;
-                            }
-                        } else {
-                            if (hostMutedElements.has(e)) {
-                                e.muted = hostMutedElements.get(e);
-                                hostMutedElements.delete(e);
-                            }
-                            var v = window.__waifuxAudioVolume;
-                            if (e.volume !== v) e.volume = v;
-                        }
-                    });
-                } catch (_) {}
-                for (var i = 0; i < wrappedRefs.length; i++) {
+            window.__waifuxPauseAllMedia = function() {
+                window.__waifuxPagePaused = true;
+                var media = allTrackedMedia();
+                for (var i = 0; i < media.length; i++) {
+                    var el = media[i];
+                    if (isPureAudioElement(el) && el.loop && !el.paused) {
+                        deferredLoopAudio.add(el);
+                    }
+                    pauseElementQuietly(el);
+                }
+                for (var j = 0; j < wrappedRefs.length; j++) {
                     try {
-                        var g = wrappedRefs[i].__waifuxGain;
-                        if (g && g.gain) g.gain.value = effectiveVolume();
+                        var ctx = wrappedRefs[j];
+                        if (ctx && ctx.state === 'running' && typeof ctx.suspend === 'function') {
+                            pausedAudioContexts.add(ctx);
+                            var sp = ctx.suspend();
+                            if (sp && typeof sp.catch === 'function') sp.catch(function() {});
+                        }
                     } catch (_) {}
                 }
-            }
+            };
+            window.__waifuxResumeAllMedia = function() {
+                window.__waifuxPagePaused = false;
+                var media = allTrackedMedia();
+                for (var i = 0; i < media.length; i++) {
+                    var el = media[i];
+                    if (isPureAudioElement(el)) {
+                        if (!window.__waifuxAudioMuted && deferredLoopAudio.has(el) && el.paused && el.loop && origMediaPlay) {
+                            deferredLoopAudio.delete(el);
+                            restoreLoopAudioIfUnloaded(el);
+                            hasNativePlayed.add(el);
+                            var p = origMediaPlay.call(el);
+                            if (p && typeof p.catch === 'function') p.catch(function() {});
+                        }
+                    } else if (el.paused) {
+                        try {
+                            var vp = el.play();
+                            if (vp && typeof vp.catch === 'function') vp.catch(function() {});
+                        } catch (_) {}
+                    }
+                }
+                for (var j = 0; j < wrappedRefs.length; j++) {
+                    try {
+                        var ctx = wrappedRefs[j];
+                        if (ctx && pausedAudioContexts.has(ctx)) {
+                            pausedAudioContexts.delete(ctx);
+                            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                                var rp = ctx.resume();
+                                if (rp && typeof rp.catch === 'function') rp.catch(function() {});
+                            }
+                        }
+                    } catch (_) {}
+                }
+                enforceAudio();
+            };
+
             if (typeof MutationObserver === 'function') {
                 var audioObserver = new MutationObserver(enforceAudio);
                 function observeAudio() {
@@ -3452,11 +3717,35 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         screenStates[screen]?.pauseGeneration &+= 1
         applyAudioControl(for: screen)
         state.webView?.evaluateJavaScript("""
-            document.querySelectorAll('video, audio').forEach(m => m.pause());
+            window.__waifuxPagePaused = true;
+            if (window.__waifuxSetAnimationPaused) {
+                window.__waifuxSetAnimationPaused(true);
+            }
+            if (window.__waifuxPauseAllMedia) {
+                window.__waifuxPauseAllMedia();
+            } else {
+                document.querySelectorAll('video, audio').forEach(m => m.pause());
+            }
             document.querySelectorAll('*').forEach(el => {
                 const st = window.getComputedStyle(el);
                 if (st.animationName !== 'none') el.style.animationPlayState = 'paused';
             });
+            try {
+                if (typeof document.getAnimations === 'function') {
+                    window.__waifuxPausedWebAnimations = [];
+                    document.getAnimations().forEach(anim => {
+                        if (anim.playState === 'running') {
+                            anim.pause();
+                            window.__waifuxPausedWebAnimations.push(anim);
+                        }
+                    });
+                }
+            } catch (_) {}
+            try {
+                if (window.wallpaperPropertyListener && typeof window.wallpaperPropertyListener.setPaused === 'function') {
+                    window.wallpaperPropertyListener.setPaused(true);
+                }
+            } catch (_) {}
         """) { _, _ in }
         // 保持在当前 WebView 的最后一帧。暂停时叠加 NSImageView 再隐藏
         // WebView 会多出一层不同生命周期的内容，换人/恢复时可能把旧帧
@@ -3474,10 +3763,31 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         // 与首次加载保持一致：WebGL 壁纸在 desktop 层内必须前置才会持续合成。
         state.window?.orderFront(nil)
         state.webView?.evaluateJavaScript("""
-            document.querySelectorAll('video, audio').forEach(m => { if(m.paused) m.play().catch(()=>{}); });
+            window.__waifuxPagePaused = false;
+            if (window.__waifuxSetAnimationPaused) {
+                window.__waifuxSetAnimationPaused(false);
+            }
+            if (window.__waifuxResumeAllMedia) {
+                window.__waifuxResumeAllMedia();
+            } else {
+                document.querySelectorAll('video, audio').forEach(m => { if(m.paused) m.play().catch(()=>{}); });
+            }
             document.querySelectorAll('*').forEach(el => {
                 if (el.style.animationPlayState === 'paused') el.style.animationPlayState = 'running';
             });
+            try {
+                if (Array.isArray(window.__waifuxPausedWebAnimations)) {
+                    window.__waifuxPausedWebAnimations.forEach(anim => {
+                        try { if (anim.playState === 'paused') anim.play(); } catch (_) {}
+                    });
+                    window.__waifuxPausedWebAnimations = [];
+                }
+            } catch (_) {}
+            try {
+                if (window.wallpaperPropertyListener && typeof window.wallpaperPropertyListener.setPaused === 'function') {
+                    window.wallpaperPropertyListener.setPaused(false);
+                }
+            } catch (_) {}
             window.dispatchEvent(new Event('resize'));
         """) { _, _ in }
         if state.isOffscreen != true {

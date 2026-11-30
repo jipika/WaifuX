@@ -392,6 +392,7 @@ targets:
       - path: Components/PerformanceModifiers.swift
       - path: Components/LiquidGlassAudioVisualizer.swift
       - path: Components/LiquidGlassClockView.swift
+      - path: Components/LiquidGlassShortcutHUDView.swift
       - path: Components/LoopingVideoBackgroundView.swift
       - path: Metal/FrameInterpolationMetalInterpolator.swift
       - path: Metal/LiquidGlassMetalRenderer.swift
@@ -406,6 +407,7 @@ targets:
       - path: Models/DownloadTask.swift
       - path: Models/DynamicWallpaperItem.swift
       - path: Models/FavoriteSource.swift
+      - path: Models/GlobalShortcutModels.swift
       - path: Models/HeroPalette.swift
       - path: Models/KonachanModels.swift
       - path: Models/LibraryFolder.swift
@@ -450,6 +452,8 @@ targets:
       - path: Services/FolderLockService.swift
       - path: Services/FourKWallpapersParser.swift
       - path: Services/FourKWallpapersService.swift
+      - path: Services/GlobalShortcutManager.swift
+      - path: Services/GlobalShortcutSettingsStore.swift
       - path: Services/GlobalWallpaperSyncCoordinator.swift
       - path: Services/HTMLParser.swift
       - path: Services/ImportService.swift
@@ -485,6 +489,7 @@ targets:
       - path: Services/SceneWallpaperDesignService.swift
       - path: Services/SceneWallpaperPropertiesService.swift
       - path: Services/ScreenSaverService.swift
+      - path: Services/ShortcutHUDController.swift
       - path: Services/SleepPreventer.swift
       - path: Services/StaticImageWallpaperOverlayManager.swift
       - path: Services/StaticWallpaperApplyService.swift

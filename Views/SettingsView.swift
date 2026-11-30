@@ -64,6 +64,7 @@ private final class DragHandleView: NSView {
 // MARK: - 设置标签
 private enum SettingsTab: String, CaseIterable, Identifiable {
     case general
+    case shortcuts
     case modules
     case download
     case wallhaven
@@ -71,6 +72,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case pixiv
     case konachan
     case bangumi
+    case iconStudio
     case scheduler
     case sync
     case about
@@ -80,6 +82,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .general: return t("general")
+        case .shortcuts: return t("settings.shortcuts")
         case .modules: return t("settings.modules")
         case .download: return t("download")
         case .wallhaven: return t("wallhaven")
@@ -87,6 +90,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .pixiv: return "Pixiv"
         case .konachan: return "Konachan"
         case .bangumi: return "Bangumi"
+        case .iconStudio: return t("settings.iconStudio")
         case .scheduler: return t("scheduler")
         case .sync: return t("cloudSync")
         case .about: return t("about")
@@ -96,6 +100,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "gearshape"
+        case .shortcuts: return "keyboard"
         case .modules: return "square.grid.2x2"
         case .download: return "arrow.down.circle"
         case .wallhaven: return "w.circle"
@@ -103,6 +108,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .pixiv: return "p.circle"
         case .konachan: return "k.circle"
         case .bangumi: return "person.crop.circle"
+        case .iconStudio: return "app.dashed"
         case .scheduler: return "clock.arrow.circlepath"
         case .sync: return "icloud"
         case .about: return "info.circle"
@@ -192,6 +198,8 @@ struct SettingsView: View {
                     switch selectedTab {
                     case .general:
                         GeneralSettingsTab(viewModel: viewModel)
+                    case .shortcuts:
+                        ShortcutsSettingsTab()
                     case .modules:
                         ModulesSettingsTab(viewModel: viewModel)
                     case .download:
@@ -206,6 +214,8 @@ struct SettingsView: View {
                         KonachanSettingsTab()
                     case .bangumi:
                         BangumiAccountSyncView()
+                    case .iconStudio:
+                        IconStudioSettingsTab()
                     case .scheduler:
                         SchedulerSettingsTab(viewModel: viewModel)
                     case .sync:
@@ -221,15 +231,24 @@ struct SettingsView: View {
         .id(localization.currentLanguage)
         .environment(\.locale, Locale(identifier: localization.currentLanguage.rawValue))
         .onAppear {
-            let key = "settings.openSchedulerOnNextAppearance"
-            if WaifuXPreferences.shared.bool(forKey: key) {
-                WaifuXPreferences.shared.removeObject(forKey: key)
+            let schedulerKey = "settings.openSchedulerOnNextAppearance"
+            if WaifuXPreferences.shared.bool(forKey: schedulerKey) {
+                WaifuXPreferences.shared.removeObject(forKey: schedulerKey)
                 selectedTab = .scheduler
+            }
+            let iconStudioKey = "settings.openIconStudioOnNextAppearance"
+            if WaifuXPreferences.shared.bool(forKey: iconStudioKey) {
+                WaifuXPreferences.shared.removeObject(forKey: iconStudioKey)
+                selectedTab = .iconStudio
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSchedulerSettings)) { _ in
             WaifuXPreferences.shared.removeObject(forKey: "settings.openSchedulerOnNextAppearance")
             selectedTab = .scheduler
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openIconStudioSettings)) { _ in
+            WaifuXPreferences.shared.removeObject(forKey: "settings.openIconStudioOnNextAppearance")
+            selectedTab = .iconStudio
         }
     }
 
@@ -237,6 +256,7 @@ struct SettingsView: View {
     private static func settingsGuideAnchor(for tab: SettingsTab) -> GuideAnchorID? {
         switch tab {
         case .general: return .settingsTabGeneral
+        case .shortcuts: return nil
         case .modules: return .settingsTabModules
         case .download: return .settingsTabDownload
         case .wallhaven: return .settingsTabWallhaven
@@ -244,6 +264,7 @@ struct SettingsView: View {
         case .pixiv: return .settingsTabPixiv
         case .konachan: return .settingsTabKonachan
         case .bangumi: return nil
+        case .iconStudio: return nil
         case .scheduler: return .settingsTabScheduler
         case .sync: return nil // 侧栏 filter 隐藏了 sync 项，无锚点可埋
         case .about: return .settingsTabAbout
@@ -253,24 +274,28 @@ struct SettingsView: View {
     // MARK: 左侧导航栏
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(SettingsTab.allCases.filter { $0 != .sync }, id: \.self) { tab in
-                let item = SidebarItem(
-                    tab: tab,
-                    isSelected: selectedTab == tab,
-                    action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            selectedTab = tab
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(SettingsTab.allCases.filter { $0 != .sync }, id: \.self) { tab in
+                        let item = SidebarItem(
+                            tab: tab,
+                            isSelected: selectedTab == tab,
+                            action: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    selectedTab = tab
+                                }
+                            }
+                        )
+                        if let anchor = Self.settingsGuideAnchor(for: tab) {
+                            item.guideAnchor(anchor)
+                        } else {
+                            item
                         }
                     }
-                )
-                if let anchor = Self.settingsGuideAnchor(for: tab) {
-                    item.guideAnchor(anchor)
-                } else {
-                    item
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             // 底部「功能导览」：手动重播分类总览（不写完成状态，不受版本节流）
             Button {
@@ -338,9 +363,17 @@ private struct ModulesSettingsTab: View {
                 MacSettingsRow(
                     title: t("settings.modules.anime"),
                     subtitle: t("settings.modules.anime.subtitle"),
-                    showDivider: false
+                    showDivider: true
                 ) {
                     MacToggle(isOn: $viewModel.animeModuleEnabled)
+                }
+
+                MacSettingsRow(
+                    title: t("settings.modules.iconStudio"),
+                    subtitle: t("settings.modules.iconStudio.subtitle"),
+                    showDivider: false
+                ) {
+                    MacToggle(isOn: $viewModel.iconStudioModuleEnabled)
                 }
             }
 

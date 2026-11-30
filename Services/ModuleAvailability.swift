@@ -17,10 +17,11 @@ import Foundation
 final class ModuleAvailability {
     static let shared = ModuleAvailability()
 
-    /// 启动时定值，整个会话不变。运行时门控只读这三个值。
+    /// 启动时定值，整个会话不变。运行时门控只读这些值。
     private(set) var wallpaperEnabled: Bool = true
     private(set) var mediaEnabled: Bool = true
     private(set) var animeEnabled: Bool = true
+    private(set) var iconStudioEnabled: Bool = false
 
     private init() {}
 
@@ -31,6 +32,7 @@ final class ModuleAvailability {
         wallpaperEnabled = defaults.object(forKey: "module_wallpaper_enabled") as? Bool ?? true
         mediaEnabled = defaults.object(forKey: "module_media_enabled") as? Bool ?? true
         animeEnabled = defaults.object(forKey: "module_anime_enabled") as? Bool ?? true
+        iconStudioEnabled = defaults.object(forKey: "module_icon_studio_enabled") as? Bool ?? false
     }
 
     /// 判断某个 MainTab 是否在当前会话启用。home/myMedia 永远启用。
@@ -40,6 +42,7 @@ final class ModuleAvailability {
         case .wallpaperExplore: return wallpaperEnabled
         case .mediaExplore: return mediaEnabled
         case .animeExplore: return animeEnabled
+        case .iconStudio: return iconStudioEnabled
         }
     }
 }

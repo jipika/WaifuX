@@ -65,9 +65,11 @@ enum CloudSyncSettingsRegistry {
             .init(key: "module_wallpaper_enabled", category: .general, valueType: .bool),
             .init(key: "module_media_enabled", category: .general, valueType: .bool),
             .init(key: "module_anime_enabled", category: .general, valueType: .bool),
+            .init(key: "module_icon_studio_enabled", category: .general, valueType: .bool),
             .init(key: "show_all_workshop_content", category: .general, valueType: .bool),
             .init(key: "dynamic_lock_screen_enabled", category: .general, valueType: .bool),
             .init(key: "system_wallpaper_sync_enabled", category: .general, valueType: .bool),
+            .init(key: "global_shortcuts_config_v1", category: .general, valueType: .data),
         ]
     }
 

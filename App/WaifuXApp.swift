@@ -771,6 +771,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         CloudSyncConfiguration.shared.reloadFromPreferences()
         ArcBackgroundSettings.shared.reloadFromPreferences()
         LiquidGlassClockSettings.shared.reloadFromPreferences()
+        GlobalShortcutSettingsStore.shared.reloadFromPreferences()
         WallpaperLibraryService.shared.restoreSavedData()
         MediaLibraryService.shared.restoreSavedData()
         LibraryFolderStore.shared.restoreSavedData()

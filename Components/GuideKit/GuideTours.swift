@@ -20,6 +20,8 @@ enum GuideTours {
             return media
         case .animeExplore:
             return anime
+        case .iconStudio:
+            return nil
         case .myMedia:
             return library
         }

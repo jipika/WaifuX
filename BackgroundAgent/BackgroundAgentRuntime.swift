@@ -169,6 +169,7 @@ final class BackgroundAgentRuntime {
             CloudSyncService.shared.restoreSavedState()
             ArcBackgroundSettings.shared.reloadFromPreferences()
             LiquidGlassClockSettings.shared.reloadFromPreferences()
+            GlobalShortcutSettingsStore.shared.reloadFromPreferences()
             WallpaperLibraryService.shared.restoreSavedData()
             MediaLibraryService.shared.restoreSavedData()
             LibraryFolderStore.shared.restoreSavedData()
@@ -203,6 +204,7 @@ final class BackgroundAgentRuntime {
             WaifuXUIActions.handler = { [weak self] action in self?.openUI(action) }
             if !BackgroundRuntimeRole.isIsolatedTest {
                 StatusBarController.shared.configure(showWindow: { WaifuXUIActions.perform(.main) }, releaseMemory: { WaifuXUIActions.perform(.releaseMemory) }, quit: { Task { await BackgroundAgentRuntime.shared.requestApplicationQuit() } })
+                GlobalShortcutManager.shared.start()
                 // The old keeper runs the UI binary. Retire it before taking ownership.
                 WallpaperExtensionKeeper.syncLaunchAgentWithEnabledFlag(false)
                 ExternalDisplayConnectionCoordinator.shared.start()
@@ -309,6 +311,7 @@ final class BackgroundAgentRuntime {
     func unsubscribe(_ id: ObjectIdentifier) {
         observers.removeValue(forKey: id)
         if observers.isEmpty {
+            GlobalShortcutManager.shared.clearAllRecordingSuspensions()
             DSHHarnessBridge.shared.stopAvailabilityMonitor()
             if applicationQuitRequested && !stopAllStarted {
                 Task { await stopAll() }
@@ -788,6 +791,18 @@ final class BackgroundAgentRuntime {
             return [:]
         case "scheduler.triggerNextWallpaperNow":
             try WallpaperSchedulerService.shared.triggerNextWallpaperNow(for: try a.string("screenID"))
+            return [:]
+        case "scheduler.triggerPreviousWallpaperNow":
+            _ = try WallpaperSchedulerService.shared.triggerPreviousWallpaperNow(for: try a.string("screenID"))
+            return [:]
+        case "shortcuts.setSuspended":
+            GlobalShortcutManager.shared.setRecordingSuspended(
+                a.bool("suspended"),
+                sessionID: a.optionalString("sessionID") ?? "default"
+            )
+            return [:]
+        case "overlay.shortcutHUDPreview":
+            ShortcutHUDController.shared.showPreview()
             return [:]
         case "scheduler.triggerNextGlobalWallpaperNow":
             WallpaperSchedulerService.shared.triggerNextGlobalWallpaperNow()
@@ -1431,6 +1446,10 @@ final class BackgroundAgentRuntime {
             LiquidGlassClockSettings.shared.reloadFromPreferences()
             LiquidGlassClockOverlayManager.shared.refreshAll()
         }
+        if key == nil || key == GlobalShortcutSettingsStore.preferencesKey {
+            GlobalShortcutSettingsStore.shared.reloadFromPreferences()
+            GlobalShortcutManager.shared.syncRegistrations()
+        }
         if key == nil || key == "grain_texture_enabled" || key == "arc_grain_intensity" {
             ArcBackgroundSettings.shared.reloadFromPreferences()
             StaticWallpaperGrainManager.shared.updateOverlay()
@@ -1498,6 +1517,8 @@ final class BackgroundAgentRuntime {
         SystemAudioCaptureService.shared.stopAllForProcessTermination()
         WallsflowWebFetcher.shared.prepareForProcessTermination()
         StaticWallpaperApplyService.prepareForProcessTermination()
+        GlobalShortcutManager.shared.stop()
+        ShortcutHUDController.shared.prepareForProcessTermination()
         LiquidGlassClockOverlayManager.shared.prepareForProcessTermination()
         StaticImageWallpaperOverlayManager.shared.prepareForProcessTermination()
         exitingChildren = BackgroundChildProcessCleanup.snapshot()

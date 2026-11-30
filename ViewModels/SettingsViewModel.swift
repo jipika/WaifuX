@@ -384,6 +384,9 @@ class SettingsViewModel: ObservableObject {
     @Published var animeModuleEnabled: Bool = true {
         didSet { guard !isReloadingImportedSettings else { return }; WaifuXPreferences.shared.set(animeModuleEnabled, forKey: "module_anime_enabled") }
     }
+    @Published var iconStudioModuleEnabled: Bool = false {
+        didSet { guard !isReloadingImportedSettings else { return }; WaifuXPreferences.shared.set(iconStudioModuleEnabled, forKey: "module_icon_studio_enabled") }
+    }
 
     @Published var proxyEnabled = false {
         didSet {
@@ -654,10 +657,11 @@ class SettingsViewModel: ObservableObject {
             // 壁纸扩展守护默认开启（未设值时 true）
             wallpaperExtensionKeeperEnabled = defaults.object(forKey: WallpaperExtensionKeeper.launchAgentDefaultsKey) as? Bool ?? true
 
-            // 功能模块开关恢复（默认 true）
+            // 功能模块开关恢复（壁纸/媒体/动漫默认 true，图标工坊默认 false）
             wallpaperModuleEnabled = defaults.object(forKey: "module_wallpaper_enabled") as? Bool ?? true
             mediaModuleEnabled = defaults.object(forKey: "module_media_enabled") as? Bool ?? true
             animeModuleEnabled = defaults.object(forKey: "module_anime_enabled") as? Bool ?? true
+            iconStudioModuleEnabled = defaults.object(forKey: "module_icon_studio_enabled") as? Bool ?? false
 
             proxyEnabled = defaults.bool(forKey: "proxy_enabled")
             proxyHost = defaults.string(forKey: "proxy_host") ?? ""
@@ -728,6 +732,7 @@ class SettingsViewModel: ObservableObject {
         wallpaperModuleEnabled != ModuleAvailability.shared.wallpaperEnabled
         || mediaModuleEnabled != ModuleAvailability.shared.mediaEnabled
         || animeModuleEnabled != ModuleAvailability.shared.animeEnabled
+        || iconStudioModuleEnabled != ModuleAvailability.shared.iconStudioEnabled
     }
 
     /// 列出将被开启/关闭的模块，如 "+壁纸页, -媒体页"。UI 据此展示待应用详情。
@@ -742,6 +747,9 @@ class SettingsViewModel: ObservableObject {
         if animeModuleEnabled != ModuleAvailability.shared.animeEnabled {
             parts.append(animeModuleEnabled ? "+\(t("settings.modules.anime"))" : "-\(t("settings.modules.anime"))")
         }
+        if iconStudioModuleEnabled != ModuleAvailability.shared.iconStudioEnabled {
+            parts.append(iconStudioModuleEnabled ? "+\(t("settings.modules.iconStudio"))" : "-\(t("settings.modules.iconStudio"))")
+        }
         return parts.joined(separator: ", ")
     }
 
@@ -750,6 +758,7 @@ class SettingsViewModel: ObservableObject {
         wallpaperModuleEnabled = ModuleAvailability.shared.wallpaperEnabled
         mediaModuleEnabled = ModuleAvailability.shared.mediaEnabled
         animeModuleEnabled = ModuleAvailability.shared.animeEnabled
+        iconStudioModuleEnabled = ModuleAvailability.shared.iconStudioEnabled
     }
 
     // MARK: - 更新检测

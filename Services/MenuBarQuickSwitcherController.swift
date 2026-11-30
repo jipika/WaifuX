@@ -931,70 +931,17 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
 
     func togglePlaybackForTargetScreen() {
         guard let screen = playbackTargetScreen else { return }
-        let videoManager = VideoWallpaperManager.shared
-        let bridge = WallpaperEngineXBridge.shared
-
-        if WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled {
-            if bridge.isControllingExternalEngine {
-                if bridge.isExternalPaused {
-                    bridge.resumeWallpaper()
-                    DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
-                } else {
-                    bridge.pauseWallpaper()
-                }
-            } else if videoManager.isPaused {
-                videoManager.resumeWallpaper()
-                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
-            } else {
-                videoManager.pauseWallpaper()
-            }
-            return
-        }
-
-        if bridge.isControllingExternalEngine {
-            // CLI 壁纸（scene/web）不支持单屏暂停，走全局
-            if bridge.isExternalPaused {
-                bridge.resumeWallpaper()
-            } else {
-                bridge.pauseWallpaper()
-            }
-            return
-        }
-
-        if #available(macOS 26.0, *), videoManager.isLockScreenMirroringActive {
-            if let displayID = Self.cgDisplayID(for: screen) {
-                let isPaused = LockScreenWallpaperService.shared.isDisplayPaused(displayID)
-                LockScreenWallpaperService.shared.setDisplayPaused(!isPaused, forDisplayID: displayID)
-            }
-            return
-        }
-
-        if videoManager.isPaused(on: screen) {
-            videoManager.resumeWallpaper(for: screen)
-            DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
-        } else {
-            videoManager.pauseWallpaper(for: screen)
-        }
+        _ = StatusBarController.shared.togglePlayback(for: screen)
     }
 
     func nextWallpaperForTargetScreen() {
         guard let screen = playbackTargetScreen else { return }
-        let scheduler = WallpaperSchedulerService.shared
-        guard scheduler.hasSchedulableItems(for: screen.wallpaperScreenIdentifier) else { return }
-        if scheduler.isGlobalDisplaySyncEnabled {
-            scheduler.triggerNextGlobalWallpaperNow()
-        } else {
-            scheduler.triggerNextWallpaperNow(for: screen.wallpaperScreenIdentifier)
-        }
-        VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [screen])
+        _ = StatusBarController.shared.switchToNextWallpaper(for: screen)
     }
 
     func previousWallpaperForTargetScreen() {
         guard let screen = playbackTargetScreen else { return }
-        let scheduler = WallpaperSchedulerService.shared
-        guard scheduler.hasSchedulableItems(for: screen.wallpaperScreenIdentifier) else { return }
-        scheduler.triggerPreviousWallpaperNow(for: screen.wallpaperScreenIdentifier)
-        VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [screen])
+        _ = StatusBarController.shared.switchToPreviousWallpaper(for: screen)
     }
 
     /// 调整该屏音量；拉到非零时解除全局静音，保留其它屏的音量设置。
@@ -1019,10 +966,6 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
         guard let screen = playbackTargetScreen else { return }
         VideoWallpaperManager.shared.setPlaybackRate(rate, for: screen)
         refreshPlaybackSnapshot()
-    }
-
-    private static func cgDisplayID(for screen: NSScreen) -> UInt32? {
-        screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32
     }
 
     func quitApplication() {

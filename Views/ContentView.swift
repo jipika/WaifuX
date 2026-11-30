@@ -218,6 +218,10 @@ private final class MainTabViewController: NSTabViewController {
                     navigationState: navigationState,
                     mediaViewModel: mediaViewModel
                 ))
+            case .iconStudio:
+                addPage(title: tab.title, view: IconStudioTabPage(
+                    navigationState: navigationState
+                ))
             case .myMedia:
                 addPage(title: tab.title, view: MyLibraryTabPage(
                     navigationState: navigationState,
@@ -403,6 +407,26 @@ private struct MediaExploreTabPage: View {
             onPrepareCardTransition: { navigationState.prepareCardSource($0, from: .mediaExplore) }
         )
         .environment(\.coverGIFPlaybackHostActive, navigationState.selectedTab == .mediaExplore && !navigationState.isShowingDetail)
+    }
+}
+
+private struct IconStudioTabPage: View {
+    @ObservedObject var navigationState: MainContentNavigationState
+    @StateObject private var viewModel = IconStudioViewModel()
+
+    var body: some View {
+        IconStudioView(
+            viewModel: viewModel,
+            isVisible: navigationState.selectedTab == .iconStudio && !navigationState.isShowingDetail,
+            onOpenSettings: {
+                WaifuXPreferences.shared.set(true, forKey: "settings.openIconStudioOnNextAppearance")
+                (NSApp.delegate as? AppDelegate)?.showSettingsWindow(nil)
+                NotificationCenter.default.post(name: .openIconStudioSettings, object: nil)
+            }
+        )
+        .onReceive(NotificationCenter.default.publisher(for: .appShouldReleaseForegroundMemory)) { _ in
+            viewModel.releaseForegroundMemory()
+        }
     }
 }
 

@@ -16,6 +16,8 @@ class WallpaperSchedulerService: ObservableObject {
     /// 每个调度状态键的轮换历史（itemID，按应用顺序追加，末尾最新）。
     /// 仅存活于本次运行，用于「上一张」手动回退；重启后历史为空即禁用。
     private var rotationHistoryByStateKey: [String: [String]] = [:]
+    private var lastSelectedSwitchTitle: String?
+    private var lastSwitchDispatched: Bool = false
     /// Tracks last change time per screen to honor per-display intervals.
     private var lastChangeTimes: [String: Date] = [:]
     /// Tracks already-used item IDs per screen in the current random round to avoid duplicates within a full cycle.
@@ -466,7 +468,7 @@ class WallpaperSchedulerService: ObservableObject {
             if success {
                 self.lastChangeTimes[screenID] = Date()
                 self.lastChangedItemIDs[screenID] = item.id
-                self.recordRotationHistory(itemID: item.id, stateKey: screenID)
+                self.popRotationHistoryTail(to: item.id, stateKey: screenID)
                 self.persistSchedulerState()
                 VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [liveScreen])
             } else {
@@ -511,7 +513,7 @@ class WallpaperSchedulerService: ObservableObject {
                 self.failedApplyRetryAfter.removeValue(forKey: self.globalSchedulerStateKey)
                 self.lastChangeTimes[self.globalSchedulerStateKey] = Date()
                 self.lastChangedItemIDs[self.globalSchedulerStateKey] = item.id
-                self.recordRotationHistory(itemID: item.id, stateKey: self.globalSchedulerStateKey)
+                self.popRotationHistoryTail(to: item.id, stateKey: self.globalSchedulerStateKey)
                 self.persistSchedulerState()
                 VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: screens)
             } else {
@@ -521,11 +523,109 @@ class WallpaperSchedulerService: ObservableObject {
         globalRotationTask = task
     }
 
+    /// 「上一张」成功后收拢历史尾部，避免连续回退时在两张之间来回弹跳。
+    private func popRotationHistoryTail(to itemID: String, stateKey: String) {
+        var history = rotationHistoryByStateKey[stateKey] ?? []
+        if let index = history.lastIndex(of: itemID) {
+            history.removeSubrange((index + 1)..<history.endIndex)
+        } else {
+            history = [itemID]
+        }
+        rotationHistoryByStateKey[stateKey] = history
+    }
+
     /// 调度器应用成功后的统一落账：更新当前项 + 追加轮换历史。
     /// 各调度路径在原来写 `lastChangedItemIDs[key] = item.id` 的地方改调这个。
     private func noteApplied(itemID: String, stateKey: String) {
         lastChangedItemIDs[stateKey] = itemID
         recordRotationHistory(itemID: itemID, stateKey: stateKey)
+    }
+
+    struct ShortcutSwitchResult: Sendable {
+        let triggered: Bool
+        let title: String?
+        let noItems: Bool
+        let noHistory: Bool
+    }
+
+    func triggerNextWallpaperForShortcut(for screenID: String) -> ShortcutSwitchResult {
+        guard hasSchedulableItems(for: screenID) else {
+            return ShortcutSwitchResult(triggered: false, title: nil, noItems: true, noHistory: false)
+        }
+        lastSelectedSwitchTitle = nil
+        lastSwitchDispatched = false
+        if config.isGlobalDisplaySyncEnabled {
+            applyNextGlobalWallpaper(requiredMode: nil, preferImmediatePresentation: true)
+            if lastSwitchDispatched {
+                VideoWallpaperManager.shared.forceCommitDesktopPresentation()
+            }
+        } else {
+            applyNextWallpaper(for: screenID, requiredMode: nil, preferImmediatePresentation: true)
+            if lastSwitchDispatched,
+               let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }) {
+                VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [screen])
+            }
+        }
+        let dispatched = lastSwitchDispatched
+        let title = lastSelectedSwitchTitle
+        lastSwitchDispatched = false
+        lastSelectedSwitchTitle = nil
+        guard dispatched else {
+            return ShortcutSwitchResult(triggered: false, title: nil, noItems: true, noHistory: false)
+        }
+        return ShortcutSwitchResult(triggered: true, title: title, noItems: false, noHistory: false)
+    }
+
+    func triggerPreviousWallpaperForShortcut(for screenID: String) -> ShortcutSwitchResult {
+        guard hasSchedulableItems(for: screenID) else {
+            return ShortcutSwitchResult(triggered: false, title: nil, noItems: true, noHistory: false)
+        }
+
+        let isGlobal = config.isGlobalDisplaySyncEnabled
+        let stateKey = isGlobal ? globalSchedulerStateKey : screenID
+        let displayConfig: DisplaySchedulerConfig
+        if isGlobal {
+            displayConfig = config.globalDisplayConfig
+        } else if let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }) {
+            displayConfig = resolvedDisplayConfig(for: screen)
+        } else {
+            displayConfig = unresolvedDisplayConfig
+        }
+
+        let items = getSchedulableItems(for: displayConfig)
+        guard !items.isEmpty else {
+            return ShortcutSwitchResult(triggered: false, title: nil, noItems: true, noHistory: false)
+        }
+
+        let targetItem: SchedulableItem?
+        if let previousID = previousItemID(forStateKey: stateKey),
+           let historyItem = items.first(where: { $0.id == previousID }) {
+            targetItem = historyItem
+        } else if displayConfig.order == .sequential, items.count >= 2 {
+            let currentID = lastChangedItemIDs[stateKey]
+            let currentIndex = currentID.flatMap { id in items.firstIndex(where: { $0.id == id }) } ?? 0
+            let previousIndex = (currentIndex - 1 + items.count) % items.count
+            targetItem = items[previousIndex]
+        } else {
+            targetItem = nil
+        }
+
+        guard let target = targetItem else {
+            print("\(logTag) Previous wallpaper unavailable for \(stateKey): no history")
+            return ShortcutSwitchResult(triggered: false, title: nil, noItems: false, noHistory: true)
+        }
+
+        print("\(logTag) Shortcut previous wallpaper requested for \(stateKey) -> \(target.id)")
+        if isGlobal {
+            applyHistoryItemGlobally(itemID: target.id)
+            VideoWallpaperManager.shared.forceCommitDesktopPresentation()
+        } else {
+            applyHistoryItem(itemID: target.id, toScreenID: screenID)
+            if let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }) {
+                VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [screen])
+            }
+        }
+        return ShortcutSwitchResult(triggered: true, title: target.title, noItems: false, noHistory: false)
     }
 
     func triggerNextGlobalWallpaperNow() {
@@ -808,6 +908,8 @@ class WallpaperSchedulerService: ObservableObject {
             recoverCurrentVideoAfterFailedOnEndSwitch(for: screenID, requiredMode: requiredMode)
             return
         }
+        lastSelectedSwitchTitle = item.title
+        lastSwitchDispatched = true
 
         if case .onEnd? = requiredMode {
             // 播完即换接管该屏时取消正在跑的定时轮换，避免两路并发切同一屏互抢。
@@ -932,6 +1034,7 @@ class WallpaperSchedulerService: ObservableObject {
                     overrideOrder: overrideOrder,
                     preferImmediatePresentation: preferImmediatePresentation
                 )
+                lastSwitchDispatched = true
                 print("\(logTag) Queued manual global next after in-flight rotation")
             } else {
                 print("\(logTag) Global rotation already in flight; coalescing trigger")
@@ -983,6 +1086,8 @@ class WallpaperSchedulerService: ObservableObject {
         ) else {
             return
         }
+        lastSelectedSwitchTitle = item.title
+        lastSwitchDispatched = true
 
         let generation = globalRotationGeneration
         let immediate = preferImmediatePresentation
@@ -1485,6 +1590,9 @@ class WallpaperSchedulerService: ObservableObject {
         if let data = WaifuXPreferences.shared.data(forKey: lastChangedItemIDsKey),
            let decoded = try? PropertyListDecoder().decode([String: String].self, from: data) {
             lastChangedItemIDs = decoded
+            for (stateKey, itemID) in decoded where rotationHistoryByStateKey[stateKey] == nil {
+                rotationHistoryByStateKey[stateKey] = [itemID]
+            }
         }
     }
 

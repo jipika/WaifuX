@@ -639,6 +639,7 @@ private struct DetailGlassChromeModifier<S: Shape>: ViewModifier {
                         ),
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
             }
     }
 }

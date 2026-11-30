@@ -1142,30 +1142,23 @@ final class StatusBarController: NSObject {
         // 先关掉菜单，再在下一拍主线程 runloop 里切换，并强制提交桌面窗。
         menu.cancelTracking()
         let targetScreen = screen
-        DispatchQueue.main.async {
-            if WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled {
-                let hasItems = WallpaperSchedulerService.shared.hasSchedulableItems(
-                    for: targetScreen.wallpaperScreenIdentifier
-                )
-                print("[StatusBar] nextWallpaperForScreen global hasItems=\(hasItems)")
-                guard hasItems else {
-                    print("[StatusBar] nextWallpaper ignored: no schedulable items in global mode")
-                    return
-                }
-                WallpaperSchedulerService.shared.triggerNextGlobalWallpaperNow()
-                VideoWallpaperManager.shared.forceCommitDesktopPresentation()
-                return
-            }
-            let screenID = targetScreen.wallpaperScreenIdentifier
-            let hasItems = WallpaperSchedulerService.shared.hasSchedulableItems(for: screenID)
-            print("[StatusBar] nextWallpaperForScreen screen=\(targetScreen.localizedName) id=\(screenID) hasItems=\(hasItems)")
-            guard hasItems else {
-                print("[StatusBar] nextWallpaper ignored: no schedulable items for \(screenID)")
-                return
-            }
-            WallpaperSchedulerService.shared.triggerNextWallpaperNow(for: screenID)
-            VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: [targetScreen])
+        DispatchQueue.main.async { [weak self] in
+            self?.switchToNextWallpaper(for: targetScreen)
         }
+    }
+
+    @discardableResult
+    func switchToNextWallpaper(for screen: NSScreen) -> WallpaperSchedulerService.ShortcutSwitchResult {
+        WallpaperSchedulerService.shared.triggerNextWallpaperForShortcut(
+            for: screen.wallpaperScreenIdentifier
+        )
+    }
+
+    @discardableResult
+    func switchToPreviousWallpaper(for screen: NSScreen) -> WallpaperSchedulerService.ShortcutSwitchResult {
+        WallpaperSchedulerService.shared.triggerPreviousWallpaperForShortcut(
+            for: screen.wallpaperScreenIdentifier
+        )
     }
 
     @objc private func openCurrentWallpaper(_ sender: NSMenuItem) {
@@ -1229,70 +1222,143 @@ final class StatusBarController: NSObject {
             togglePlayback()
             return
         }
+        _ = togglePlayback(for: screen)
+    }
 
-        // 每屏暂停/恢复路由诊断：记录点击瞬间的全部门控标志，
-        // 定位「点击无反应」被哪个分支吞掉。
+    /// 切换指定屏幕（或全局同步模式下的全部屏幕）的动态壁纸暂停/恢复状态。
+    /// 统一覆盖本地视频、Scene（wallpaper-wgpu）、Web（wallpaperengine-cli）及 macOS 26 锁屏扩展，
+    /// 供状态栏菜单、快切面板和全局快捷键共用。
+    /// - Returns: `true` 表示已暂停，`false` 表示已恢复，`nil` 表示目标无运行中的动态壁纸。
+    @discardableResult
+    func togglePlayback(for screen: NSScreen?) -> Bool? {
+        let targetScreen = screen ?? NSScreen.screensOrderedForDisplay.first
+        let isGlobalSync = WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled
+
+        // 每屏暂停/恢复路由诊断：记录触发瞬间的全部门控标志，
+        // 定位「点击/快捷键无反应」被哪个分支吞掉。
         AppLogger.debug(.wallpaper, "菜单每屏播放控制点击", metadata: [
-            "screen": screen.localizedName,
-            "globalSync": String(WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled),
+            "screen": targetScreen?.localizedName ?? "none",
+            "globalSync": String(isGlobalSync),
             "weControl": String(weBridge.isControllingExternalEngine),
-            "weManaging": String(weBridge.isManaging(screen: screen)),
+            "weManaging": String(targetScreen.map { weBridge.isManaging(screen: $0) } ?? false),
             "lockMirror": String(videoWallpaperManager.isLockScreenMirroringActive),
-            "isPausedOn": String(videoWallpaperManager.isPaused(on: screen)),
+            "isPausedOn": String(targetScreen.map { videoWallpaperManager.isPaused(on: $0) } ?? videoWallpaperManager.isPaused),
             "extRendering": String(videoWallpaperManager.externalRenderingActiveForDiagnostics)
         ])
 
-        if WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled {
+        if isGlobalSync {
             if weBridge.isControllingExternalEngine {
                 if weBridge.isExternalPaused {
                     AppLogger.debug(.wallpaper, "每屏控制路由 → 全局WE恢复")
                     weBridge.resumeWallpaper()
                     DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                    return false
                 } else {
                     AppLogger.debug(.wallpaper, "每屏控制路由 → 全局WE暂停")
                     weBridge.pauseWallpaper()
+                    return true
                 }
-            } else if videoWallpaperManager.isPaused {
+            }
+            if #available(macOS 26.0, *), videoWallpaperManager.isLockScreenMirroringActive {
+                let newPaused = !videoWallpaperManager.isPaused
+                LockScreenWallpaperService.shared.setPaused(newPaused)
+                videoWallpaperManager.toggleExtensionGlobalPause()
+                if !newPaused {
+                    DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                }
+                return newPaused
+            }
+            let hasAnyVideo = videoWallpaperManager.isVideoWallpaperActive
+                || NSScreen.screens.contains { videoWallpaperManager.hasActiveWallpaper(on: $0) }
+            guard hasAnyVideo else { return nil }
+            if videoWallpaperManager.isPaused {
                 AppLogger.debug(.wallpaper, "每屏控制路由 → 全局视频恢复")
                 videoWallpaperManager.resumeWallpaper()
                 DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                return false
             } else {
                 AppLogger.debug(.wallpaper, "每屏控制路由 → 全局视频暂停")
                 videoWallpaperManager.pauseWallpaper()
+                return true
             }
-            return
         }
 
-        if weBridge.isControllingExternalEngine {
-            // CLI 壁纸暂不支持单屏暂停，走全局
+        // 先按目标屏归属路由，避免多屏混排（A 屏 WE + B 屏视频）时互相误切。
+        if let targetScreen, weBridge.isControllingExternalEngine,
+           weBridge.hasLivePresentation(on: targetScreen) || weBridge.isManaging(screen: targetScreen) {
             if weBridge.isExternalPaused {
                 AppLogger.debug(.wallpaper, "每屏控制路由 → WE全局恢复")
                 weBridge.resumeWallpaper()
+                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                return false
             } else {
                 AppLogger.debug(.wallpaper, "每屏控制路由 → WE全局暂停")
                 weBridge.pauseWallpaper()
+                return true
             }
-            return
         }
 
         // macOS 26+：扩展控制模式下通过共享 prefs 控制 per-display 暂停
         if #available(macOS 26.0, *), videoWallpaperManager.isLockScreenMirroringActive {
             AppLogger.debug(.wallpaper, "每屏控制路由 → 锁屏扩展prefs（若此刻无锁屏镜像在跑即误路由）")
-            if let displayID = Self.cgDisplayID(for: screen) {
+            if let targetScreen, let displayID = Self.cgDisplayID(for: targetScreen) {
                 let isPaused = LockScreenWallpaperService.shared.isDisplayPaused(displayID)
                 LockScreenWallpaperService.shared.setDisplayPaused(!isPaused, forDisplayID: displayID)
+                if isPaused {
+                    DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                }
+                return !isPaused
             }
-            return
+            let newPaused = !videoWallpaperManager.isPaused
+            LockScreenWallpaperService.shared.setPaused(newPaused)
+            videoWallpaperManager.toggleExtensionGlobalPause()
+            if !newPaused {
+                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+            }
+            return newPaused
         }
 
-        if videoWallpaperManager.isPaused(on: screen) {
-            AppLogger.debug(.wallpaper, "每屏控制路由 → 单屏视频恢复")
-            videoWallpaperManager.resumeWallpaper(for: screen)
-            DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
-        } else {
-            AppLogger.debug(.wallpaper, "每屏控制路由 → 单屏视频暂停")
-            videoWallpaperManager.pauseWallpaper(for: screen)
+        if let targetScreen, videoWallpaperManager.hasActiveWallpaper(on: targetScreen) {
+            if videoWallpaperManager.isPaused(on: targetScreen) {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → 单屏视频恢复")
+                videoWallpaperManager.resumeWallpaper(for: targetScreen)
+                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                return false
+            } else {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → 单屏视频暂停")
+                videoWallpaperManager.pauseWallpaper(for: targetScreen)
+                return true
+            }
         }
+
+        // 光标位于静态屏但其它屏正在运行动态壁纸时，兜底控制当前活跃引擎。
+        if weBridge.isControllingExternalEngine {
+            if weBridge.isExternalPaused {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → WE兜底恢复")
+                weBridge.resumeWallpaper()
+                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                return false
+            } else {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → WE兜底暂停")
+                weBridge.pauseWallpaper()
+                return true
+            }
+        }
+
+        if videoWallpaperManager.isVideoWallpaperActive {
+            if videoWallpaperManager.isPaused {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → 视频兜底恢复")
+                videoWallpaperManager.resumeWallpaper()
+                DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
+                return false
+            } else {
+                AppLogger.debug(.wallpaper, "每屏控制路由 → 视频兜底暂停")
+                videoWallpaperManager.pauseWallpaper()
+                return true
+            }
+        }
+
+        return nil
     }
 
     /// 每屏「关闭动态壁纸」：彻底停止该屏渲染并退回系统静态桌面（区别于暂停）。
@@ -1496,9 +1562,23 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func toggleMute() {
+        _ = toggleMutePlayback(requireActiveWallpaper: false)
+    }
+
+    /// 切换全局动态壁纸静音状态（覆盖本地视频、Scene、Web 及 macOS 26 锁屏扩展）。
+    /// - Parameter requireActiveWallpaper: 为 `true` 时若当前无运行中的动态壁纸则返回 `nil`。
+    /// - Returns: 切换后的静音状态，或无活跃动态壁纸时返回 `nil`。
+    @discardableResult
+    func toggleMutePlayback(requireActiveWallpaper: Bool = true) -> Bool? {
+        if requireActiveWallpaper,
+           !videoWallpaperManager.isVideoWallpaperActive,
+           !weBridge.isControllingExternalEngine {
+            return nil
+        }
+
+        let newMuted = !videoWallpaperManager.isMuted
         // macOS 26+：扩展模式下静音对所有显示器生效（扩展不播放音频，但记录状态）
         if #available(macOS 26.0, *), videoWallpaperManager.isLockScreenMirroringActive {
-            let newMuted = !videoWallpaperManager.isMuted
             videoWallpaperManager.setMuted(newMuted)
             // 同步到所有活跃显示器的 prefs
             for screen in NSScreen.screens {
@@ -1506,18 +1586,18 @@ final class StatusBarController: NSObject {
                     LockScreenWallpaperService.shared.setDisplayMuted(newMuted, forDisplayID: displayID)
                 }
             }
-            // 同步到 wallpaper-wgpu 渲染进程（音频控制文件）
+            // 同步到 wallpaper-wgpu / web 渲染进程
             if weBridge.isControllingExternalEngine {
                 weBridge.setMuted(newMuted)
             }
-            return
+            return newMuted
         }
 
-        let newMuted = !videoWallpaperManager.isMuted
         videoWallpaperManager.setMuted(newMuted)
         if weBridge.isControllingExternalEngine {
             weBridge.setMuted(newMuted)
         }
+        return newMuted
     }
 
     @objc private func toggleDesktopIcons() {
