@@ -90,6 +90,15 @@ final class DynamicWallpaperAutoPauseManager {
     private var axObserver: AXObserver?
     private var axObserverRunLoopSource: CFRunLoopSource?
     private var currentAXElement: AXUIElement?
+    /// 当前注册到 `axObserver` 的通知名，停用时按列表精确反注册。
+    private var registeredAXNotifications: [String] = []
+    /// Exit 等第三方关窗特效工具运行时，按屏记录首次观测到覆盖率低于恢复阈值的时间，
+    /// 用于等特效层 `OverlayPanel` 播完后再恢复壁纸，避免关窗瞬间抢占与闪切。
+    private var pendingWindowCoverageResumeSinceByScreenID: [String: Date] = [:]
+    private var pendingWindowCoverageResumeWorkItem: DispatchWorkItem?
+    private static let windowEffectOverlayHandoffGrace: TimeInterval = 0.35
+    private static let windowEffectOverlayRecheckInterval: TimeInterval = 0.25
+    private static let windowEffectOverlayMaxDeferDuration: TimeInterval = 6.5
     private lazy var windowCoverageCoalescer = LeadingTrailingCoalescer(
         gateInterval: 0.2,
         settleDelay: 0.5,
@@ -248,6 +257,19 @@ final class DynamicWallpaperAutoPauseManager {
             name: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil
         )
+        // 监听第三方关窗特效工具（如 Exit）启停，动态切换 AXObserver 销毁通知与恢复避让策略
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceApplicationLifecycleChange(_:)),
+            name: NSWorkspace.didLaunchApplicationNotification,
+            object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleWorkspaceApplicationLifecycleChange(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil
+        )
 
         // 关屏/休眠/唤醒：窗口列表与 AX 连接在过渡期不可靠，需宽限 + 重绑 + 重检。
         // 原生视频路径会在唤醒时全量 play 再 reevaluate；WE 路径原先没有统一唤醒钩子，
@@ -367,6 +389,21 @@ final class DynamicWallpaperAutoPauseManager {
         }
     }
 
+    @objc private func handleWorkspaceApplicationLifecycleChange(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              WallpaperAutoPauseApplicationIdentity.isWindowEffectOverlayApplication(app.bundleIdentifier) else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !self.isWindowEffectOverlayAppRunning() {
+                self.cancelPendingWindowCoverageResume()
+            }
+            guard self.pauseWhenWindowCoverage else { return }
+            self.updateTimer()
+        }
+    }
+
     /// 丢弃已不在 `NSScreen.screens` 上的按屏暂停记账（运行时窗口/进程由各壁纸服务自行回收）。
     private func pruneOrphanedPerScreenPauseState() {
         let currentIDs = Set(NSScreen.screens.map(\.wallpaperScreenIdentifier))
@@ -378,6 +415,10 @@ final class DynamicWallpaperAutoPauseManager {
 
         windowCoveragePausedScreenIDs = windowCoveragePausedScreenIDs.intersection(currentIDs)
         windowCoverageCoveredScreenIDs = windowCoverageCoveredScreenIDs.intersection(currentIDs)
+        let orphanedDeferredIDs = Set(pendingWindowCoverageResumeSinceByScreenID.keys).subtracting(currentIDs)
+        if !orphanedDeferredIDs.isEmpty {
+            cancelPendingWindowCoverageResume(for: orphanedDeferredIDs)
+        }
         foregroundPausedScreenIDs = foregroundPausedScreenIDs.intersection(currentIDs)
         inactiveDisplayPausedScreenIDs = inactiveDisplayPausedScreenIDs.intersection(currentIDs)
         inactiveDisplayManuallyPausedScreenIDs = inactiveDisplayManuallyPausedScreenIDs.intersection(currentIDs)
@@ -535,6 +576,7 @@ final class DynamicWallpaperAutoPauseManager {
         // 同理：壁纸切换后旧的 coverage 状态对新进程无意义，清掉等下一轮 checkAndApply 重建
         windowCoveragePausedScreenIDs.removeAll()
         windowCoverageCoveredScreenIDs.removeAll()
+        cancelPendingWindowCoverageResume()
         notifyRotationSchedulerOfTrackingChange()
 
         guard !pausedIDs.isEmpty else { return }
@@ -582,14 +624,16 @@ final class DynamicWallpaperAutoPauseManager {
         let needsTimer = hasDynamicWallpaper
             && (needsPollingForFullscreenOrForeground || needsPollingForWindowCoverage)
         if needsTimer {
-            // 共用一个 3s 轮询，覆盖两类无法仅靠通知捕获的状态变化：
+            // 共用一个轮询，覆盖无法仅靠通知捕获的状态变化：
             // - 全屏覆盖：CGWindowList 无法用通知替代
             // - 前台覆盖：app 已经是 frontmost 时（如最小化所有窗口后再从 dock
             //   还原），NSWorkspace.didActivateApplicationNotification 不会触发，
             //   仅靠通知会漏掉 "frontmost app 的窗口可见性变化" 这条事件流，
             //   必须用 timer 兜底重检 CGWindowList。
-            // - 窗口覆盖比例：同样依赖 CGWindowList 周期性扫描
-            startTimer(interval: 3.0)
+            // - 窗口覆盖比例：同样依赖 CGWindowList 周期性扫描；当 Exit 等第三方关窗特效工具
+            //   运行时摘除了 AXUIElementDestroyed，改为 1s 轻轮询保证关窗后及时恢复。
+            let pollingInterval: TimeInterval = (pauseWhenWindowCoverage && isWindowEffectOverlayAppRunning()) ? 1.0 : 3.0
+            startTimer(interval: pollingInterval)
         } else {
             stopTimer()
         }
@@ -627,6 +671,7 @@ final class DynamicWallpaperAutoPauseManager {
 
         if !pauseWhenWindowCoverage {
             windowCoverageCoveredScreenIDs.removeAll()
+            cancelPendingWindowCoverageResume()
 
             if !windowCoveragePausedScreenIDs.isEmpty {
                 let screenIDs = windowCoveragePausedScreenIDs
@@ -676,6 +721,7 @@ final class DynamicWallpaperAutoPauseManager {
         checkTimer?.invalidate()
         checkTimer = nil
         stopAXObserver()
+        cancelPendingWindowCoverageResume()
     }
 
     private func checkAndApply() {
@@ -706,6 +752,7 @@ final class DynamicWallpaperAutoPauseManager {
             pendingFullscreenSampleCount = 0
             windowCoveragePausedScreenIDs.removeAll()
             windowCoverageCoveredScreenIDs.removeAll()
+            cancelPendingWindowCoverageResume()
             return
         }
 
@@ -1305,7 +1352,11 @@ final class DynamicWallpaperAutoPauseManager {
         return coveredIDs
     }
 
-    nonisolated private static func captureWindowSnapshot(screenFrames: [String: CGRect], excluding excludedProcessIDs: Set<pid_t>) -> WindowSnapshot? {
+    nonisolated private static func captureWindowSnapshot(
+        screenFrames: [String: CGRect],
+        excluding excludedProcessIDs: Set<pid_t>,
+        effectOverlayProcessIDs: Set<pid_t> = []
+    ) -> WindowSnapshot? {
         let screenRects = Array(screenFrames.values)
         let desktopFrame = screenRects.reduce(CGRect.null) { $0.union($1) }
 
@@ -1341,7 +1392,35 @@ final class DynamicWallpaperAutoPauseManager {
             )
         }
 
-        return WindowSnapshot(screenFrames: screenFrames, windows: windows, excludedProcessIDs: excludedProcessIDs)
+        return WindowSnapshot(
+            screenFrames: screenFrames,
+            windows: windows,
+            excludedProcessIDs: excludedProcessIDs,
+            effectOverlayProcessIDs: effectOverlayProcessIDs
+        )
+    }
+
+    /// 找出当前有第三方关窗特效叠层（如 Exit `OverlayPanel`, layer=25）在屏播放的屏幕集合。
+    nonisolated private static func windowEffectOverlayActiveScreenIDs(in snapshot: WindowSnapshot) -> Set<String> {
+        guard !snapshot.effectOverlayProcessIDs.isEmpty else { return [] }
+        var activeScreenIDs = Set<String>()
+        for window in snapshot.windows {
+            guard WallpaperAutoPauseApplicationIdentity.isActiveWindowEffectOverlayWindow(
+                ownerPID: window.pid,
+                layer: window.layer,
+                alpha: window.alpha,
+                width: Double(window.bounds.width),
+                height: Double(window.bounds.height),
+                effectOverlayProcessIDs: snapshot.effectOverlayProcessIDs
+            ) else { continue }
+            for (screenID, screenFrame) in snapshot.screenFrames {
+                let intersection = window.bounds.intersection(screenFrame)
+                if !intersection.isNull, !intersection.isEmpty {
+                    activeScreenIDs.insert(screenID)
+                }
+            }
+        }
+        return activeScreenIDs
     }
 
     /// 判断覆盖快照是否可信。
@@ -1970,10 +2049,20 @@ final class DynamicWallpaperAutoPauseManager {
         let appElement = AXUIElementCreateApplication(pid)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
 
-        AXObserverAddNotification(axObserver, appElement, kAXMovedNotification as CFString, refcon)
-        AXObserverAddNotification(axObserver, appElement, kAXResizedNotification as CFString, refcon)
-        AXObserverAddNotification(axObserver, appElement, kAXWindowCreatedNotification as CFString, refcon)
-        AXObserverAddNotification(axObserver, appElement, kAXUIElementDestroyedNotification as CFString, refcon)
+        var notifications: [String] = [
+            kAXMovedNotification,
+            kAXResizedNotification,
+            kAXWindowCreatedNotification
+        ]
+        // Exit 等关窗特效工具依赖前台应用的 AXUIElementDestroyed 触发关闭动画；
+        // 它们运行时不向 appElement 挂 AXUIElementDestroyed，避免子控件销毁风暴与关窗瞬间抢通道。
+        if !isWindowEffectOverlayAppRunning() {
+            notifications.append(kAXUIElementDestroyedNotification)
+        }
+        for notification in notifications {
+            AXObserverAddNotification(axObserver, appElement, notification as CFString, refcon)
+        }
+        self.registeredAXNotifications = notifications
 
         self.axObserver = axObserver
         self.currentAXElement = appElement
@@ -1987,11 +2076,11 @@ final class DynamicWallpaperAutoPauseManager {
         windowCoverageCoalescer.cancel()
 
         if let axObserver = axObserver, let appElement = currentAXElement {
-            AXObserverRemoveNotification(axObserver, appElement, kAXMovedNotification as CFString)
-            AXObserverRemoveNotification(axObserver, appElement, kAXResizedNotification as CFString)
-            AXObserverRemoveNotification(axObserver, appElement, kAXWindowCreatedNotification as CFString)
-            AXObserverRemoveNotification(axObserver, appElement, kAXUIElementDestroyedNotification as CFString)
+            for notification in registeredAXNotifications {
+                AXObserverRemoveNotification(axObserver, appElement, notification as CFString)
+            }
         }
+        registeredAXNotifications.removeAll()
 
         if let runLoopSource = axObserverRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .defaultMode)
@@ -2000,6 +2089,53 @@ final class DynamicWallpaperAutoPauseManager {
         self.axObserver = nil
         self.axObserverRunLoopSource = nil
         self.currentAXElement = nil
+    }
+
+    private func windowEffectOverlayProcessIDs() -> Set<pid_t> {
+        WallpaperAutoPauseApplicationIdentity.windowEffectOverlayProcessIDs(
+            applications: NSWorkspace.shared.runningApplications.map {
+                (bundleIdentifier: $0.bundleIdentifier, processIdentifier: $0.processIdentifier)
+            }
+        )
+    }
+
+    private func isWindowEffectOverlayAppRunning() -> Bool {
+        !windowEffectOverlayProcessIDs().isEmpty
+    }
+
+    private func cancelPendingWindowCoverageResume(for screenIDs: Set<String>? = nil) {
+        if let screenIDs {
+            for screenID in screenIDs {
+                pendingWindowCoverageResumeSinceByScreenID.removeValue(forKey: screenID)
+            }
+            if pendingWindowCoverageResumeSinceByScreenID.isEmpty {
+                pendingWindowCoverageResumeWorkItem?.cancel()
+                pendingWindowCoverageResumeWorkItem = nil
+            }
+        } else {
+            pendingWindowCoverageResumeSinceByScreenID.removeAll()
+            pendingWindowCoverageResumeWorkItem?.cancel()
+            pendingWindowCoverageResumeWorkItem = nil
+        }
+    }
+
+    private func schedulePendingWindowCoverageResumeRecheck(after delay: TimeInterval) {
+        pendingWindowCoverageResumeWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingWindowCoverageResumeWorkItem = nil
+            guard self.pauseWhenWindowCoverage,
+                  !self.pendingWindowCoverageResumeSinceByScreenID.isEmpty else {
+                return
+            }
+            if AXIsProcessTrusted() {
+                self.checkWindowCoverageAX()
+            } else {
+                self.checkWindowCoverage()
+            }
+        }
+        pendingWindowCoverageResumeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func signalWindowCoverageCheck() {
@@ -2024,11 +2160,17 @@ final class DynamicWallpaperAutoPauseManager {
         guard !screenFrames.isEmpty else { return }
         let previouslyCovered = windowCoverageCoveredScreenIDs.union(windowCoveragePausedScreenIDs)
         let excludedProcessIDs = autoPauseExcludedProcessIDs()
+        let effectOverlayProcessIDs = windowEffectOverlayProcessIDs()
 
-        fullscreenDetectionQueue.async { [weak self, screenFrames, excludedProcessIDs] in
+        fullscreenDetectionQueue.async { [weak self, screenFrames, excludedProcessIDs, effectOverlayProcessIDs] in
             guard let self else { return }
-            guard let snapshot = Self.captureWindowSnapshot(screenFrames: screenFrames, excluding: excludedProcessIDs) else { return }
+            guard let snapshot = Self.captureWindowSnapshot(
+                screenFrames: screenFrames,
+                excluding: excludedProcessIDs,
+                effectOverlayProcessIDs: effectOverlayProcessIDs
+            ) else { return }
             let ratios = Self.windowCoverageRatios(in: snapshot)
+            let effectOverlayActiveScreenIDs = Self.windowEffectOverlayActiveScreenIDs(in: snapshot)
             let screenIDs = Set(snapshot.screenFrames.keys)
 
             DispatchQueue.main.async { [weak self] in
@@ -2042,7 +2184,9 @@ final class DynamicWallpaperAutoPauseManager {
                 self.applyWindowCoverageRatios(
                     ratios: ratios,
                     screenIDs: screenIDs,
-                    allowResume: true
+                    allowResume: true,
+                    hasWindowEffectOverlayApp: !effectOverlayProcessIDs.isEmpty,
+                    effectOverlayActiveScreenIDs: effectOverlayActiveScreenIDs
                 )
                 self.consumePostDisplayTransitionPassIfNeeded()
             }
@@ -2052,7 +2196,9 @@ final class DynamicWallpaperAutoPauseManager {
     private func applyWindowCoverageRatios(
         ratios: [String: CGFloat],
         screenIDs: Set<String>,
-        allowResume: Bool = true
+        allowResume: Bool = true,
+        hasWindowEffectOverlayApp: Bool = false,
+        effectOverlayActiveScreenIDs: Set<String> = []
     ) {
         guard canApplyAutomaticPlayback, pauseWhenWindowCoverage else { return }
         // 宽限期内允许 pause，禁止 resume：防止空/残缺窗口列表把覆盖暂停清掉。
@@ -2063,11 +2209,13 @@ final class DynamicWallpaperAutoPauseManager {
         let idsToEvaluate = screenIDs
             .union(windowCoverageCoveredScreenIDs)
             .union(windowCoveragePausedScreenIDs)
+        var nextDeferredRecheckDelay: TimeInterval?
 
         for screenID in idsToEvaluate {
             let ratio = ratios[screenID] ?? 0
 
             if ratio >= pauseThreshold {
+                cancelPendingWindowCoverageResume(for: [screenID])
                 windowCoverageCoveredScreenIDs.insert(screenID)
                 if !windowCoveragePausedScreenIDs.contains(screenID), !hasActiveGlobalPauseReason {
                     applyWindowCoveragePause(screenID: screenID)
@@ -2076,13 +2224,41 @@ final class DynamicWallpaperAutoPauseManager {
                     // 已在暂停集合但播放器可能被唤醒路径拉起，强制再 pause
                     applyWindowCoveragePause(screenID: screenID)
                 }
-            } else if canResume, ratio < resumeThreshold {
-                windowCoverageCoveredScreenIDs.remove(screenID)
+            } else if ratio >= resumeThreshold {
+                // 滞回死区内不算低覆盖，清掉旧的延迟恢复计时避免后续真正关窗时误触安全上限。
+                cancelPendingWindowCoverageResume(for: [screenID])
+            } else if canResume {
                 if windowCoveragePausedScreenIDs.contains(screenID) {
+                    if hasWindowEffectOverlayApp {
+                        let now = Date()
+                        let firstLowCoverageAt = pendingWindowCoverageResumeSinceByScreenID[screenID] ?? now
+                        let elapsed = now.timeIntervalSince(firstLowCoverageAt)
+                        let isOverlayVisible = effectOverlayActiveScreenIDs.contains(screenID)
+                        let withinHandoffGrace = elapsed < Self.windowEffectOverlayHandoffGrace
+                        let withinSafetyCap = elapsed < Self.windowEffectOverlayMaxDeferDuration
+
+                        if withinSafetyCap && (isOverlayVisible || withinHandoffGrace) {
+                            pendingWindowCoverageResumeSinceByScreenID[screenID] = firstLowCoverageAt
+                            let delay: TimeInterval = isOverlayVisible
+                                ? Self.windowEffectOverlayRecheckInterval
+                                : max(0.08, Self.windowEffectOverlayHandoffGrace - elapsed)
+                            nextDeferredRecheckDelay = nextDeferredRecheckDelay.map { min($0, delay) } ?? delay
+                            continue
+                        }
+                    }
+                    cancelPendingWindowCoverageResume(for: [screenID])
+                    windowCoverageCoveredScreenIDs.remove(screenID)
                     applyWindowCoverageResume(screenIDs: [screenID])
                     notifyRotationSchedulerOfTrackingChange()
+                } else {
+                    cancelPendingWindowCoverageResume(for: [screenID])
+                    windowCoverageCoveredScreenIDs.remove(screenID)
                 }
             }
+        }
+
+        if let nextDeferredRecheckDelay {
+            schedulePendingWindowCoverageResumeRecheck(after: nextDeferredRecheckDelay)
         }
     }
 
@@ -2143,11 +2319,17 @@ final class DynamicWallpaperAutoPauseManager {
         guard !screenFrames.isEmpty else { return }
         let previouslyCovered = windowCoverageCoveredScreenIDs.union(windowCoveragePausedScreenIDs)
         let excludedProcessIDs = autoPauseExcludedProcessIDs()
+        let effectOverlayProcessIDs = windowEffectOverlayProcessIDs()
 
-        fullscreenDetectionQueue.async { [weak self, screenFrames, excludedProcessIDs] in
+        fullscreenDetectionQueue.async { [weak self, screenFrames, excludedProcessIDs, effectOverlayProcessIDs] in
             guard let self else { return }
-            guard let snapshot = Self.captureWindowSnapshot(screenFrames: screenFrames, excluding: excludedProcessIDs) else { return }
+            guard let snapshot = Self.captureWindowSnapshot(
+                screenFrames: screenFrames,
+                excluding: excludedProcessIDs,
+                effectOverlayProcessIDs: effectOverlayProcessIDs
+            ) else { return }
             let ratios = Self.windowCoverageRatios(in: snapshot)
+            let effectOverlayActiveScreenIDs = Self.windowEffectOverlayActiveScreenIDs(in: snapshot)
             let screenIDs = Set(snapshot.screenFrames.keys)
 
             DispatchQueue.main.async { [weak self] in
@@ -2159,7 +2341,9 @@ final class DynamicWallpaperAutoPauseManager {
                 self.applyWindowCoverageRatios(
                     ratios: ratios,
                     screenIDs: screenIDs,
-                    allowResume: true
+                    allowResume: true,
+                    hasWindowEffectOverlayApp: !effectOverlayProcessIDs.isEmpty,
+                    effectOverlayActiveScreenIDs: effectOverlayActiveScreenIDs
                 )
                 self.consumePostDisplayTransitionPassIfNeeded()
             }
@@ -2179,6 +2363,7 @@ final class DynamicWallpaperAutoPauseManager {
             reassertTrackedPauses()
             return
         }
+        cancelPendingWindowCoverageResume()
         guard !windowCoveragePausedScreenIDs.isEmpty else { return }
         let toResume = windowCoveragePausedScreenIDs
         windowCoveragePausedScreenIDs.removeAll()
@@ -2219,4 +2404,5 @@ private struct WindowSnapshot: @unchecked Sendable {
     let screenFrames: [String: CGRect]
     let windows: [Window]
     let excludedProcessIDs: Set<pid_t>
+    let effectOverlayProcessIDs: Set<pid_t>
 }

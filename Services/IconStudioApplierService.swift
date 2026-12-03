@@ -398,18 +398,10 @@ final class IconStudioApplierService: @unchecked Sendable {
                     }
                 }
             } else if !isFolder {
-                if Self.appManagementPermissionStatus().needsGuidance {
-                    immediateResults.append(IconApplyItemResult(
-                        appPath: op.appPath,
-                        appName: op.appName,
-                        succeeded: false,
-                        usedAdmin: false,
-                        errorMessage: t("iconStudio.error.appManagementRequired"),
-                        needsAppManagementPermission: true
-                    ))
-                } else {
-                    pendingAdminOps.append(op)
-                }
+                // 不再被不可靠的 TCCAccessPreflight(notDetermined) 提前拦死：
+                // root:wheel（如 Mac App Store 应用）必须进入 Tier 2 管理员授权弹窗；
+                // 若实际写入被 TCC App Management 拦截（EPERM），再返回精确权限引导。
+                pendingAdminOps.append(op)
             } else {
                 immediateResults.append(IconApplyItemResult(
                     appPath: op.appPath,
@@ -607,14 +599,18 @@ final class IconStudioApplierService: @unchecked Sendable {
         }
 
         guard ok else {
-            let needsTCC = isAppBundle && Self.appManagementPermissionStatus().needsGuidance
+            let probeErr = isAppBundle ? Self.probeBundleWriteErrno(at: op.appPath) : 0
+            let needsTCC = isAppBundle && (
+                probeErr == EPERM || Self.appManagementPermissionStatus() == .denied
+            )
             return IconApplyItemResult(
                 appPath: op.appPath,
                 appName: op.appName,
                 succeeded: false,
                 usedAdmin: false,
                 errorMessage: needsTCC ? t("iconStudio.error.appManagementRequired") : t("iconStudio.error.setIconFailed"),
-                needsAppManagementPermission: needsTCC
+                needsAppManagementPermission: needsTCC,
+                rawErrorDetail: "direct setIcon returned false (probeErrno=\(probeErr))"
             )
         }
 
@@ -635,7 +631,50 @@ final class IconStudioApplierService: @unchecked Sendable {
         )
     }
 
-    // MARK: - Tier 2：单次管理员弹窗批量写入（JXA）
+    /// 仅在直写失败后调用的无害写入探测，用真实 POSIX errno 区分：
+    /// - `EPERM (1)`：macOS TCC「App 管理」拦截
+    /// - `EACCES (13)`：POSIX 属主/权限不足（如 root:wheel，应走管理员提权）
+    /// - `EROFS (30)`：只读卷（SIP/SSV）
+    /// - `0`：可写（非 TCC 问题）
+    static func probeBundleWriteErrno(at appPath: String) -> Int32 {
+        let probePath = URL(fileURLWithPath: appPath)
+            .appendingPathComponent(".waifux-icon-probe-\(UUID().uuidString)")
+            .path
+        let fd = open(probePath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        if fd >= 0 {
+            close(fd)
+            unlink(probePath)
+            return 0
+        }
+        return errno
+    }
+
+    // MARK: - Tier 2：单次管理员弹窗批量写入（直连 sudo 保持 TCC 归属 + JXA / 预生成 Icon\r 兜底）
+
+    private struct AdminManifestEntry: Codable {
+        let appPath: String
+        let appName: String
+        let action: IconApplyAction
+        let imagePath: String?
+        let stagedIconPath: String?
+    }
+
+    private struct PreparedAdminBatch: Sendable {
+        let tempDir: URL
+        let scriptURL: URL
+        let manifestURL: URL
+    }
+
+    private enum SudoBatchAttemptResult: Sendable {
+        case succeeded([IconApplyItemResult])
+        case wrongPassword
+        case notSudoer
+        case failed(String)
+    }
+
+    private final class SendableDataBox: @unchecked Sendable {
+        var data = Data()
+    }
 
     private func executeAdminBatch(_ ops: [IconApplyOperation]) async -> [IconApplyItemResult] {
         var validatedOps: [IconApplyOperation] = []
@@ -667,59 +706,182 @@ final class IconStudioApplierService: @unchecked Sendable {
             validatedOps.append(op)
         }
 
-        guard !validatedOps.isEmpty else { return preFailed }
+        let opsToRun = validatedOps
+        guard !opsToRun.isEmpty else { return preFailed }
 
-        let adminResults: [IconApplyItemResult] = await Task.detached(priority: .userInitiated) {
-            do {
-                let rawResults = try Self.runJXABatchWithAdminPrompt(validatedOps)
-                let tccStatus = Self.appManagementPermissionStatus()
-                return rawResults.map { item in
-                    let hasCustom = IconStudioAppDiscoveryService.hasCustomIcon(at: item.appPath)
-                    let matchingOp = validatedOps.first { $0.appPath == item.appPath }
-                    let expectedCustom = matchingOp?.action == .set
-                    let verified = item.succeeded && (hasCustom == expectedCustom)
-                    let looksLikeTCCFailure = !verified && (
-                        tccStatus != .authorized ||
-                        (item.errorMessage?.contains("setIcon returned false") == true)
-                    )
-                    let resolvedMessage: String?
-                    if verified {
-                        resolvedMessage = nil
-                    } else if looksLikeTCCFailure {
-                        resolvedMessage = t("iconStudio.error.appManagementRequired")
-                    } else {
-                        resolvedMessage = item.errorMessage ?? t("iconStudio.error.writeVerifyFailed")
-                    }
-                    return IconApplyItemResult(
-                        appPath: item.appPath,
-                        appName: item.appName,
-                        succeeded: verified,
-                        usedAdmin: true,
-                        errorMessage: resolvedMessage,
-                        needsAppManagementPermission: looksLikeTCCFailure
-                    )
-                }
-            } catch {
-                return validatedOps.map { op in
-                    IconApplyItemResult(
-                        appPath: op.appPath,
-                        appName: op.appName,
-                        succeeded: false,
-                        usedAdmin: true,
-                        errorMessage: error.localizedDescription
-                    )
-                }
+        let prepared: PreparedAdminBatch
+        do {
+            prepared = try await Task.detached(priority: .userInitiated) {
+                try Self.prepareStagedAdminBatch(opsToRun)
+            }.value
+        } catch {
+            let failed = opsToRun.map { op in
+                IconApplyItemResult(
+                    appPath: op.appPath,
+                    appName: op.appName,
+                    succeeded: false,
+                    usedAdmin: true,
+                    errorMessage: error.localizedDescription,
+                    rawErrorDetail: error.localizedDescription
+                )
             }
-        }.value
+            return preFailed + failed
+        }
+        defer { try? FileManager.default.removeItem(at: prepared.tempDir) }
+
+        let maxAttempts = 3
+        var rawResults: [IconApplyItemResult]?
+        var terminalError: Error?
+
+        for attempt in 0..<maxAttempts {
+            guard let password = await Self.promptAdminPassword(
+                for: opsToRun,
+                showWrongPasswordHint: attempt > 0
+            ) else {
+                terminalError = IconStudioApplyError.adminCancelled
+                break
+            }
+
+            // 重要：绝不使用 `osascript do shell script ... with administrator privileges`！
+            // macOS 15+/26+/27 上它走 system/com.apple.security.authtrampoline (launchd[1] 系统域守护进程)，
+            // 会彻底切断 WaifuX 的进程树与 TCC Responsible Process 链，导致即便 WaifuX 已获「App 管理」授权，
+            // 写入 Mac App Store (root:wheel) 应用仍被 sandboxd 报 missing 'auth_value' 拦截 (EPERM)。
+            // 直接 posix_spawn `/usr/bin/sudo -k -S` 作为 WaifuX 子进程，既能继承 WaifuX 的 TCC 归属，
+            // 又能获得真实 ruid=0/euid=0 权限，且绝不修改 /etc/sudoers。
+            let scriptURL = prepared.scriptURL
+            let manifestURL = prepared.manifestURL
+            let outcome = await Task.detached(priority: .userInitiated) {
+                Self.runSudoJXABatch(
+                    scriptURL: scriptURL,
+                    manifestURL: manifestURL,
+                    password: password
+                )
+            }.value
+
+            switch outcome {
+            case .succeeded(let items):
+                rawResults = items
+            case .wrongPassword:
+                if attempt < maxAttempts - 1 {
+                    continue
+                }
+                terminalError = IconStudioApplyError.launchFailed(t("iconStudio.error.adminAuthFailed"))
+            case .notSudoer:
+                terminalError = IconStudioApplyError.launchFailed(t("iconStudio.error.adminNotSudoer"))
+            case .failed(let detail):
+                terminalError = IconStudioApplyError.launchFailed(detail)
+            }
+            break
+        }
+
+        guard let rawResults else {
+            let errText = terminalError?.localizedDescription ?? t("iconStudio.error.invalidAdminResponse")
+            let failed = opsToRun.map { op in
+                IconApplyItemResult(
+                    appPath: op.appPath,
+                    appName: op.appName,
+                    succeeded: false,
+                    usedAdmin: true,
+                    errorMessage: errText,
+                    rawErrorDetail: errText
+                )
+            }
+            return preFailed + failed
+        }
+
+        let tccStatus = Self.appManagementPermissionStatus()
+        let adminResults = rawResults.map { item in
+            let hasCustom = IconStudioAppDiscoveryService.hasCustomIcon(at: item.appPath)
+            let matchingOp = opsToRun.first { $0.appPath == item.appPath }
+            let expectedCustom = matchingOp?.action == .set
+            let verified = item.succeeded && (hasCustom == expectedCustom)
+            let rawErr = item.errorMessage ?? ""
+            let lowerErr = rawErr.lowercased()
+            let looksLikeTCCFailure = !verified && (
+                tccStatus == .denied ||
+                lowerErr.contains("operation not permitted") ||
+                lowerErr.contains("eperm")
+            )
+            let resolvedMessage: String?
+            if verified {
+                resolvedMessage = nil
+            } else if looksLikeTCCFailure {
+                resolvedMessage = t("iconStudio.error.appManagementRequired")
+            } else if !rawErr.isEmpty {
+                resolvedMessage = rawErr
+            } else {
+                resolvedMessage = t("iconStudio.error.writeVerifyFailed")
+            }
+            return IconApplyItemResult(
+                appPath: item.appPath,
+                appName: item.appName,
+                succeeded: verified,
+                usedAdmin: true,
+                errorMessage: resolvedMessage,
+                needsAppManagementPermission: looksLikeTCCFailure,
+                rawErrorDetail: rawErr.isEmpty ? nil : rawErr
+            )
+        }
 
         return preFailed + adminResults
     }
 
     /// 供单元测试验证 JXA 执行逻辑的纯脚本构建器。
+    /// 优先调用原生 `NSWorkspace.setIcon(..., options: 2)` 并校验磁盘标志位；
+    /// 若在 root 会话下 AppKit 拒写或未落盘，自动回退到主进程 GUI 预生成的原生 `Icon\r`（含完整 ResourceFork）
+    /// + `com.apple.FinderInfo` 标志位写入，并透传真实 macOS 错误（如 Operation not permitted / Read-only file system）。
     static func buildJXABatchScript() -> String {
         """
         ObjC.import("AppKit");
         ObjC.import("Foundation");
+        function runExec(launchPath, args) {
+          const task = $.NSTask.alloc.init;
+          task.launchPath = launchPath;
+          task.arguments = args;
+          const outPipe = $.NSPipe.pipe;
+          const errPipe = $.NSPipe.pipe;
+          task.standardOutput = outPipe;
+          task.standardError = errPipe;
+          task.launch;
+          task.waitUntilExit;
+          const outData = outPipe.fileHandleForReading.readDataToEndOfFile;
+          const errData = errPipe.fileHandleForReading.readDataToEndOfFile;
+          const stdout = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || "";
+          const stderr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || "";
+          return { status: Number(task.terminationStatus), stdout: stdout.trim(), stderr: stderr.trim() };
+        }
+        function hasFinderCustomIconFlag(appPath) {
+          const readRes = runExec("/usr/bin/xattr", ["-px", "com.apple.FinderInfo", appPath]);
+          if (readRes.status !== 0 || readRes.stdout.length === 0) return false;
+          const hex = readRes.stdout.replace(/[^0-9a-fA-F]/g, "");
+          if (hex.length < 18) return false;
+          const byte8 = parseInt(hex.slice(16, 18), 16) || 0;
+          return (byte8 & 0x04) !== 0;
+        }
+        function setFinderCustomIconFlag(appPath, enabled) {
+          const readRes = runExec("/usr/bin/xattr", ["-px", "com.apple.FinderInfo", appPath]);
+          const bytes = new Array(32).fill(0);
+          if (readRes.status === 0 && readRes.stdout.length > 0) {
+            const hex = readRes.stdout.replace(/[^0-9a-fA-F]/g, "");
+            for (let i = 0; i < 32 && (i * 2 + 1) < hex.length; i++) {
+              bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16) || 0;
+            }
+          }
+          if (enabled) {
+            bytes[8] = (bytes[8] | 0x04) & 0xFF;
+          } else {
+            bytes[8] = (bytes[8] & (~0x04)) & 0xFF;
+          }
+          const allZero = bytes.every(b => b === 0);
+          if (!enabled && allZero) {
+            if (readRes.status !== 0) return { ok: true, stderr: "" };
+            const delRes = runExec("/usr/bin/xattr", ["-d", "com.apple.FinderInfo", appPath]);
+            return { ok: delRes.status === 0, stderr: delRes.stderr };
+          }
+          const hexOut = bytes.map(b => b.toString(16).padStart(2, "0")).join("");
+          const writeRes = runExec("/usr/bin/xattr", ["-wx", "com.apple.FinderInfo", hexOut, appPath]);
+          return { ok: writeRes.status === 0, stderr: writeRes.stderr };
+        }
         function run(argv) {
           const manifestPath = argv[0];
           const data = $.NSData.dataWithContentsOfFile(manifestPath);
@@ -731,8 +893,22 @@ final class IconStudioApplierService: @unchecked Sendable {
           for (const op of ops) {
             try {
               let ok = false;
+              let detailErr = null;
+              const dstIcon = op.appPath + "/Icon\\r";
               if (op.action === "remove") {
                 ok = Boolean(ws.setIconForFileOptions($(), op.appPath, 0));
+                if (ok && (hasFinderCustomIconFlag(op.appPath) || fm.fileExistsAtPath(dstIcon))) {
+                  ok = false;
+                }
+                if (!ok) {
+                  const flagRes = setFinderCustomIconFlag(op.appPath, false);
+                  const rmRes = runExec("/bin/rm", ["-f", dstIcon]);
+                  if (flagRes.ok && rmRes.status === 0) {
+                    ok = true;
+                  } else {
+                    detailErr = flagRes.stderr || rmRes.stderr || "NSWorkspace.setIcon(nil) returned false";
+                  }
+                }
               } else {
                 const img = $.NSImage.alloc.initWithContentsOfFile(op.imagePath);
                 if (!img || img.isNil()) {
@@ -740,12 +916,29 @@ final class IconStudioApplierService: @unchecked Sendable {
                   continue;
                 }
                 ok = Boolean(ws.setIconForFileOptions(img, op.appPath, 2));
+                if (ok && (!hasFinderCustomIconFlag(op.appPath) || !fm.fileExistsAtPath(dstIcon))) {
+                  ok = false;
+                }
+                if (!ok && op.stagedIconPath) {
+                  const cpRes = runExec("/usr/bin/ditto", [op.stagedIconPath, dstIcon]);
+                  if (cpRes.status === 0) {
+                    runExec("/bin/chmod", ["644", dstIcon]);
+                    const flagRes = setFinderCustomIconFlag(op.appPath, true);
+                    if (flagRes.ok) {
+                      ok = true;
+                    } else {
+                      detailErr = flagRes.stderr || "xattr com.apple.FinderInfo failed";
+                    }
+                  } else {
+                    detailErr = cpRes.stderr || "ditto Icon\\\\r failed";
+                  }
+                }
               }
               if (ok) {
                 fm.setAttributesOfItemAtPathError($({ NSFileModificationDate: $.NSDate.date }), op.appPath, $());
                 ws.noteFileSystemChanged(op.appPath);
               }
-              out.push({ appPath: op.appPath, appName: op.appName, succeeded: ok, usedAdmin: true, errorMessage: ok ? null : "NSWorkspace.setIcon returned false" });
+              out.push({ appPath: op.appPath, appName: op.appName, succeeded: ok, usedAdmin: true, errorMessage: ok ? null : (detailErr || "NSWorkspace.setIcon returned false") });
             } catch (e) {
               out.push({ appPath: op.appPath, appName: op.appName, succeeded: false, usedAdmin: true, errorMessage: String(e) });
             }
@@ -755,60 +948,215 @@ final class IconStudioApplierService: @unchecked Sendable {
         """
     }
 
-    private static func runJXABatchWithAdminPrompt(_ ops: [IconApplyOperation]) throws -> [IconApplyItemResult] {
+    private static func prepareStagedAdminBatch(
+        _ ops: [IconApplyOperation]
+    ) throws -> PreparedAdminBatch {
         let fm = FileManager.default
+        let ws = NSWorkspace.shared
         let tempDir = fm.temporaryDirectory.appendingPathComponent("waifux-icon-batch-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: tempDir) }
 
-        let manifestURL = tempDir.appendingPathComponent("manifest.json")
-        let scriptURL = tempDir.appendingPathComponent("apply.js")
+        do {
+            // 在当前 GUI 进程预生成 Apple 原生 Icon\r（含完整 ResourceFork + 隐藏 FinderInfo），
+            // 供 root 提权脚本在 NSWorkspace.setIcon 不可用或未落盘时无缝兜底。
+            var entries: [AdminManifestEntry] = []
+            for (idx, op) in ops.enumerated() {
+                var stagedIconPath: String?
+                if op.action == .set,
+                   let imgPath = op.imagePath,
+                   let img = NSImage(contentsOfFile: imgPath) {
+                    let stageDir = tempDir.appendingPathComponent("stage-\(idx)", isDirectory: true)
+                    try? fm.createDirectory(at: stageDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    if ws.setIcon(img, forFile: stageDir.path, options: .excludeQuickDrawElementsIconCreationOption) {
+                        let candidate = stageDir.appendingPathComponent("Icon\r").path
+                        if fm.fileExists(atPath: candidate) {
+                            stagedIconPath = candidate
+                        }
+                    }
+                }
+                entries.append(AdminManifestEntry(
+                    appPath: op.appPath,
+                    appName: op.appName,
+                    action: op.action,
+                    imagePath: op.imagePath,
+                    stagedIconPath: stagedIconPath
+                ))
+            }
 
-        let manifestData = try JSONEncoder().encode(ops)
-        try manifestData.write(to: manifestURL, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
+            let manifestURL = tempDir.appendingPathComponent("manifest.json")
+            let scriptURL = tempDir.appendingPathComponent("apply.js")
 
-        let scriptData = Data(buildJXABatchScript().utf8)
-        try scriptData.write(to: scriptURL, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scriptURL.path)
+            let manifestData = try JSONEncoder().encode(entries)
+            try manifestData.write(to: manifestURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
 
-        let shellCmd = "/usr/bin/osascript -l JavaScript \(shellEscape(scriptURL.path)) \(shellEscape(manifestURL.path))"
-        let appleScriptArg = shellCmd
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let appleScript = "do shell script \"\(appleScriptArg)\" with administrator privileges"
+            let scriptData = Data(buildJXABatchScript().utf8)
+            try scriptData.write(to: scriptURL, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scriptURL.path)
 
+            return PreparedAdminBatch(tempDir: tempDir, scriptURL: scriptURL, manifestURL: manifestURL)
+        } catch {
+            try? fm.removeItem(at: tempDir)
+            throw error
+        }
+    }
+
+    @MainActor
+    private static func promptAdminPassword(
+        for ops: [IconApplyOperation],
+        showWrongPasswordHint: Bool
+    ) -> String? {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        if let shield = NSImage(systemSymbolName: "lock.shield.fill", accessibilityDescription: nil) {
+            alert.icon = shield
+        }
+        alert.messageText = t("iconStudio.adminPrompt.title")
+
+        let uniqueNames = Array(NSOrderedSet(array: ops.map(\.appName))) as? [String] ?? ops.map(\.appName)
+        var body: String
+        if uniqueNames.count <= 1 {
+            body = String(format: t("iconStudio.adminPrompt.messageSingle"), uniqueNames.first ?? "")
+        } else {
+            let preview = uniqueNames.prefix(3).joined(separator: "、")
+            body = String(format: t("iconStudio.adminPrompt.messageMultiple"), preview, uniqueNames.count)
+        }
+        if showWrongPasswordHint {
+            body += "\n\n" + t("iconStudio.adminPrompt.wrongPassword")
+        }
+        alert.informativeText = body
+
+        let passwordField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 296, height: 24))
+        passwordField.placeholderString = t("iconStudio.adminPrompt.placeholder")
+        alert.accessoryView = passwordField
+
+        alert.addButton(withTitle: t("iconStudio.adminPrompt.confirm"))
+        alert.addButton(withTitle: t("iconStudio.adminPrompt.cancel"))
+        alert.layout()
+        alert.window.initialFirstResponder = passwordField
+        NSApp.activate(ignoringOtherApps: true)
+
+        let response = alert.runModal()
+        let entered = passwordField.stringValue
+        passwordField.stringValue = ""
+        guard response == .alertFirstButtonReturn else {
+            return nil
+        }
+        return entered
+    }
+
+    private static func runSudoJXABatch(
+        scriptURL: URL,
+        manifestURL: URL,
+        password: String
+    ) -> SudoBatchAttemptResult {
         let process = Process()
+        let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", appleScript]
+
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = [
+            "-k",
+            "-S",
+            "-p",
+            "",
+            "--",
+            "/usr/bin/osascript",
+            "-l",
+            "JavaScript",
+            scriptURL.path,
+            manifestURL.path,
+        ]
+        process.standardInput = inPipe
         process.standardOutput = outPipe
         process.standardError = errPipe
 
         do {
             try process.run()
         } catch {
-            throw IconStudioApplyError.launchFailed(error.localizedDescription)
+            try? inPipe.fileHandleForWriting.close()
+            return .failed(error.localizedDescription)
         }
-        process.waitUntilExit()
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        // 并发消费 stdout/stderr，防止大输出阻塞管道；密码仅经匿名 stdin 管道一次性送达并立即关闭。
+        let outBox = SendableDataBox()
+        let errBox = SendableDataBox()
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outHandle.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errHandle.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        if let pwData = (password + "\n").data(using: .utf8) {
+            try? inPipe.fileHandleForWriting.write(contentsOf: pwData)
+        }
+        try? inPipe.fileHandleForWriting.close()
+
+        process.waitUntilExit()
+        readGroup.wait()
+
+        let outData = outBox.data
+        let errStr = (String(data: errBox.data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         if process.terminationStatus != 0 {
-            if errStr.contains("-128") || errStr.localizedCaseInsensitiveContains("User canceled") {
-                throw IconStudioApplyError.adminCancelled
+            if isSudoNotAllowed(errStr) {
+                return .notSudoer
             }
-            throw IconStudioApplyError.launchFailed(errStr.isEmpty ? "osascript exit \(process.terminationStatus)" : errStr)
+            if isSudoAuthFailure(errStr) {
+                return .wrongPassword
+            }
+            return .failed(errStr.isEmpty ? "sudo exit \(process.terminationStatus)" : errStr)
         }
 
-        let trimmedOut = (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let jsonData = trimmedOut.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([IconApplyItemResult].self, from: jsonData) else {
-            throw IconStudioApplyError.invalidAdminResponse
+        guard let decoded = parseAdminJSONOutput(outData) else {
+            return .failed(t("iconStudio.error.invalidAdminResponse"))
         }
-        return decoded
+        return .succeeded(decoded)
+    }
+
+    static func isSudoAuthFailure(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        return lower.contains("incorrect password")
+            || lower.contains("sorry, try again")
+            || lower.contains("no password was provided")
+            || lower.contains("authentication failure")
+    }
+
+    static func isSudoNotAllowed(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        return lower.contains("not in the sudoers file")
+            || lower.contains("is not allowed to execute")
+            || lower.contains("may not run sudo")
+    }
+
+    static func parseAdminJSONOutput(_ data: Data) -> [IconApplyItemResult]? {
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let directData = trimmed.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([IconApplyItemResult].self, from: directData) {
+            return decoded
+        }
+        if let start = trimmed.firstIndex(of: "["),
+           let end = trimmed.lastIndex(of: "]"),
+           start <= end {
+            let slice = String(trimmed[start...end])
+            if let sliceData = slice.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([IconApplyItemResult].self, from: sliceData) {
+                return decoded
+            }
+        }
+        return nil
     }
 
     // MARK: - 路径白名单校验
@@ -840,9 +1188,5 @@ final class IconStudioApplierService: @unchecked Sendable {
         guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return false }
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
         return ["icns", "png", "jpg", "jpeg", "tiff", "webp", "heic"].contains(ext)
-    }
-
-    private static func shellEscape(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

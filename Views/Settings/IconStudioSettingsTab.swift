@@ -13,7 +13,7 @@ struct IconStudioSettingsTab: View {
     @State private var quotaSnapshot = IconAPIQuotaSnapshot(configuredKeyCount: 0, usedThisMonth: 0, monthlyLimitTotal: 0)
     @State private var monthlyLimitPerKey: Int = 50
     @State private var autoFetchOnSelect: Bool = true
-    @State private var autoRefreshDock: Bool = true
+    @State private var autoRefreshDock: Bool = false
     @State private var checkUpdatesOnOpen: Bool = true
     @State private var scanFolders: [String] = []
     @State private var cacheStats: (entryCount: Int, bytes: Int64) = (0, 0)
@@ -148,6 +148,7 @@ struct IconStudioSettingsTab: View {
                 Button(t("settings.iconStudio.resetQuota")) {
                     IconStudioAPIQuotaTracker.shared.resetUsage()
                     reloadState()
+                    notifyConfigurationChanged()
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color(hex: "0A84FF"))
@@ -165,6 +166,7 @@ struct IconStudioSettingsTab: View {
                         monthlyLimitPerKey = newVal
                         IconStudioAPIQuotaTracker.shared.perKeyMonthlyLimit = newVal
                         reloadState()
+                        notifyConfigurationChanged()
                     }
                 )) {
                     Text("50 (Free)").tag(50)
@@ -249,6 +251,7 @@ struct IconStudioSettingsTab: View {
                     Button {
                         IconStudioAppDiscoveryService.shared.removeCustomScanFolder(folder)
                         reloadState()
+                        notifyConfigurationChanged(rescanApps: true)
                     } label: {
                         Image(systemName: "minus.circle")
                             .foregroundStyle(.white.opacity(0.5))
@@ -299,7 +302,7 @@ struct IconStudioSettingsTab: View {
         monthlyLimitPerKey = IconStudioAPIQuotaTracker.shared.perKeyMonthlyLimit
         let defaults = WaifuXPreferences.shared
         autoFetchOnSelect = defaults.object(forKey: IconStudioViewModel.autoFetchPrefKey) as? Bool ?? true
-        autoRefreshDock = defaults.object(forKey: IconStudioViewModel.autoRefreshDockPrefKey) as? Bool ?? true
+        autoRefreshDock = defaults.object(forKey: IconStudioViewModel.autoRefreshDockPrefKey) as? Bool ?? false
         checkUpdatesOnOpen = defaults.object(forKey: IconStudioViewModel.checkUpdatesPrefKey) as? Bool ?? true
         scanFolders = IconStudioAppDiscoveryService.shared.customScanFolders()
         cacheStats = MacOSIconsAPIService.shared.searchCacheStats()
@@ -313,6 +316,7 @@ struct IconStudioSettingsTab: View {
             testStatusIsSuccess = true
             testStatusMessage = t("settings.iconStudio.keySaved")
             reloadState()
+            notifyConfigurationChanged()
         } catch {
             testStatusIsSuccess = false
             testStatusMessage = error.localizedDescription
@@ -322,6 +326,7 @@ struct IconStudioSettingsTab: View {
     private func removeKey(_ key: String) {
         try? IconStudioKeychainStore.shared.removeKey(key)
         reloadState()
+        notifyConfigurationChanged()
     }
 
     private func testCurrentInputKey() {
@@ -356,6 +361,15 @@ struct IconStudioSettingsTab: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         IconStudioAppDiscoveryService.shared.addCustomScanFolder(url.path)
         reloadState()
+        notifyConfigurationChanged(rescanApps: true)
+    }
+
+    private func notifyConfigurationChanged(rescanApps: Bool = false) {
+        NotificationCenter.default.post(
+            name: .iconStudioConfigurationDidChange,
+            object: nil,
+            userInfo: rescanApps ? ["rescanApps": true] : nil
+        )
     }
 
     private func formattedBytes(_ bytes: Int64) -> String {

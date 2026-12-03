@@ -519,24 +519,36 @@ final class MacOSIconsWebChannel: @unchecked Sendable {
         return request
     }
 
-    /// 单次执行，含一次可重试退避。取消语义与 URLSession 的取消保持一致。
-    private func execute(_ request: URLRequest, retries: Int = 1) async throws -> Data {
+    /// 单次执行：全局限流闸门 + 429 尊重 Retry-After 指数退避。取消语义与 URLSession 一致。
+    private func execute(_ request: URLRequest, retries: Int = 2) async throws -> Data {
         var attempt = 0
         while true {
             try Task.checkCancellation()
+            try await MacOSIconsRateGate.shared.waitTurn()
             do {
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else {
                     throw MacOSIconsWebError.invalidResponse
                 }
                 if (200...299).contains(http.statusCode) {
+                    await MacOSIconsRateGate.shared.noteSuccess()
                     return data
                 }
                 let message = Self.extractMessage(from: data) ?? "HTTP \(http.statusCode)"
                 let error = MacOSIconsWebError.httpError(statusCode: http.statusCode, message: message)
-                if error.isRetryable && attempt < retries {
+                if http.statusCode == 429 {
+                    let retryAfter = MacOSIconsRateGate.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                    await MacOSIconsRateGate.shared.noteRateLimited(retryAfter: retryAfter)
+                    if attempt < retries {
+                        attempt += 1
+                        // 退避间隔与全局冷却对齐，避免冷却没结束就重试再吃 429。
+                        let backoff = retryAfter ?? min(15, 1.5 * pow(2, Double(attempt - 1)))
+                        try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+                        continue
+                    }
+                } else if error.isRetryable && attempt < retries {
                     attempt += 1
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                    try await Task.sleep(nanoseconds: UInt64(min(8, 0.8 * pow(2, Double(attempt - 1))) * 1_000_000_000))
                     continue
                 }
                 throw error
@@ -547,7 +559,7 @@ final class MacOSIconsWebChannel: @unchecked Sendable {
             } catch let urlError as URLError {
                 if attempt < retries {
                     attempt += 1
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                    try await Task.sleep(nanoseconds: UInt64(min(8, 0.8 * pow(2, Double(attempt - 1))) * 1_000_000_000))
                     continue
                 }
                 throw MacOSIconsWebError.transport(urlError.localizedDescription)

@@ -104,8 +104,6 @@ final class IconStudioAppDiscoveryService: @unchecked Sendable {
         var roots = [
             "/Applications",
             homeApps,
-            "/System/Applications",
-            "/System/Applications/Utilities",
         ]
         roots.append(contentsOf: customScanFolders())
 
@@ -178,13 +176,22 @@ final class IconStudioAppDiscoveryService: @unchecked Sendable {
             }
         }
 
+        // 系统自带应用（SIP 只读卷）在 macOS 26/27 上无法用 setIcon 换图标，
+        // 直接不展示：剔除受保护目标，Dock 快照同步剔除，避免「在 Dock 中」筛选残留。
+        discoveredByPath = discoveredByPath.filter { $0.value.writeCapability != .sipProtected }
+        let excludedPaths = Set(dock.allPaths).subtracting(discoveredByPath.keys)
+        var filteredDock = dock
+        filteredDock.pinnedPaths.removeAll { excludedPaths.contains($0) }
+        filteredDock.runningOnlyPaths.removeAll { excludedPaths.contains($0) }
+        filteredDock.allPaths.subtract(excludedPaths)
+
         let sorted = discoveredByPath.values.sorted { lhs, rhs in
             if lhs.isInDock != rhs.isInDock { return lhs.isInDock }
             if let li = lhs.dockIndex, let ri = rhs.dockIndex, li != ri { return li < ri }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
 
-        return (sorted, dock)
+        return (sorted, filteredDock)
     }
 
     func buildAppTarget(

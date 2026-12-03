@@ -95,7 +95,8 @@ final class IconStudioPersistenceStore: @unchecked Sendable {
         _ image: NSImage,
         for app: LocalAppTarget,
         sourceLabel: String,
-        credit: String?
+        credit: String?,
+        assetKey: String? = nil
     ) throws -> CachedCustomIconRecord {
         let fileName = "\(UUID().uuidString).png"
         let fileURL = appliedIconsDir.appendingPathComponent(fileName)
@@ -110,7 +111,8 @@ final class IconStudioPersistenceStore: @unchecked Sendable {
             iconFileName: fileName,
             sourceLabel: sourceLabel,
             credit: credit,
-            appliedAt: Date()
+            appliedAt: Date(),
+            assetKey: assetKey
         )
 
         lock.lock()

@@ -495,7 +495,7 @@ enum ExploreImageColorSampler {
         let h = rep.pixelsHigh
         let bpp = max(rep.bitsPerPixel / 8, 4)
 
-        func average(in rect: (x: Int, y: Int, width: Int, height: Int)) -> (Double, Double, Double) {
+        func average(in rect: (x: Int, y: Int, width: Int, height: Int)) -> (Double, Double, Double)? {
             var r: Double = 0
             var g: Double = 0
             var b: Double = 0
@@ -504,24 +504,30 @@ enum ExploreImageColorSampler {
             let y1 = max(0, rect.y)
             let x2 = min(w, rect.x + rect.width)
             let y2 = min(h, rect.y + rect.height)
+            let totalBytes = rep.bytesPerRow * h
             for y in y1..<y2 {
+                let rowOffset = y * rep.bytesPerRow
                 for x in x1..<x2 {
-                    let o = (y * w + x) * bpp
-                    guard o + 2 < rep.bytesPerRow * h else { continue }
+                    let o = rowOffset + x * bpp
+                    guard o + 3 < totalBytes else { continue }
+                    // 跳过透明边缘像素（macOS 应用图标四周通常有透明留白），避免把采样颜色拉灰。
+                    let alpha = data[o &+ 3]
+                    guard alpha >= 32 else { continue }
                     r += Double(data[o])
                     g += Double(data[o &+ 1])
                     b += Double(data[o &+ 2])
                     n += 1
                 }
             }
-            guard n > 0 else { return (0.15, 0.15, 0.18) }
+            guard n > 0 else { return nil }
             return (r / n / 255, g / n / 255, b / n / 255)
         }
 
+        let fallbackRGB = average(in: (0, 0, w, h)) ?? (0.15, 0.15, 0.18)
         let colW = max(1, w / 3)
-        let a1 = boost(average(in: (0, 0, colW, h)))
-        let a2 = boost(average(in: (colW, 0, colW, h)))
-        let a3 = boost(average(in: (colW * 2, 0, w - colW * 2, h)))
+        let a1 = boost(average(in: (0, 0, colW, h)) ?? fallbackRGB)
+        let a2 = boost(average(in: (colW, 0, colW, h)) ?? fallbackRGB)
+        let a3 = boost(average(in: (colW * 2, 0, w - colW * 2, h)) ?? fallbackRGB)
 
         return (color(from: a1), color(from: a2), color(from: a3))
     }
@@ -808,6 +814,39 @@ final class ExploreAtmosphereController: ObservableObject {
 
             let processed = await Task.detached(priority: .userInitiated) {
                 let small = image.constrainedForAtmosphereBackdrop()
+                let sampledColors = ExploreImageColorSampler.triplet(from: small)
+                return (small, sampledColors)
+            }.value
+
+            guard !Task.isCancelled else { return }
+
+            await MainActor.run {
+                self.referenceImage = processed.0
+                if let (c1, c2, c3) = processed.1 {
+                    self.tint = ExploreAtmosphereTint.fromSampledTriplet(c1, c2, c3)
+                }
+            }
+        }
+    }
+
+    /// 从内存中的 NSImage 更新氛围背景（供图标工坊等本地图标页实时采样取色，零网络延迟）。
+    func updateFromNSImage(_ image: NSImage?, key: String) {
+        guard let image else {
+            resetToFallback()
+            return
+        }
+        if key == activeFirstItemKey, referenceImage != nil {
+            return
+        }
+        activeFirstItemKey = key
+        loadTask?.cancel()
+        loadTask = nil
+
+        // 在后台线程降采样并提取三色，期间保留上一帧 referenceImage 以平滑过渡。
+        let sourceImage = image
+        loadTask = Task {
+            let processed = await Task.detached(priority: .userInitiated) {
+                let small = sourceImage.constrainedForAtmosphereBackdrop(maxEdge: 256)
                 let sampledColors = ExploreImageColorSampler.triplet(from: small)
                 return (small, sampledColors)
             }.value

@@ -196,7 +196,8 @@ final class MacOSIconsAPIService: @unchecked Sendable {
                 if error is IconStudioQuotaError {
                     throw error
                 }
-                if case MacOSIconsAPIError.httpError(let code, _) = error, code == 401 || code == 403 {
+                if case MacOSIconsAPIError.httpError(let code, _) = error, code == 401 || code == 403 || code == 429 {
+                    // 429 是站点级限流，换别名继续打只会加剧，立即上抛。
                     throw error
                 }
             }
@@ -290,6 +291,9 @@ final class MacOSIconsAPIService: @unchecked Sendable {
                 result = try await webChannel.search(query: query, options: options)
             } catch MacOSIconsWebError.cancelled {
                 throw CancellationError()
+            } catch MacOSIconsWebError.httpError(let code, let message) {
+                // 保留 HTTP 状态码（尤其是 429），让上层别名循环与批量匹配的限流熔断生效。
+                throw MacOSIconsAPIError.httpError(statusCode: code, message: message)
             } catch let error as MacOSIconsWebError {
                 throw MacOSIconsAPIError.network(error.localizedDescription)
             }
@@ -304,9 +308,6 @@ final class MacOSIconsAPIService: @unchecked Sendable {
             page += 1
         } while page <= 3
 
-        if collected.isEmpty {
-            throw MacOSIconsAPIError.invalidResponse
-        }
         return collected
     }
 
@@ -628,8 +629,10 @@ final class MacOSIconsAPIService: @unchecked Sendable {
 
     private func executeAuthorizedRequest(_ baseRequest: URLRequest, explicitKey: String?) async throws -> Data {
         let configuredKeys = IconStudioKeychainStore.shared.loadKeys()
-        var exhaustedKeys = Set<String>()
+        let exhaustedKeys = Set<String>()
+        var cooledKeys = Set<String>()
         var retries = 0
+        var last429RetryAfter: TimeInterval?
 
         while true {
             try Task.checkCancellation()
@@ -637,9 +640,10 @@ final class MacOSIconsAPIService: @unchecked Sendable {
             if let explicitKey {
                 key = explicitKey
             } else {
+                // 月度配额耗尽的 Key 与本轮 429 冷却中的 Key 都跳过。
                 key = try IconStudioAPIQuotaTracker.shared.pickAuthorizedKey(
                     from: configuredKeys,
-                    excluding: exhaustedKeys
+                    excluding: exhaustedKeys.union(cooledKeys)
                 )
             }
 
@@ -648,6 +652,7 @@ final class MacOSIconsAPIService: @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
 
             do {
+                try await MacOSIconsRateGate.shared.waitTurn()
                 let (data, response) = try await session.data(for: req)
                 guard let http = response as? HTTPURLResponse else {
                     throw MacOSIconsAPIError.invalidResponse
@@ -661,13 +666,31 @@ final class MacOSIconsAPIService: @unchecked Sendable {
                 }
 
                 if http.statusCode == 200 {
+                    await MacOSIconsRateGate.shared.noteSuccess()
                     return data
                 }
 
                 let message = Self.extractErrorMessage(from: data) ?? "HTTP \(http.statusCode)"
-                if http.statusCode == 429 && explicitKey == nil && configuredKeys.count > 1 {
-                    exhaustedKeys.insert(key)
-                    continue
+                if http.statusCode == 429 {
+                    let retryAfter = MacOSIconsRateGate.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                    last429RetryAfter = retryAfter
+                    await MacOSIconsRateGate.shared.noteRateLimited(retryAfter: retryAfter)
+                    if explicitKey == nil && configuredKeys.count > 1 {
+                        // 换 Key 前先等全局冷却，避免无间隔连打加剧限流。
+                        cooledKeys.insert(key)
+                        let othersAvailable = configuredKeys.contains { !cooledKeys.contains($0) && !exhaustedKeys.contains($0) }
+                        if othersAvailable {
+                            continue
+                        }
+                    }
+                    // 单 Key 或全部 Key 冷却中：退避后重试一次，再失败上抛。
+                    if retries < 1 {
+                        retries += 1
+                        let backoff = retryAfter ?? 3
+                        try await Task.sleep(nanoseconds: UInt64(min(30, backoff) * 1_000_000_000))
+                        cooledKeys.removeAll()
+                        continue
+                    }
                 }
                 throw MacOSIconsAPIError.httpError(statusCode: http.statusCode, message: message)
             } catch is CancellationError {
@@ -677,17 +700,24 @@ final class MacOSIconsAPIService: @unchecked Sendable {
             } catch let urlError as URLError where urlError.code == .timedOut {
                 if retries < 1 {
                     retries += 1
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                    try await Task.sleep(nanoseconds: 800_000_000)
                     continue
                 }
                 throw MacOSIconsAPIError.timeout
             } catch let apiError as MacOSIconsAPIError {
                 if apiError.isRetryable && retries < 1 {
                     retries += 1
-                    try await Task.sleep(nanoseconds: 400_000_000)
+                    try await Task.sleep(nanoseconds: 800_000_000)
                     continue
                 }
                 throw apiError
+            } catch let quotaError as IconStudioQuotaError {
+                // 所有 Key 都在 429 冷却中时，上抛限流错误而非配额耗尽。
+                if case .quotaExhausted = quotaError, !cooledKeys.isEmpty {
+                    let retryAfter = last429RetryAfter ?? 3
+                    throw MacOSIconsAPIError.httpError(statusCode: 429, message: "retry after \(Int(retryAfter))s")
+                }
+                throw quotaError
             } catch {
                 throw MacOSIconsAPIError.network(error.localizedDescription)
             }

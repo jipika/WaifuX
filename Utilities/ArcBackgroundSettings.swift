@@ -53,6 +53,7 @@ final class ArcBackgroundSettings: ObservableObject {
     @Published var exploreGrainWallpaper: Double = 0.5
     @Published var exploreGrainAnime: Double = 0.5
     @Published var exploreGrainMedia: Double = 0.5
+    @Published var exploreGrainIconStudio: Double = 0.5
     /// 当前实际是否为浅色模式（只读，由 themeMode + 系统主题计算）
     @Published private(set) var isLightMode: Bool = false
 
@@ -108,7 +109,8 @@ final class ArcBackgroundSettings: ObservableObject {
             $compactMode.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $exploreGrainWallpaper.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $exploreGrainAnime.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-            $exploreGrainMedia.dropFirst().map { _ in () }.eraseToAnyPublisher()
+            $exploreGrainMedia.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $exploreGrainIconStudio.dropFirst().map { _ in () }.eraseToAnyPublisher()
         )
         .filter { [weak self] _ in self?.isReloadingPreferences == false }
         .map { [weak self] _ in self?.preferenceWriteGeneration }
@@ -225,6 +227,8 @@ final class ArcBackgroundSettings: ObservableObject {
         exploreGrainAnime = ga > 0 ? ga : 0.5
         let gm = defaults.double(forKey: "explore_grain_media")
         exploreGrainMedia = gm > 0 ? gm : 0.5
+        let gi = defaults.double(forKey: "explore_grain_icon_studio")
+        exploreGrainIconStudio = gi > 0 ? gi : 0.5
     }
 
     private func saveSettings() {
@@ -241,6 +245,7 @@ final class ArcBackgroundSettings: ObservableObject {
         defaults.set(exploreGrainWallpaper, forKey: "explore_grain_wallpaper")
         defaults.set(exploreGrainAnime, forKey: "explore_grain_anime")
         defaults.set(exploreGrainMedia, forKey: "explore_grain_media")
+        defaults.set(exploreGrainIconStudio, forKey: "explore_grain_icon_studio")
     }
 }
 

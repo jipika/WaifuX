@@ -5,6 +5,7 @@ import Foundation
 
 extension Notification.Name {
     static let openIconStudioSettings = Notification.Name("com.waifux.openIconStudioSettings")
+    static let iconStudioConfigurationDidChange = Notification.Name("com.waifux.iconStudioConfigurationDidChange")
 }
 
 // MARK: - 写入权限分级
@@ -203,6 +204,8 @@ struct CachedCustomIconRecord: Codable, Identifiable, Equatable, Sendable {
     let sourceLabel: String
     let credit: String?
     var appliedAt: Date
+    /// 记录最近一次应用所使用的资产 key（如 `remote:<id>` / `local:<path>` / `fav:<id>`），用于在图标墙标注当前选中项。
+    var assetKey: String?
 }
 
 struct FavoriteIconRecord: Codable, Identifiable, Hashable, Sendable {
@@ -319,8 +322,10 @@ enum AppManagementPermissionStatus: String, Equatable, Sendable {
     case notDetermined
     case unknown
 
+    /// macOS 不提供可靠的全局 App Management 状态 API：TCCAccessPreflight 即使已授权也常返回 notDetermined (2)。
+    /// 因此只有显式 denied (1) 才在预检阶段主动挂横幅，其余交给真实写入 EPERM 探测触发引导。
     var needsGuidance: Bool {
-        self == .denied || self == .notDetermined
+        self == .denied
     }
 }
 
@@ -331,6 +336,7 @@ struct IconApplyItemResult: Codable, Sendable {
     let usedAdmin: Bool
     let errorMessage: String?
     let needsAppManagementPermission: Bool
+    let rawErrorDetail: String?
 
     init(
         appPath: String,
@@ -338,7 +344,8 @@ struct IconApplyItemResult: Codable, Sendable {
         succeeded: Bool,
         usedAdmin: Bool,
         errorMessage: String?,
-        needsAppManagementPermission: Bool = false
+        needsAppManagementPermission: Bool = false,
+        rawErrorDetail: String? = nil
     ) {
         self.appPath = appPath
         self.appName = appName
@@ -346,10 +353,11 @@ struct IconApplyItemResult: Codable, Sendable {
         self.usedAdmin = usedAdmin
         self.errorMessage = errorMessage
         self.needsAppManagementPermission = needsAppManagementPermission
+        self.rawErrorDetail = rawErrorDetail
     }
 
     private enum CodingKeys: String, CodingKey {
-        case appPath, appName, succeeded, usedAdmin, errorMessage, needsAppManagementPermission
+        case appPath, appName, succeeded, usedAdmin, errorMessage, needsAppManagementPermission, rawErrorDetail
     }
 
     init(from decoder: Decoder) throws {
@@ -360,6 +368,7 @@ struct IconApplyItemResult: Codable, Sendable {
         usedAdmin = try container.decode(Bool.self, forKey: .usedAdmin)
         errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
         needsAppManagementPermission = try container.decodeIfPresent(Bool.self, forKey: .needsAppManagementPermission) ?? false
+        rawErrorDetail = try container.decodeIfPresent(String.self, forKey: .rawErrorDetail)
     }
 }
 

@@ -2,14 +2,17 @@ import AppKit
 import Kingfisher
 import SwiftUI
 
-// MARK: - 桌面 Dock 实时预览条（macOS 26/27 原生 Liquid Glass 托盘）
+// MARK: - 桌面 Dock 实时预览条（暗色玻璃托盘 + 单项 Equatable 隔离开销）
 
 struct IconStudioDockPreviewBar: View {
     @ObservedObject var viewModel: IconStudioViewModel
     var isBatchPreviewMode: Bool = false
     var onOpenSettings: (() -> Void)? = nil
 
-    @State private var hoveredAppID: String?
+    @Environment(\.explorePageAtmosphereTint) private var atmosphereTint
+    @Namespace private var previewModeNamespace
+
+    private let txt = ArcTextColors(isLightMode: false)
 
     private var displayedDockApps: [LocalAppTarget] {
         if isBatchPreviewMode {
@@ -27,228 +30,228 @@ struct IconStudioDockPreviewBar: View {
             headerRow
             dockShowcaseStrip
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .iconStudioDarkPanel(
+            cornerRadius: 20,
+            tint: atmosphereTint.primary,
+            fillOpacity: 0.66,
+            shadowOpacity: 0.22,
+            shadowRadius: 12,
+            shadowY: 5
+        )
     }
 
-    // MARK: - 无边框标注行
+    // MARK: - 标注行
 
     @ViewBuilder
     private var headerRow: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Text(t("iconStudio.dockPreview.title"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.52))
+            Image(systemName: "dock.rectangle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(atmosphereTint.primary)
 
-                Text("· \(displayedDockApps.count)")
-                    .font(.system(size: 11.5, weight: .medium))
+            Text(t("iconStudio.dockPreview.title"))
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(txt.primary.opacity(0.94))
+
+            if !displayedDockApps.isEmpty {
+                Text("\(displayedDockApps.count)")
+                    .font(.caption2.weight(.semibold))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.36))
+                    .foregroundStyle(txt.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
             }
 
             Spacer(minLength: 12)
 
             if isBatchPreviewMode {
-                batchCompareSegmentedToggle
+                batchPreviewModeSwitch
             }
         }
     }
 
-    private var batchCompareSegmentedToggle: some View {
+    private var batchPreviewModeSwitch: some View {
         HStack(spacing: 4) {
-            compareToggleButton(
-                title: t("iconStudio.batch.compareOriginal"),
-                isActive: !viewModel.previewBatchOnDock
-            ) {
-                viewModel.previewBatchOnDock = false
+            batchComparePill(title: t("iconStudio.batch.compareOriginal"), isActive: !viewModel.previewBatchOnDock) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    viewModel.previewBatchOnDock = false
+                }
             }
-            compareToggleButton(
-                title: t("iconStudio.batch.previewNew"),
-                isActive: viewModel.previewBatchOnDock
-            ) {
-                viewModel.previewBatchOnDock = true
+            batchComparePill(title: t("iconStudio.batch.previewNew"), isActive: viewModel.previewBatchOnDock) {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                    viewModel.previewBatchOnDock = true
+                }
             }
         }
-        .padding(4)
-        .liquidGlassSurface(.regular, in: Capsule(style: .continuous), lightweight: true)
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.24), Color.white.opacity(0.06)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.6
-                )
-        )
+        .padding(3)
+        .iconStudioDarkGlassCapsule(level: .prominent, blackTintOpacity: 0.18)
     }
 
-    private func compareToggleButton(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
+    private func batchComparePill(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(isActive ? .white.opacity(0.96) : .white.opacity(0.64))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isActive ? Color.white : txt.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
                 .background {
                     if isActive {
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.14))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(
-                                        LinearGradient(
-                                            colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        ),
-                                        lineWidth: 0.7
-                                    )
-                            )
+                        IconStudioAccentCapsulePill(tint: atmosphereTint.primary)
+                            .matchedGeometryEffect(id: "dockBatchPreviewPill", in: previewModeNamespace)
                     }
                 }
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 悬浮 Liquid Glass Dock 托盘
+    // MARK: - Dock 图标条
 
     private var dockShowcaseStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        let batchByID: [String: BatchIconPlanItem] = isBatchPreviewMode
+            ? Dictionary(uniqueKeysWithValues: viewModel.batchItems.map { ($0.id, $0) })
+            : [:]
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
                 ForEach(displayedDockApps) { app in
-                    dockItemView(app)
+                    let plan = batchByID[app.id]
+                    let previewLocalURL = (isBatchPreviewMode && viewModel.previewBatchOnDock) ? plan?.localPackImageURL : nil
+                    let previewRemoteURL = (isBatchPreviewMode && viewModel.previewBatchOnDock && previewLocalURL == nil)
+                        ? plan?.activeCandidate?.lowResPngURL
+                        : nil
+
+                    DockPreviewItemView(
+                        app: app,
+                        appIcon: viewModel.iconImage(for: app),
+                        previewLocalURL: previewLocalURL,
+                        previewRemoteURL: previewRemoteURL,
+                        isSelected: !isBatchPreviewMode && viewModel.selectedAppID == app.id,
+                        accentTint: atmosphereTint.primary,
+                        onSelect: {
+                            if !isBatchPreviewMode {
+                                viewModel.selectApp(app)
+                            }
+                        }
+                    )
+                    .equatable()
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
         }
-        .scrollClipDisabled()
-        .frame(maxWidth: .infinity)
-        .liquidGlassSurface(
-            .prominent,
-            tint: Color.white.opacity(0.04),
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.26), Color.white.opacity(0.06)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.8
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.24), radius: 16, y: 6)
+    }
+}
+
+// MARK: - 单个 Dock 图标项（自管悬停 + Equatable，滑过不重绘整条 Dock）
+
+private struct DockPreviewItemView: View, @MainActor Equatable {
+    let app: LocalAppTarget
+    let appIcon: NSImage
+    let previewLocalURL: URL?
+    let previewRemoteURL: URL?
+    let isSelected: Bool
+    let accentTint: Color
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+    private let txt = ArcTextColors(isLightMode: false)
+
+    @MainActor static func == (lhs: DockPreviewItemView, rhs: DockPreviewItemView) -> Bool {
+        lhs.app == rhs.app
+            && lhs.appIcon === rhs.appIcon
+            && lhs.previewLocalURL == rhs.previewLocalURL
+            && lhs.previewRemoteURL == rhs.previewRemoteURL
+            && lhs.isSelected == rhs.isSelected
+            && lhs.accentTint == rhs.accentTint
     }
 
-    @ViewBuilder
-    private func dockItemView(_ app: LocalAppTarget) -> some View {
-        let isSelected = !isBatchPreviewMode && viewModel.selectedAppID == app.id
-        let isHovered = hoveredAppID == app.id
-        let batchPlan = isBatchPreviewMode ? viewModel.batchItems.first(where: { $0.id == app.id }) : nil
+    var body: some View {
+        let palette = IconStudioAdaptivePalette(tint: accentTint)
+        Button(action: onSelect) {
+            VStack(spacing: 4) {
+                ZStack(alignment: .bottomTrailing) {
+                    iconView
+                        .frame(width: 44, height: 44)
+                        .padding(4)
+                        .background {
+                            if isSelected || isHovered {
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(isSelected ? palette.darkAccentFill.opacity(0.52) : Color.white.opacity(0.08))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .strokeBorder(
+                                                isSelected ? palette.accentBorder.opacity(0.68) : Color.white.opacity(0.16),
+                                                lineWidth: isSelected ? 1 : 0.6
+                                            )
+                                    )
+                            }
+                        }
 
-        Button {
-            if !isBatchPreviewMode {
-                viewModel.selectApp(app)
-            }
-        } label: {
-            VStack(spacing: 3) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Color.white.opacity(isSelected ? 0.14 : (isHovered ? 0.07 : 0)))
-                        .frame(width: 54, height: 54)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .stroke(
-                                    LinearGradient(
-                                        colors: [
-                                            Color.white.opacity(isSelected ? 0.34 : (isHovered ? 0.14 : 0)),
-                                            Color.white.opacity(isSelected ? 0.10 : (isHovered ? 0.04 : 0)),
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 0.75
-                                )
-                        )
-
-                    dockIconContent(for: app, batchPlan: batchPlan)
-                        .frame(width: 42, height: 42)
-                        .shadow(color: .black.opacity(0.32), radius: 6, y: 3)
+                    if app.hasCustomIcon && app.writeCapability != .sipProtected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(LiquidGlassColors.onlineGreen)
+                            .background(
+                                Circle()
+                                    .fill(Color(hex: "101318").opacity(0.95))
+                                    .padding(1)
+                            )
+                            .offset(x: 1, y: 1)
+                    }
                 }
-                .scaleEffect(isHovered ? 1.12 : 1.0)
-                .offset(y: isHovered ? -4 : 0)
-                .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isHovered)
-                .animation(.easeOut(duration: 0.18), value: isSelected)
+                .scaleEffect(isHovered ? 1.07 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
 
+                Text(app.name)
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? txt.primary : txt.secondary)
+                    .lineLimit(1)
+                    .frame(width: 60)
+
+                // 仅选中的显示发光胶囊，其它仅在真实运行中显示 macOS Dock 运行圆点。
                 Capsule(style: .continuous)
-                    .fill(indicatorColor(for: app, batchPlan: batchPlan, isSelected: isSelected))
-                    .frame(width: isSelected ? 12 : 4, height: 3.5)
-                    .opacity(shouldShowIndicator(for: app, batchPlan: batchPlan, isSelected: isSelected) ? 1 : 0)
-                    .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isSelected)
+                    .fill(
+                        isSelected
+                            ? palette.accentBorder
+                            : (app.isRunning ? txt.secondary.opacity(0.65) : Color.clear)
+                    )
+                    .frame(width: isSelected ? 16 : 4, height: 3)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(app.name)
         .onHover { hovering in
-            hoveredAppID = hovering ? app.id : (hoveredAppID == app.id ? nil : hoveredAppID)
+            isHovered = hovering
         }
     }
 
     @ViewBuilder
-    private func dockIconContent(for app: LocalAppTarget, batchPlan: BatchIconPlanItem?) -> some View {
-        if isBatchPreviewMode, viewModel.previewBatchOnDock, let plan = batchPlan {
-            if let localURL = plan.localPackImageURL, let img = NSImage(contentsOf: localURL) {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFit()
-            } else if let candidate = plan.activeCandidate {
-                KFImage(candidate.lowResPngURL)
-                    .placeholder {
-                        Image(nsImage: viewModel.iconImage(for: app))
-                            .resizable()
-                            .scaledToFit()
-                            .opacity(0.55)
-                    }
-                    .resizable()
-                    .scaledToFit()
-            } else {
-                Image(nsImage: viewModel.iconImage(for: app))
-                    .resizable()
-                    .scaledToFit()
-            }
-        } else {
-            Image(nsImage: viewModel.iconImage(for: app))
+    private var iconView: some View {
+        if let localURL = previewLocalURL {
+            IconStudioFileIconImage(url: localURL, maxPixel: 128)
+        } else if let remoteURL = previewRemoteURL {
+            KFImage(remoteURL)
+                .setProcessor(IconStudioImageProcessors.dockAndBatch)
+                .placeholder {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .scaledToFit()
+                        .opacity(0.55)
+                }
                 .resizable()
                 .scaledToFit()
-                .id(viewModel.iconRevision)
+        } else {
+            Image(nsImage: appIcon)
+                .resizable()
+                .scaledToFit()
         }
-    }
-
-    private func shouldShowIndicator(for app: LocalAppTarget, batchPlan: BatchIconPlanItem?, isSelected: Bool) -> Bool {
-        if isSelected { return true }
-        if isBatchPreviewMode, viewModel.previewBatchOnDock, let plan = batchPlan, plan.isReadyToApply {
-            return true
-        }
-        return app.hasCustomIcon || app.isRunning
-    }
-
-    private func indicatorColor(for app: LocalAppTarget, batchPlan: BatchIconPlanItem?, isSelected: Bool) -> Color {
-        if isBatchPreviewMode, viewModel.previewBatchOnDock, let plan = batchPlan, plan.isReadyToApply {
-            return Color(hex: "60A5FA").opacity(0.92)
-        }
-        if isSelected {
-            return Color.white.opacity(0.92)
-        }
-        if app.hasCustomIcon {
-            return Color(hex: "30D158").opacity(0.88)
-        }
-        return Color.white.opacity(0.45)
     }
 }

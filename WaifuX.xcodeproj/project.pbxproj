@@ -391,6 +391,7 @@
 		962166D6810D9DBABAE8C167 /* DynamicWallpaperItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8461FE463B12837648DB1F26 /* DynamicWallpaperItem.swift */; };
 		96FE65361BEB9CB3B87719B0 /* MobilePushSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 687522FC992369259385825C /* MobilePushSheet.swift */; };
 		970C96DC00B703BCC1B0D1A4 /* AnimeSyncPlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4E643637A1FBB4EC2015BCD /* AnimeSyncPlayView.swift */; };
+		97D61EAEEAD293D4F4A227BB /* MacOSIconsRateGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3A785B99BB14AE1B9F4EEDF /* MacOSIconsRateGate.swift */; };
 		98EBC364A15D61F2DE229D75 /* WaifuXPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08B67008CBA0E630EDEC272D /* WaifuXPreferences.swift */; };
 		9A7485EA381A813D053B9E5F /* AnimeAPIConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82A8A944EA786008B2DE71A0 /* AnimeAPIConfiguration.swift */; };
 		9A8CE8280B51BC6555B59123 /* LoopingVideoBackgroundView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E219ECEDE83361BD4C64D581 /* LoopingVideoBackgroundView.swift */; };
@@ -400,6 +401,7 @@
 		9BAE793C2B7F406F153E9E16 /* AnimeFavoriteStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B51709E119BA664979BCCA7A /* AnimeFavoriteStore.swift */; };
 		9C5E5FD924A0959664746098 /* CloudSyncFileEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2176CEE1D5BD8FF8182EA7B6 /* CloudSyncFileEngine.swift */; };
 		9C99399DC5F0B0993EC7DE28 /* MyLibraryContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D600194FF5989B7E11C9E138 /* MyLibraryContentView.swift */; };
+		9CDEB4D6D8D9FBD20B5E84A5 /* IconStudioThumbnailLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEB89EAD8B6B0F82B4A83B76 /* IconStudioThumbnailLoader.swift */; };
 		9CE57CDB223C276E846511FB /* HeroPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4462B9EB484AA7BCB2E7ADED /* HeroPalette.swift */; };
 		9D363DEB96B284731385E389 /* CachePersistenceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE1F79382529DE877D6E372A /* CachePersistenceService.swift */; };
 		9E7BE88EEDE0EF0FDDCE0574 /* WallpaperDynamicTextParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EB00ACA846F3DBC547A2F3A /* WallpaperDynamicTextParser.swift */; };
@@ -1031,6 +1033,7 @@
 		C0D92ABFFA9F5E05DBC00891 /* WorkshopWallpaper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkshopWallpaper.swift; sourceTree = "<group>"; };
 		C29FB33BEC37A4DFE4E3B207 /* FileIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileIO.swift; sourceTree = "<group>"; };
 		C38AB81E85D322815D6995A0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		C3A785B99BB14AE1B9F4EEDF /* MacOSIconsRateGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOSIconsRateGate.swift; sourceTree = "<group>"; };
 		C4316F2C0312F0FB5F9322E7 /* ContentService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentService.swift; sourceTree = "<group>"; };
 		C50A2C1E05CEFE851FCCE28B /* WallpaperPrefs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperPrefs.swift; sourceTree = "<group>"; };
 		C5A6FAAE3D996B466B7354FC /* LiquidGlassDesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassDesignSystem.swift; sourceTree = "<group>"; };
@@ -1048,6 +1051,7 @@
 		CD4842B1F76A63F8C08BC9A4 /* MenuBarQuickSwitcherController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarQuickSwitcherController.swift; sourceTree = "<group>"; };
 		CDD6C2D290470B8843A1A157 /* MediaExploreViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaExploreViewModel.swift; sourceTree = "<group>"; };
 		CE3727E57F3F09F93DF5B40C /* ContentModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentModels.swift; sourceTree = "<group>"; };
+		CEB89EAD8B6B0F82B4A83B76 /* IconStudioThumbnailLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconStudioThumbnailLoader.swift; sourceTree = "<group>"; };
 		CF73A88F9609C0F1FFF6C2EE /* GlassSheetShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassSheetShell.swift; sourceTree = "<group>"; };
 		CFF7EC2802DEB922E192AE8E /* GitHubHosts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubHosts.swift; sourceTree = "<group>"; };
 		D02249C9918B641C5CE0A130 /* IconStudioKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconStudioKeychainStore.swift; sourceTree = "<group>"; };
@@ -1212,6 +1216,7 @@
 				193203C5461256F1DA85FA07 /* GitHubDNSResolver.swift */,
 				CFF7EC2802DEB922E192AE8E /* GitHubHosts.swift */,
 				4FDF3284B97C8262C69C0105 /* GlassStyle.swift */,
+				CEB89EAD8B6B0F82B4A83B76 /* IconStudioThumbnailLoader.swift */,
 				AB8B239A357D0A8869892193 /* LiquidGlassModifier.swift */,
 				3479366882FB5D5D3091E07B /* LockScreenImagePublication.swift */,
 				7E087E594159B2CA1EFC903C /* NSScreen+Wallpaper.swift */,
@@ -1437,6 +1442,7 @@
 				06A7D355D1916B1DB52A531C /* LockScreenWallpaperService.swift */,
 				18D6AC9201B325C7879D3E50 /* LockScreenWallpaperService.swift.bak */,
 				F50469CDCACDED5C6D9F9A49 /* MacOSIconsAPIService.swift */,
+				C3A785B99BB14AE1B9F4EEDF /* MacOSIconsRateGate.swift */,
 				91846931FC37E4BA28968A56 /* MacOSIconsWebChannel.swift */,
 				2D02D76F3DC7DB2F623B5A75 /* MediaLibraryService.swift */,
 				4327334BCEFE99F8F0378880 /* MediaService.swift */,
@@ -2466,6 +2472,7 @@
 				D9ABE8900195B80EBF4455BE /* IconStudioModels.swift in Sources */,
 				6B434F1E39492F6BDC28C791 /* IconStudioPersistenceStore.swift in Sources */,
 				A7ABFCAB1A84E9BD2FB7F9FB /* IconStudioSettingsTab.swift in Sources */,
+				9CDEB4D6D8D9FBD20B5E84A5 /* IconStudioThumbnailLoader.swift in Sources */,
 				8621D27768176243604FF34C /* IconStudioView.swift in Sources */,
 				43385263837C00421BEB2AD7 /* IconStudioViewModel.swift in Sources */,
 				05E92BFCB32FAA1323074275 /* ImportProgressView.swift in Sources */,
@@ -2513,6 +2520,7 @@
 				9A8CE8280B51BC6555B59123 /* LoopingVideoBackgroundView.swift in Sources */,
 				ADDFDAF1D61DD84818D1EF90 /* MXdmDirectHLS.swift in Sources */,
 				CEFE0C56AB5C7D6D3526EE89 /* MacOSIconsAPIService.swift in Sources */,
+				97D61EAEEAD293D4F4A227BB /* MacOSIconsRateGate.swift in Sources */,
 				43E82B37F78C649EFF819BD5 /* MacOSIconsWebChannel.swift in Sources */,
 				CBA811A7B7DAAFB28B3FADF4 /* MainTab.swift in Sources */,
 				58882A37EB534A3F54004334 /* MangaDetailSheet.swift in Sources */,
@@ -2723,13 +2731,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				OTHER_LDFLAGS = "$(inherited)";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app;
 				PRODUCT_NAME = WaifuX;
@@ -2814,13 +2822,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuXWallpaperExtension/WaifuXWallpaperExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = WaifuXWallpaperExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.wallpaperextension;
 				PRODUCT_NAME = WaifuXWallpaperExtension;
 				SDKROOT = macosx;
@@ -2834,13 +2842,13 @@
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = WaifuXScreenSaver/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.screensaver;
 				PRODUCT_NAME = WaifuXScreenSaver;
 				SDKROOT = macosx;
@@ -2857,13 +2865,13 @@
 				CODE_SIGN_ENTITLEMENTS = BackgroundAgent/BackgroundAgent.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = BackgroundAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				OTHER_LDFLAGS = "$(inherited) $(SRCROOT)/Resources/zip_data.o $(SRCROOT)/Resources/zip_accessor.o";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.helper;
 				PRODUCT_NAME = WaifuXHelper;
@@ -2879,13 +2887,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuXWallpaperExtension/WaifuXWallpaperExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = WaifuXWallpaperExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.wallpaperextension;
 				PRODUCT_NAME = WaifuXWallpaperExtension;
 				SDKROOT = macosx;
@@ -2960,13 +2968,13 @@
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = WaifuXScreenSaver/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.screensaver;
 				PRODUCT_NAME = WaifuXScreenSaver;
 				SDKROOT = macosx;
@@ -2983,13 +2991,13 @@
 				CODE_SIGN_ENTITLEMENTS = BackgroundAgent/BackgroundAgent.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = BackgroundAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				OTHER_LDFLAGS = "$(inherited) $(SRCROOT)/Resources/zip_data.o $(SRCROOT)/Resources/zip_accessor.o";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.helper;
 				PRODUCT_NAME = WaifuXHelper;
@@ -3006,13 +3014,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.161;
+				CURRENT_PROJECT_VERSION = 38.0.162;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.161;
+				MARKETING_VERSION = 38.0.162;
 				OTHER_LDFLAGS = "$(inherited)";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app;
 				PRODUCT_NAME = WaifuX;

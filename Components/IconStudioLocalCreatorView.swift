@@ -2,74 +2,80 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 本地图片 Squircle 制标工坊（零 API 消耗）
+// MARK: - 本地图片 Squircle 制标工坊（暗色液态玻璃风格，零 API 消耗）
 
 struct IconStudioLocalCreatorView: View {
     @ObservedObject var viewModel: IconStudioViewModel
     let selectedApp: LocalAppTarget?
 
+    @Environment(\.explorePageAtmosphereTint) private var atmosphereTint
     @State private var isDragTargeted = false
     @State private var selectedPresetColor: String = "1F2937"
 
     private let colorSwatches = ["1F2937", "0F172A", "311042", "3B0D1D", "0B3B3C", "F5F5F7"]
+    private let txt = ArcTextColors(isLightMode: false)
+    private var accentTint: Color { atmosphereTint.primary }
 
     var body: some View {
-        ScrollView {
-            HStack(alignment: .top, spacing: 24) {
-                previewColumn
-                controlsColumn
-            }
-            .padding(.vertical, 10)
-            .padding(.horizontal, 4)
+        HStack(alignment: .top, spacing: 22) {
+            previewColumn
+            controlsColumn
         }
     }
 
     // MARK: - 左侧预览与拖放区
 
     private var previewColumn: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             ZStack {
                 if let preview = viewModel.creatorPreviewImage ?? viewModel.creatorSourceImage {
                     VStack(spacing: 10) {
-                        Image(nsImage: preview)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 176, height: 176)
-                            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                        ZStack {
+                            Circle()
+                                .fill(accentTint.opacity(0.20))
+                                .frame(width: 144, height: 144)
+                                .blur(radius: 26)
+
+                            Image(nsImage: preview)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 170, height: 170)
+                                .shadow(color: Color.black.opacity(0.36), radius: 14, y: 6)
+                        }
 
                         Text(t("iconStudio.creator.dropReplace"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.50))
+                            .font(.caption)
+                            .foregroundStyle(txt.secondary)
                     }
                     .padding(18)
                 } else {
                     VStack(spacing: 10) {
                         Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .font(.system(size: 34, weight: .light))
+                            .foregroundStyle(accentTint)
                         Text(t("iconStudio.creator.dropHint"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.86))
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(txt.primary)
+                            .multilineTextAlignment(.center)
                         Text(t("iconStudio.creator.formats"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.45))
+                            .font(.caption)
+                            .foregroundStyle(txt.secondary)
+                            .multilineTextAlignment(.center)
                     }
                     .padding(24)
                 }
             }
-            .frame(width: 248, height: 248)
-            .liquidGlassSurface(
-                .subtle,
-                tint: Color.black.opacity(isDragTargeted ? 0.24 : 0.14),
-                in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                lightweight: true
+            .frame(width: 244, height: 244)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(isDragTargeted ? accentTint.opacity(0.14) : Color.black.opacity(0.34))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(
-                        Color.white.opacity(isDragTargeted ? 0.65 : 0.16),
+                        isDragTargeted ? accentTint.opacity(0.8) : Color.white.opacity(0.12),
                         style: StrokeStyle(
-                            lineWidth: isDragTargeted ? 1.5 : 0.8,
+                            lineWidth: isDragTargeted ? 1.8 : 1,
                             dash: viewModel.creatorSourceImage == nil ? [6, 5] : []
                         )
                     )
@@ -82,15 +88,11 @@ struct IconStudioLocalCreatorView: View {
             Button {
                 viewModel.openCreatorWithFilePicker()
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(t("iconStudio.creator.chooseFile"))
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .foregroundStyle(.white.opacity(0.92))
-                .frame(width: 248, height: 36)
-                .detailGlassCapsuleChrome(level: .regular)
+                Label(t("iconStudio.creator.chooseFile"), systemImage: "folder")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(txt.primary.opacity(0.92))
+                    .frame(width: 244, height: 34)
+                    .iconStudioDarkControlCapsule(fillOpacity: 0.56)
             }
             .buttonStyle(.plain)
         }
@@ -99,15 +101,15 @@ struct IconStudioLocalCreatorView: View {
     // MARK: - 右侧参数与操作
 
     private var controlsColumn: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(t("iconStudio.creator.title"))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
+                    .font(.headline)
+                    .foregroundStyle(txt.primary)
 
                 Text(t("iconStudio.creator.subtitle"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.callout)
+                    .foregroundStyle(txt.secondary)
             }
 
             VStack(spacing: 12) {
@@ -138,26 +140,16 @@ struct IconStudioLocalCreatorView: View {
                 )
             }
             .padding(14)
-            .liquidGlassSurface(
-                .subtle,
-                tint: Color.black.opacity(0.12),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                lightweight: true
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.black.opacity(0.28))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.65
-                    )
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
                     .allowsHitTesting(false)
             )
 
-            // 蒙版与光影开关
             VStack(spacing: 10) {
                 toggleRow(title: t("iconStudio.creator.squircleMask"), isOn: Binding(
                     get: { viewModel.creatorSettings.applySquircleMask },
@@ -182,30 +174,21 @@ struct IconStudioLocalCreatorView: View {
                 ))
             }
             .padding(14)
-            .liquidGlassSurface(
-                .subtle,
-                tint: Color.black.opacity(0.12),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                lightweight: true
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.black.opacity(0.28))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.16), Color.white.opacity(0.05)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.65
-                    )
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6)
                     .allowsHitTesting(false)
             )
 
             // 底色模式
             VStack(alignment: .leading, spacing: 8) {
                 Text(t("iconStudio.creator.background"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(txt.primary)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -223,6 +206,7 @@ struct IconStudioLocalCreatorView: View {
                         }
 
                         ForEach(colorSwatches, id: \.self) { hex in
+                            let isChosen = viewModel.creatorSettings.backgroundMode == .customHex(hex)
                             Button {
                                 selectedPresetColor = hex
                                 viewModel.creatorSettings.backgroundMode = .customHex(hex)
@@ -230,62 +214,54 @@ struct IconStudioLocalCreatorView: View {
                             } label: {
                                 Circle()
                                     .fill(Color(hex: hex))
-                                    .frame(width: 20, height: 20)
+                                    .frame(width: 22, height: 22)
                                     .overlay(
                                         Circle()
-                                            .stroke(
-                                                viewModel.creatorSettings.backgroundMode == .customHex(hex)
-                                                    ? Color.white
-                                                    : Color.white.opacity(0.25),
-                                                lineWidth: viewModel.creatorSettings.backgroundMode == .customHex(hex) ? 1.8 : 0.7
+                                            .strokeBorder(
+                                                isChosen ? accentTint : Color.white.opacity(0.18),
+                                                lineWidth: isChosen ? 2.2 : 1
                                             )
                                     )
                             }
                             .buttonStyle(.plain)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
             }
 
             // 应用按钮组
             HStack(spacing: 10) {
+                let applyDisabled = selectedApp == nil || viewModel.creatorSourceImage == nil || viewModel.isApplyingSingle || selectedApp?.writeCapability == .sipProtected
                 Button {
                     viewModel.applyComposedCreatorIconToSelectedApp()
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(
-                            selectedApp.map { String(format: t("iconStudio.creator.applyTo"), $0.name) }
-                                ?? t("iconStudio.creator.selectAppFirst")
-                        )
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    }
-                    .foregroundStyle(.white.opacity(0.96))
+                    Label(
+                        selectedApp.map { String(format: t("iconStudio.creator.applyTo"), $0.name) }
+                            ?? t("iconStudio.creator.selectAppFirst"),
+                        systemImage: "checkmark.circle"
+                    )
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
                     .padding(.horizontal, 16)
                     .frame(height: 36)
-                    .detailPrimaryGlassButtonChrome(tint: Color.white.opacity(0.16))
+                    .iconStudioAccentSurface(tint: accentTint)
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
-                .disabled(selectedApp == nil || viewModel.creatorSourceImage == nil || viewModel.isApplyingSingle || selectedApp?.writeCapability == .sipProtected)
-                .opacity((selectedApp == nil || viewModel.creatorSourceImage == nil || selectedApp?.writeCapability == .sipProtected) ? 0.45 : 1)
+                .disabled(applyDisabled)
+                .opacity(applyDisabled ? 0.45 : 1)
 
                 Button {
                     viewModel.saveComposedCreatorIconToFavorites()
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "heart")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(t("iconStudio.creator.saveFavorite"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white.opacity(0.90))
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .detailGlassCapsuleChrome(level: .regular)
+                    Label(t("iconStudio.creator.saveFavorite"), systemImage: "heart")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(txt.primary.opacity(0.92))
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .iconStudioDarkControlCapsule(fillOpacity: 0.56)
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
@@ -306,14 +282,14 @@ struct IconStudioLocalCreatorView: View {
     ) -> some View {
         HStack(spacing: 10) {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.82))
+                .font(.callout)
+                .foregroundStyle(txt.primary)
                 .frame(width: 82, alignment: .leading)
             Slider(value: value, in: range)
-                .tint(.white.opacity(0.85))
+                .tint(IconStudioAdaptivePalette(tint: accentTint).accentBorder)
             Text(valueText)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.55))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(txt.secondary)
                 .frame(width: 44, alignment: .trailing)
         }
     }
@@ -321,8 +297,8 @@ struct IconStudioLocalCreatorView: View {
     private func toggleRow(title: String, isOn: Binding<Bool>) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.86))
+                .font(.callout)
+                .foregroundStyle(txt.primary)
             Spacer()
             MacToggle(isOn: isOn)
         }
@@ -331,19 +307,20 @@ struct IconStudioLocalCreatorView: View {
     private func bgChip(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(isActive ? 0.96 : 0.66))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isActive ? Color.white : txt.secondary)
                 .lineLimit(1)
                 .padding(.horizontal, 11)
-                .frame(height: 28)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(isActive ? 0.18 : 0.05))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(isActive ? 0.45 : 0.10), lineWidth: 0.65)
-                )
+                .padding(.vertical, 6)
+                .background {
+                    if isActive {
+                        IconStudioAccentCapsulePill(tint: accentTint)
+                    } else {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                            .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6))
+                    }
+                }
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)

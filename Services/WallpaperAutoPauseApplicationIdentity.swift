@@ -5,6 +5,47 @@ enum WallpaperAutoPauseApplicationIdentity {
         bundleIdentifier == "com.waifux.app" || bundleIdentifier == "com.waifux.app.helper"
     }
 
+    /// 第三方关窗/最小化特效叠层工具（如 Exit）。
+    /// 它们在关窗瞬间依赖 AX 销毁通知并在 `NSStatusWindowLevel` (25) 上播放短暂动画。
+    static let windowEffectOverlayBundleIdentifiers: Set<String> = [
+        "io.github.kadaliao.Exit"
+    ]
+
+    /// Exit 等工具播关窗特效时的叠层窗口层级（`NSStatusWindowLevel` = 25）。
+    static let windowEffectOverlayLayer = 25
+    /// 过滤同在 layer 25 的菜单栏状态项（`NSStatusBarWindow`，高度约 24–38pt）和 4×4 预热面板。
+    static let windowEffectOverlayMinimumDimension = 64.0
+
+    static func isWindowEffectOverlayApplication(_ bundleIdentifier: String?) -> Bool {
+        guard let bundleIdentifier else { return false }
+        return windowEffectOverlayBundleIdentifiers.contains(bundleIdentifier)
+    }
+
+    static func windowEffectOverlayProcessIDs(
+        applications: [(bundleIdentifier: String?, processIdentifier: Int32)]
+    ) -> Set<Int32> {
+        var result: Set<Int32> = []
+        for application in applications where isWindowEffectOverlayApplication(application.bundleIdentifier) && application.processIdentifier > 0 {
+            result.insert(application.processIdentifier)
+        }
+        return result
+    }
+
+    static func isActiveWindowEffectOverlayWindow(
+        ownerPID: Int32,
+        layer: Int,
+        alpha: Double,
+        width: Double,
+        height: Double,
+        effectOverlayProcessIDs: Set<Int32>
+    ) -> Bool {
+        effectOverlayProcessIDs.contains(ownerPID)
+            && layer == windowEffectOverlayLayer
+            && alpha > 0
+            && width >= windowEffectOverlayMinimumDimension
+            && height >= windowEffectOverlayMinimumDimension
+    }
+
     static func shouldInspectForeground(_ bundleIdentifier: String?) -> Bool {
         !isWaifuX(bundleIdentifier) && bundleIdentifier != "com.apple.finder"
     }

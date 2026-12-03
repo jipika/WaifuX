@@ -3944,9 +3944,12 @@ final class VideoWallpaperManager: ObservableObject {
                 if !hasPlayingOwner {
                     player.pause()
                     player.rate = 0
+                } else {
+                    showPosterImage(for: screenID)
                 }
+            } else {
+                showPosterImage(for: screenID)
             }
-            showPosterImage(for: screenID)
         } else {
             // 暂停所有屏幕的壁纸
             isPaused = true
