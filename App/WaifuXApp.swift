@@ -1263,9 +1263,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         let rendererNames: Set<String> = ["wallpaper-wgpu", "wallpaperengine-cli", "wallpaper-video-renderer", "ffmpeg", "dxc", "WaifuXSteamService"]
         BackgroundChildProcessCleanup.terminate(children.filter {
             let name = $0.executableName
-            return rendererNames.contains(name) ||
-                (name.hasSuffix("-x86_64") && rendererNames.contains(String(name.dropLast(7))))
+            return rendererNames.contains(name)
+                || (name.hasSuffix("-x86_64") && rendererNames.contains(String(name.dropLast(7))))
+                || BackgroundChildProcessCleanup.isWaifuXSteamServiceProcess(pid: $0.pid, executableName: name)
         })
+        if !BackgroundRuntimeRole.isIsolatedTest {
+            BackgroundChildProcessCleanup.terminateOrphanedSteamServiceProcesses()
+        }
         BackgroundAgentClient.shared.disconnect()
     }
 

@@ -1553,6 +1553,9 @@ final class BackgroundAgentRuntime {
     /// short acknowledgement flush, and recheck captured reparented workers.
     func finishProcessExit() {
         BackgroundChildProcessCleanup.terminate(exitingChildren + BackgroundChildProcessCleanup.snapshot())
+        if !BackgroundRuntimeRole.isIsolatedTest {
+            BackgroundChildProcessCleanup.terminateOrphanedSteamServiceProcesses()
+        }
     }
     func prepareForTermination() {
         guard isReady else { return }

@@ -48,8 +48,10 @@ struct TopNavigationBar: View {
 
                 // 右侧按钮组
                 HStack(spacing: 8) {
-                    // 猜你喜欢按钮
-                    GuessYouLikeNavButton(action: onGuessYouLike)
+                    // 猜你喜欢按钮（静态/动态壁纸任一模块开启时展示）
+                    if ModuleAvailability.shared.wallpaperEnabled || ModuleAvailability.shared.mediaEnabled {
+                        GuessYouLikeNavButton(action: onGuessYouLike)
+                    }
 
                     // 帮助按钮（操作手册）
                     TopBarCircleButton(icon: "questionmark", size: controlHeight) {

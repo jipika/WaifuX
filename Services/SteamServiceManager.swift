@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 import Security
 import CFNetwork
 
@@ -87,6 +88,11 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
     private let loginIDKey = "steam_service_login_id"
     private var process: Process?
     private var input: FileHandle?
+    private var stdoutReadHandle: FileHandle?
+    private var stderrReadHandle: FileHandle?
+    private var stderrLogWindowStart = Date.distantPast
+    private var stderrLogCountInWindow = 0
+    private var stderrSuppressedCountInWindow = 0
     private var outputBuffer = Data()
     private var requestHandlers: [String: (Bool, String?, String?, [String: Any]?) -> Void] = [:]
     private var downloadHandlers: [String: (String, String?, String?, [String: Any]?) -> Void] = [:]
@@ -182,15 +188,40 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
             sendCommandOnQueue("shutdown")
             stopQRLoginOnQueue()
             try? input?.close()
-            let deadline = Date().addingTimeInterval(1.5)
-            while process?.isRunning == true && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-            }
-            if process?.isRunning == true {
-                process?.terminate()
+            stdoutReadHandle?.readabilityHandler = nil
+            stderrReadHandle?.readabilityHandler = nil
+            stdoutReadHandle = nil
+            stderrReadHandle = nil
+            if let runningProcess = process {
+                let pid = runningProcess.processIdentifier
+                let deadline = Date().addingTimeInterval(1.5)
+                while runningProcess.isRunning && Date() < deadline {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                }
+                if runningProcess.isRunning {
+                    runningProcess.terminate()
+                    let killDeadline = Date().addingTimeInterval(0.5)
+                    while runningProcess.isRunning && Date() < killDeadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+                    }
+                }
+                if runningProcess.isRunning {
+                    AppLogger.error(.download, "[WaifuXSteamService] 退出超时，强制 SIGKILL", metadata: [
+                        "pid": pid
+                    ])
+                    kill(pid, SIGKILL)
+                }
             }
             process = nil
             input = nil
+            if !BackgroundRuntimeRole.isIsolatedTest {
+                let reaped = BackgroundChildProcessCleanup.terminateOrphanedSteamServiceProcesses()
+                if !reaped.isEmpty {
+                    AppLogger.error(.download, "[WaifuXSteamService] 退出时清理孤儿 dotnet 进程", metadata: [
+                        "pids": reaped.map(String.init).joined(separator: ",")
+                    ])
+                }
+            }
             updateOnMain {
                 self.isAvailable = false
                 self.isLoggedIn = false
@@ -725,15 +756,40 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
             // 子进程的环境变量在启动时固定；系统代理开关/换端口后重启服务，
             // 让新代理以环境变量形式注入（终止处理链会自动拉起新进程）。
             if Self.readSystemProxySettings().signature != launchedProxySignature {
+                let targetPID = process?.processIdentifier ?? 0
                 NSLog("[SteamService] 检测到系统代理变化，重启 Steam 服务使新代理生效。")
+                AppLogger.info(.startup, "[WaifuXSteamService] 检测到系统代理变化，重启服务", metadata: [
+                    "pid": targetPID
+                ])
                 restartingForProxyChange = true
                 process?.terminate()
+                if targetPID > 0 {
+                    ioQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        guard let self,
+                              let current = self.process,
+                              current.processIdentifier == targetPID,
+                              current.isRunning else { return }
+                        AppLogger.error(.download, "[WaifuXSteamService] 代理变更重启超时，强制 SIGKILL 旧进程", metadata: [
+                            "pid": targetPID
+                        ])
+                        kill(targetPID, SIGKILL)
+                    }
+                }
                 return
             }
             restoreSessionOnQueue()
             return
         }
+        if !BackgroundRuntimeRole.isIsolatedTest {
+            let reaped = BackgroundChildProcessCleanup.terminateOrphanedSteamServiceProcesses()
+            if !reaped.isEmpty {
+                AppLogger.error(.download, "[WaifuXSteamService] 启动前清理孤儿 dotnet 进程", metadata: [
+                    "pids": reaped.map(String.init).joined(separator: ",")
+                ])
+            }
+        }
         guard let launch = serviceLaunchConfiguration() else {
+            AppLogger.error(.download, "[WaifuXSteamService] 服务组件不可用，未找到内嵌 .NET 运行时或程序集")
             updateOnMain {
                 self.isAvailable = false
                 self.loginState = .failed(LocalizationService.shared.t("WaifuX Steam 服务组件不可用。"))
@@ -753,36 +809,66 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
         process.standardError = stderrPipe
         process.terminationHandler = { [weak self] terminatedProcess in
             guard let self else { return }
+            let pid = terminatedProcess.processIdentifier
+            let status = terminatedProcess.terminationStatus
+            let reason = terminatedProcess.terminationReason
             self.ioQueue.async {
                 self.handleTerminationOnQueue(
-                    status: terminatedProcess.terminationStatus,
-                    reason: terminatedProcess.terminationReason
+                    pid: pid,
+                    status: status,
+                    reason: reason
                 )
             }
         }
         stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty else { return }
-            self?.ioQueue.async { self?.consumeOutputOnQueue(data) }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let self else { return }
+            self.ioQueue.async { self.consumeOutputOnQueue(data) }
         }
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            NSLog("[WaifuXSteamService] %@", text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            NSLog("[WaifuXSteamService] %@", trimmed)
+            guard let self else { return }
+            self.ioQueue.async { self.recordStderrOnQueue(trimmed) }
         }
 
         do {
             try process.run()
             self.process = process
             input = stdinPipe.fileHandleForWriting
+            stdoutReadHandle = stdoutPipe.fileHandleForReading
+            stderrReadHandle = stderrPipe.fileHandleForReading
             restartCount = 0
-            launchedProxySignature = Self.readSystemProxySettings().signature
+            let proxySignature = Self.readSystemProxySettings().signature
+            launchedProxySignature = proxySignature
+            AppLogger.info(.startup, "[WaifuXSteamService] 启动成功", metadata: [
+                "pid": process.processIdentifier,
+                "executable": launch.executableURL.lastPathComponent,
+                "proxy": proxySignature == "none" ? "none" : "configured"
+            ])
             updateOnMain {
                 self.isAvailable = true
             }
             sendCommandOnQueue("hello")
             restoreSessionOnQueue()
         } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            AppLogger.error(.download, "[WaifuXSteamService] 启动失败", metadata: [
+                "executable": launch.executableURL.path,
+                "error": error.localizedDescription
+            ])
             handleServiceFailureOnQueue(String(format: LocalizationService.shared.t("Steam 服务启动失败：%@"), String(describing: error.localizedDescription)))
         }
     }
@@ -1122,7 +1208,47 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
         }
     }
 
-    private func handleTerminationOnQueue(status: Int32, reason: Process.TerminationReason) {
+    private func recordStderrOnQueue(_ text: String) {
+        let now = Date()
+        if now.timeIntervalSince(stderrLogWindowStart) >= 60 {
+            if stderrSuppressedCountInWindow > 0 {
+                AppLogger.error(.download, "[WaifuXSteamService] 上一窗口已限流省略部分 stderr", metadata: [
+                    "suppressed": stderrSuppressedCountInWindow
+                ])
+            }
+            stderrLogWindowStart = now
+            stderrLogCountInWindow = 0
+            stderrSuppressedCountInWindow = 0
+        }
+        guard stderrLogCountInWindow < 20 else {
+            stderrSuppressedCountInWindow += 1
+            return
+        }
+        stderrLogCountInWindow += 1
+        let flattened = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+        let snippet = String(flattened.prefix(512))
+        AppLogger.error(.download, "[WaifuXSteamService] stderr", metadata: [
+            "pid": process?.processIdentifier ?? 0,
+            "output": snippet
+        ])
+    }
+
+    private func handleTerminationOnQueue(pid: Int32, status: Int32, reason: Process.TerminationReason) {
+        let isStaleProcess = (process != nil && process?.processIdentifier != pid)
+        if isStaleProcess {
+            AppLogger.info(.startup, "[WaifuXSteamService] 旧进程已退出", metadata: [
+                "pid": pid,
+                "status": status,
+                "reason": reason.rawValue
+            ])
+            return
+        }
+        stdoutReadHandle?.readabilityHandler = nil
+        stderrReadHandle?.readabilityHandler = nil
+        stdoutReadHandle = nil
+        stderrReadHandle = nil
         process = nil
         input = nil
         sessionIsLoggedIn = false
@@ -1131,6 +1257,23 @@ final class SteamServiceManager: NSObject, ObservableObject, @unchecked Sendable
         // 会被这个残留 guard 挡住，restoreWaiters 里的等待者永远无人唤醒。
         restoringSession = false
         resolveRestoreWaitersOnQueue(isLoggedIn: false)
+        let wasProxyRestart = restartingForProxyChange
+        if explicitShutdown || wasProxyRestart {
+            AppLogger.info(.startup, "[WaifuXSteamService] 进程计划内退出", metadata: [
+                "pid": pid,
+                "status": status,
+                "reason": reason.rawValue,
+                "explicitShutdown": explicitShutdown,
+                "proxyRestart": wasProxyRestart
+            ])
+        } else {
+            AppLogger.error(.download, "[WaifuXSteamService] 进程异常退出", metadata: [
+                "pid": pid,
+                "status": status,
+                "reason": reason.rawValue,
+                "restartCount": restartCount
+            ])
+        }
         updateOnMain {
             self.isAvailable = false
         }

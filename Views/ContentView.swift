@@ -619,9 +619,8 @@ struct ContentView: View {
                 }
             }
 
-            // 预加载猜你喜欢数据（后台静默加载，确保点击弹窗时数据已就绪）
-            // 猜你喜欢依赖壁纸数据，壁纸模块关闭时跳过
-            if ModuleAvailability.shared.wallpaperEnabled {
+            // 预加载猜你喜欢数据（延迟待本地下载库恢复后静默构建候选池与封面缓存）
+            if ModuleAvailability.shared.wallpaperEnabled || ModuleAvailability.shared.mediaEnabled {
                 guessYouLikeVM.preload()
             }
 
@@ -1076,16 +1075,29 @@ struct ContentView: View {
 
     /// 将 GuessYouLikeItem 映射到 Wallpaper（用于详情与下载）
     private func resolveWallpaper(from item: GuessYouLikeItem) -> Wallpaper {
+        if let payload = item.wallpaperPayload {
+            return payload
+        }
         let imageURL = item.imageURL
+        let inferredSource: String? = {
+            switch item.sourceName {
+            case "PixelVault": return "4kwallpapers"
+            case "Pixiv": return "pixiv"
+            case "Konachan": return "konachan"
+            default: return nil
+            }
+        }()
+        // 兼容无 payload 的旧缓存：Wallhaven 不把缩略图写入 path，避免下载时误把缩略图当原图落盘
+        let safePath = inferredSource == nil ? "" : imageURL
         return Wallpaper(
             id: item.id,
-            title: nil,
+            title: item.title,
             url: item.destination,
             shortUrl: nil,
             views: 0,
             favorites: 0,
             downloads: nil,
-            source: nil,
+            source: inferredSource,
             purity: "sfw",
             category: "general",
             dimensionX: 0,
@@ -1096,18 +1108,21 @@ struct ContentView: View {
             fileType: nil,
             createdAt: nil,
             colors: [],
-            path: imageURL,
+            path: safePath,
             thumbs: Wallpaper.Thumbs(large: imageURL, original: imageURL, small: imageURL),
             tags: nil,
             uploader: nil
         )
     }
 
-    /// 将 GuessYouLikeItem 映射到 MediaItem（用于详情）
+    /// 将 GuessYouLikeItem 映射到 MediaItem（用于详情与下载）
     private func resolveMediaItem(from item: GuessYouLikeItem) -> MediaItem {
+        if let payload = item.mediaPayload {
+            return payload
+        }
         // Wallpaper Engine 需要 workshop_ 前缀，否则详情页无法识别为 Workshop 物品
         let isWorkshop = item.sourceName == "Wallpaper Engine"
-        let slug = isWorkshop ? "workshop_\(item.id)" : item.id
+        let slug = isWorkshop && !item.id.hasPrefix("workshop_") ? "workshop_\(item.id)" : item.id
         let sourceName = isWorkshop ? t("wallpaperEngine") : item.sourceName
 
         return MediaItem(
@@ -1161,20 +1176,9 @@ struct ContentView: View {
             let media = resolveMediaItem(from: item)
             Task {
                 do {
-                    // Wallpaper Engine 走专用下载路径
-                    if item.sourceName == "Wallpaper Engine" {
-                        let workshopItem = MediaItem(
-                            slug: "workshop_\(item.id)",
-                            title: item.title,
-                            pageURL: URL(string: item.destination)
-                                ?? URL(string: "https://example.com")!,
-                            thumbnailURL: URL(string: item.imageURL)
-                                ?? URL(string: "https://example.com")!,
-                            resolutionLabel: item.subtitle,
-                            collectionTitle: item.sourceName,
-                            sourceName: item.sourceName
-                        )
-                        try await mediaViewModel.downloadWorkshopWallpaper(workshopItem)
+                    // Wallpaper Engine 走专用下载路径（复用完整 mediaPayload，保留 tags / author / 统计信息）
+                    if item.sourceName == "Wallpaper Engine" || media.id.hasPrefix("workshop_") {
+                        try await mediaViewModel.downloadWorkshopWallpaper(media)
                         return
                     }
 

@@ -28,7 +28,7 @@ enum BackgroundChildProcessCleanup {
                 guard visited.insert(pid).inserted, let info = information(pid),
                       info.pbi_ppid == UInt32(parent), info.pbi_uid == getuid() else { continue }
                 result += descendants(pid, depth: depth + 1)
-                let name = withUnsafeBytes(of: info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+                let name = processName(info)
                 result.append(Child(pid: pid, uid: info.pbi_uid,
                                     startedSeconds: info.pbi_start_tvsec,
                                     startedMicroseconds: info.pbi_start_tvusec, executableName: name))
@@ -169,5 +169,98 @@ extension BackgroundChildProcessCleanup {
             if stat.vst_dev == dev && stat.vst_ino == ino { return true }
         }
         return false
+    }
+}
+
+// MARK: - WaifuXSteamService（内嵌 .NET 运行时）识别与孤儿清理
+
+/// `WaifuXSteamService` 运行时的真实可执行进程名为 `dotnet`（并非 `WaifuXSteamService`），
+/// 仅靠进程名既会漏掉它，直接匹配 `"dotnet"` 又会误伤用户本机的其它 .NET 进程。
+/// 这里按「进程名 + 可执行路径落在 WaifuXSteamService / build/SteamService 目录内」双条件精确识别。
+extension BackgroundChildProcessCleanup {
+    struct SteamServiceProcess: Sendable {
+        let child: Child
+        let parentPID: Int32
+        let path: String
+    }
+
+    static let steamServiceExecutableNames: Set<String> = [
+        "WaifuXSteamService",
+        "WaifuXSteamService-x86_64",
+    ]
+
+    static func isWaifuXSteamServiceExecutablePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let isDedicatedBinary = path.hasSuffix("/WaifuXSteamService")
+            || path.hasSuffix("/WaifuXSteamService-x86_64")
+        if isDedicatedBinary {
+            return true
+        }
+        guard path.hasSuffix("/dotnet") else { return false }
+        return path.contains("/WaifuXSteamService/")
+            || path.contains("/build/SteamService/")
+    }
+
+    static func isWaifuXSteamServiceProcess(
+        pid: Int32,
+        executableName: String? = nil,
+        executablePath: String? = nil
+    ) -> Bool {
+        let resolvedName: String
+        if let executableName, !executableName.isEmpty {
+            resolvedName = executableName
+        } else if let info = information(pid) {
+            resolvedName = processName(info)
+        } else {
+            return false
+        }
+        if steamServiceExecutableNames.contains(resolvedName) {
+            return true
+        }
+        guard resolvedName == "dotnet" else { return false }
+        let path = executablePath ?? self.executablePath(pid)
+        return isWaifuXSteamServiceExecutablePath(path)
+    }
+
+    /// 列出同 uid 下所有由 WaifuX 启动的 SteamService（`dotnet`）进程，包含已孤儿化（ppid == 1）的实例。
+    static func steamServiceProcesses() -> [SteamServiceProcess] {
+        let capacity = max(1024, Int(proc_listallpids(nil, 0)) + 64)
+        var pids = [Int32](repeating: 0, count: capacity)
+        let byteCount = Int32(capacity * MemoryLayout<Int32>.stride)
+        let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, byteCount) }
+        guard count > 0 else { return [] }
+        var result: [SteamServiceProcess] = []
+        for pid in pids.prefix(min(Int(count), capacity)) where pid > 1 && pid != getpid() {
+            guard let info = information(pid),
+                  info.pbi_uid == getuid(),
+                  info.pbi_status != UInt32(SZOMB) else { continue }
+            let name = processName(info)
+            guard name == "dotnet" || steamServiceExecutableNames.contains(name) else { continue }
+            let path = executablePath(pid)
+            guard isWaifuXSteamServiceProcess(pid: pid, executableName: name, executablePath: path) else { continue }
+            result.append(SteamServiceProcess(
+                child: Child(
+                    pid: pid,
+                    uid: info.pbi_uid,
+                    startedSeconds: info.pbi_start_tvsec,
+                    startedMicroseconds: info.pbi_start_tvusec,
+                    executableName: name
+                ),
+                parentPID: Int32(info.pbi_ppid),
+                path: path
+            ))
+        }
+        return result
+    }
+
+    /// 清理已失去父进程（ppid == 1）的孤儿 WaifuXSteamService 进程。
+    /// 正常运行的 Helper / UI 子进程 ppid != 1，绝不会误杀。
+    @discardableResult
+    static func terminateOrphanedSteamServiceProcesses() -> [Int32] {
+        let orphans = steamServiceProcesses()
+            .filter { $0.parentPID == 1 }
+            .map(\.child)
+        guard !orphans.isEmpty else { return [] }
+        return terminate(orphans)
     }
 }

@@ -426,6 +426,7 @@ targets:
       - path: Models/WallpaperOption.swift
       - path: Models/WorkshopWallpaper.swift
       - path: Services/AppleMusicLyricsService.swift
+      - path: Services/AppResourceUsageMonitor.swift
       - path: Services/AnimeFavoriteStore.swift
       - path: Services/AnimeProgressStore.swift
       - path: Services/AnimeDownloadStore.swift

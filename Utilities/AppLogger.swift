@@ -689,6 +689,39 @@ final class AppLogger: @unchecked Sendable {
         "WaifuX", "waifux", "wallpaper-wgpu", "wallpaperengine-cli", "dxc", "ffmpeg",
     ]
 
+    /// 通用运行时（内嵌 `.NET` 宿主 `dotnet`）的系统报告文件名不含 `WaifuX`，
+    /// 需要读文件头确认归属 WaifuXSteamService / WaifuX，避免混入用户本机其它 dotnet 报告。
+    private static let sharedRuntimeDiagnosticPrefixes = [
+        "dotnet-", "dotnet_", "dotnet.",
+    ]
+
+    private static let diagnosticReportExtensions: Set<String> = [
+        "ips", "diag", "crash", "hang", "spin",
+    ]
+
+    static func shouldIncludeDiagnosticReport(url: URL) -> Bool {
+        guard diagnosticReportExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        let name = url.lastPathComponent
+        if diagnosticProcessPrefixes.contains(where: { name.hasPrefix($0) }) {
+            return true
+        }
+        guard sharedRuntimeDiagnosticPrefixes.contains(where: { name.hasPrefix($0) }) else {
+            return false
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let headData = handle.readData(ofLength: 16 * 1024)
+        guard !headData.isEmpty else { return false }
+        return isWaifuXOwnedDiagnosticContent(String(decoding: headData, as: UTF8.self))
+    }
+
+    static func isWaifuXOwnedDiagnosticContent(_ content: String) -> Bool {
+        content.localizedCaseInsensitiveContains("WaifuXSteamService")
+            || content.localizedCaseInsensitiveContains("WaifuX.app")
+            || content.localizedCaseInsensitiveContains("WaifuXHelper")
+            || content.localizedCaseInsensitiveContains("/build/SteamService/")
+    }
+
     /// 报告目录：用户级为主，系统级兜底（个别报告落在 /Library）；
     /// 各自的 Retired 子目录是系统轮转走的旧报告，一并扫描。
     /// 测试钩子：WAIFUX_DIAGNOSTIC_REPORT_DIRS 可用 ":" 分隔指到 fixture 目录，
@@ -727,10 +760,7 @@ final class AppLogger: @unchecked Sendable {
             ) else { continue }
             scannedDirs += 1
             for url in files {
-                let ext = url.pathExtension
-                guard ext == "ips" || ext == "diag" || ext == "crash" else { continue }
-                let name = url.lastPathComponent
-                guard diagnosticProcessPrefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+                guard shouldIncludeDiagnosticReport(url: url) else { continue }
                 let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate ?? .distantPast
                 guard modified >= cutoff else { continue }
@@ -761,15 +791,28 @@ final class AppLogger: @unchecked Sendable {
             let data = input.readData(ofLength: take)
             try? input.close()
             guard !data.isEmpty else { continue }
-            // .ips 首行是 JSON 头（app_name/bug_type/版本）；截尾后拿不到时标注即可。
+            // .ips 首行是 JSON 头（app_name/bug_type/版本），.diag 顶部含 Event/CPU 摘要；
+            // 只读前 4KiB 提取摘要，避免大报告整文件加载或截尾后丢掉顶部信息。
             var summary = ""
-            if let head = try? String(contentsOf: url, encoding: .utf8).prefix(4096),
-               let firstLine = head.split(separator: "\n").first,
-               let headerData = firstLine.data(using: .utf8),
-               let json = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] {
-                let bugType = json["bug_type"] as? String ?? "?"
-                let appVersion = json["app_version"] as? String ?? "?"
-                summary = " bug_type=\(bugType) app_version=\(appVersion)"
+            if let headHandle = try? FileHandle(forReadingFrom: url) {
+                let headData = headHandle.readData(ofLength: 4096)
+                try? headHandle.close()
+                let head = String(decoding: headData, as: UTF8.self)
+                if let firstLine = head.split(separator: "\n", maxSplits: 1).first,
+                   let headerData = firstLine.data(using: .utf8),
+                   let json = (try? JSONSerialization.jsonObject(with: headerData)) as? [String: Any] {
+                    let bugType = json["bug_type"] as? String ?? "?"
+                    let appVersion = json["app_version"] as? String ?? "?"
+                    summary = " bug_type=\(bugType) app_version=\(appVersion)"
+                } else {
+                    let lines = head.split(separator: "\n", omittingEmptySubsequences: true)
+                    let eventLine = lines.first(where: { $0.hasPrefix("Event:") })
+                        .map { String($0.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
+                    let cpuLine = lines.first(where: { $0.hasPrefix("CPU:") })
+                        .map { String($0.dropFirst(4)).trimmingCharacters(in: .whitespaces) }
+                    if let eventLine, !eventLine.isEmpty { summary += " event=\(eventLine)" }
+                    if let cpuLine, !cpuLine.isEmpty { summary += " cpu=\(cpuLine)" }
+                }
             }
             let header = "\n[REPORT] \(url.lastPathComponent) modified=\(formatter.string(from: modified))\(summary)\n来源: \(url.path)\n"
             output.write(Data(header.utf8))
@@ -830,6 +873,31 @@ final class AppLogger: @unchecked Sendable {
                 let started = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(helper.child.startedSeconds)))
                 text += "WaifuXHelper pid=\(helper.child.pid) started=\(started) holdsLock=\(helper.holdsLock) path=\(helper.path)\n"
             }
+        }
+        let steamProcesses = BackgroundChildProcessCleanup.steamServiceProcesses()
+        if steamProcesses.isEmpty {
+            text += "WaifuXSteamService 进程: 无\n"
+        } else {
+            for proc in steamProcesses {
+                let started = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(proc.child.startedSeconds)))
+                let orphanTag = proc.parentPID == 1 ? " orphan=true" : ""
+                text += "WaifuXSteamService pid=\(proc.child.pid) ppid=\(proc.parentPID) started=\(started)\(orphanTag) path=\(proc.path)\n"
+            }
+        }
+        var inspectPIDs = Set<Int32>()
+        for helper in helpers {
+            inspectPIDs.insert(helper.child.pid)
+            for child in BackgroundChildProcessCleanup.snapshot(rootPID: helper.child.pid) {
+                inspectPIDs.insert(child.pid)
+            }
+        }
+        for proc in steamProcesses {
+            inspectPIDs.insert(proc.child.pid)
+        }
+        if !inspectPIDs.isEmpty {
+            let pidArg = inspectPIDs.sorted().map(String.init).joined(separator: ",")
+            text += "\n$ ps -o pid,ppid,%cpu,etime,rss,command -p \(pidArg)\n"
+            text += captureCommand("/bin/ps", ["-o", "pid,ppid,%cpu,etime,rss,command", "-p", pidArg], timeout: 3, maxBytes: 64 * 1024)
         }
         // 默认注册与「修复后台服务」换上的备用注册都打出来：哪一份在用、哪一份 spawn failed 一眼可见。
         for jobLabel in [BackgroundAgentWire.bundleIdentifier, BackgroundAgentWire.relinkedLabel] {

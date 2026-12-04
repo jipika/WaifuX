@@ -410,6 +410,11 @@ class WorkshopService: ObservableObject {
         return result
     }
 
+    /// 供后台推荐等调用方使用的无副作用搜索：不修改前台列表的 `isLoading` / `errorMessage` / `currentPage`。
+    func searchStateless(params: WorkshopSearchParams) async throws -> WorkshopSearchResponse {
+        try await searchHTML(params: params)
+    }
+
     private func sortValue(for sort: WorkshopSearchParams.SortOption) -> String {
         // Steam Workshop 2026年4月改版后的 browsesort 参数值
         switch sort {

@@ -11,7 +11,7 @@
 <p align="center">
   <samp>
     <b>macOS 开源 ACG 一站式应用</b><br>
-    <b>静态壁纸 · 动态壁纸 · 动漫视频</b><br>
+    <b>静态壁纸 · 动态壁纸 · 动漫视频 · 图标工坊</b><br>
     <b>多源聚合，全场景覆盖</b>
   </samp>
 </p>
@@ -58,6 +58,10 @@
     <td width="50%"><img src="screenshots/anime_video.png" width="100%" /><br><p align="center">视频播放 - 选集管理</p></td>
     <td width="50%"><img src="screenshots/paging_mode.png" width="100%" /><br><p align="center">我的库 - 设置</p></td>
   </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/icon_studio.png" width="100%" /><br><p align="center">图标工坊 - 应用图标精调与批量换肤</p></td>
+    <td width="50%"><img src="screenshots/settings_modules.png" width="100%" /><br><p align="center">模块开关 - 按需启用功能模块</p></td>
+  </tr>
 </table>
 
 ---
@@ -69,6 +73,8 @@
 | 🖼 **静态壁纸** | ✅ | 双源切换：Wallhaven + 4K Wall，4K/8K 全分辨率覆盖 |
 | 🎬 **动态壁纸** | ✅ | 支持 MotionBGs 等动态背景源，让桌面"活"起来 |
 | 📺 **动漫视频** | ✅ | 内置多源解析引擎，追番观影一站式完成 |
+| 🎨 **图标工坊** | ✅ | 支持 macOSicons 在线搜索（含 Liquid Glass / 深色风格筛选与 30 天本地缓存）、实时 Dock 预览、应用内置图标提取、本地图片制标、收藏/历史与批量换肤工作台，并支持一键还原默认图标 |
+| 🧩 **模块按需开关** | ✅ | 可在「设置 → 模块」中独立开关静态壁纸、动态壁纸、动漫与图标工坊四个标签页，按需精简界面 |
 | 🔍 **智能搜索与筛选** | ✅ | 关键词、标签、分类、颜色、分辨率等多维度筛选 |
 | ⭐ **收藏系统** | ✅ | 收藏喜欢的壁纸、视频，建立个人 ACG 资源库 |
 | ⚡️ **一键设为桌面** | ✅ | 浏览中即可快速设置为桌面壁纸或动态桌面 |
@@ -170,6 +176,7 @@ WaifuX 本身**不存储、不托管任何内容**，仅作为第三方内容的
 - [Wallhaven](https://wallhaven.cc) 壁纸通过其公开 API 获取
 - [MotionBGs](https://motionbgs.com) 内容由用户自行配置源地址
 - 动漫视频解析源由用户自行提供与配置
+- [macOSicons](https://macosicons.com) 图标资源来源于社区公开检索，仅在本地用于用户自定义应用图标
 - 所有内容的版权归原网站及原作者所有
 
 ### 2. Wallpaper Engine 兼容性声明（实验性 / Beta）

@@ -2,6 +2,7 @@ import AppKit
 import CFNetwork
 import CryptoKit
 import Foundation
+import os
 
 // MARK: - macOSicons API 服务（含 30 天合规磁盘缓存、多 Key 轮换、请求去重）
 
@@ -89,7 +90,8 @@ final class MacOSIconsAPIService: @unchecked Sendable {
     private let webChannel = MacOSIconsWebChannel.shared
 
     private let session: URLSession
-    private let directSession: URLSession
+    private let assetSession: URLSession
+    private let assetDirectSession: URLSession
     private let deduplicator = SearchDeduplicator()
     private let fileLock = NSLock()
     private let cacheRootURL: URL
@@ -102,13 +104,21 @@ final class MacOSIconsAPIService: @unchecked Sendable {
         config.httpMaximumConnectionsPerHost = 4
         self.session = URLSession(configuration: config)
 
+        // 图标高分原图（.icns 常见 0.8–3MB，托管于海外 S3）单独使用长超时会话，
+        // 避免跨境链路或代理节点短暂限速时被 20s/35s 资源超时直接掐断。
+        let assetConfig = URLSessionConfiguration.default
+        assetConfig.timeoutIntervalForRequest = 30
+        assetConfig.timeoutIntervalForResource = 120
+        assetConfig.httpMaximumConnectionsPerHost = 4
+        self.assetSession = URLSession(configuration: assetConfig)
+
         let directConfig = URLSessionConfiguration.ephemeral
         directConfig.connectionProxyDictionary = [:]
-        directConfig.timeoutIntervalForRequest = 10
-        directConfig.timeoutIntervalForResource = 20
+        directConfig.timeoutIntervalForRequest = 20
+        directConfig.timeoutIntervalForResource = 90
         directConfig.httpMaximumConnectionsPerHost = 4
         directConfig.waitsForConnectivity = false
-        self.directSession = URLSession(configuration: directConfig)
+        self.assetDirectSession = URLSession(configuration: directConfig)
 
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -455,19 +465,58 @@ final class MacOSIconsAPIService: @unchecked Sendable {
             return (cachedImage, localURL)
         }
 
+        let hasProxy = Self.hasSystemProxyConfigured()
+        let attemptTrace = OSAllocatedUnfairLock<[String]>(initialState: [])
         let data: Data
-        if Self.hasSystemProxyConfigured() {
-            data = try await Self.fetchAssetDataWithHedge(
-                hedgeDelayNanoseconds: 2_500_000_000,
-                directFetch: {
-                    try await self.performAssetDownload(from: url, using: self.directSession, timeout: 15)
-                },
-                proxyFetch: {
-                    try await self.performAssetDownload(from: url, using: self.session, timeout: 30)
+        do {
+            data = try await Self.fetchAssetDataWithRetry { attempt in
+                let attemptNumber = attempt + 1
+                if hasProxy {
+                    return try await Self.fetchAssetDataWithHedge(
+                        hedgeDelayNanoseconds: 2_500_000_000,
+                        directFetch: {
+                            try await self.performAssetDownload(
+                                from: url,
+                                using: self.assetDirectSession,
+                                timeout: 20,
+                                route: "direct",
+                                attempt: attemptNumber,
+                                trace: attemptTrace
+                            )
+                        },
+                        proxyFetch: {
+                            try await self.performAssetDownload(
+                                from: url,
+                                using: self.assetSession,
+                                timeout: 30,
+                                route: "proxy",
+                                attempt: attemptNumber,
+                                trace: attemptTrace
+                            )
+                        }
+                    )
+                } else {
+                    return try await self.performAssetDownload(
+                        from: url,
+                        using: self.assetSession,
+                        timeout: 30,
+                        route: "default",
+                        attempt: attemptNumber,
+                        trace: attemptTrace
+                    )
                 }
-            )
-        } else {
-            data = try await performAssetDownload(from: url, using: session, timeout: 25)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let traceSummary = attemptTrace.withLock { $0.joined(separator: "; ") }
+            AppLogger.error(.network, "[IconStudio] 图标资源下载最终失败", metadata: [
+                "url": url.absoluteString,
+                "hasSystemProxy": hasProxy,
+                "trace": traceSummary,
+                "error": error.localizedDescription,
+            ])
+            throw error
         }
 
         guard let image = NSImage(data: data) else {
@@ -478,13 +527,61 @@ final class MacOSIconsAPIService: @unchecked Sendable {
         return (image, localURL)
     }
 
+    /// 图标资产下载的退避重试策略：
+    /// - 取消错误与非可重试错误（404 / 超大 / 坏图）立即上抛；
+    /// - 瞬时网络抖动 / 408 / 5xx 最多重试 2 次（指数退避 0.8s → 1.6s）；
+    /// - 单次已长耗时（≥ 25s）才触发的超时最多重试 1 次，避免断网时阻塞界面过久。
+    static func fetchAssetDataWithRetry(
+        maxFastRetries: Int = 2,
+        maxSlowTimeoutRetries: Int = 1,
+        slowFailureThresholdSeconds: TimeInterval = 25,
+        baseDelayNanoseconds: UInt64 = 800_000_000,
+        operation: @escaping @Sendable (_ attempt: Int) async throws -> Data
+    ) async throws -> Data {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            do {
+                return try await operation(attempt)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let apiError as MacOSIconsAPIError where apiError.isRetryable {
+                let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+                let allowedRetries: Int
+                if case .timeout = apiError, elapsed >= slowFailureThresholdSeconds {
+                    allowedRetries = maxSlowTimeoutRetries
+                } else {
+                    allowedRetries = maxFastRetries
+                }
+                guard attempt < allowedRetries else {
+                    throw apiError
+                }
+                attempt += 1
+                let delay = baseDelayNanoseconds * UInt64(1 << (attempt - 1))
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                throw error
+            }
+        }
+    }
+
     private func performAssetDownload(
         from url: URL,
         using targetSession: URLSession,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        route: String,
+        attempt: Int,
+        trace: OSAllocatedUnfairLock<[String]>
     ) async throws -> Data {
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
+        let startedAt = ProcessInfo.processInfo.systemUptime
+
+        func recordFailure(_ code: String) {
+            let elapsedMS = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+            trace.withLock { $0.append("#\(attempt):\(route):\(code):\(elapsedMS)ms") }
+        }
 
         let (data, response): (Data, URLResponse)
         do {
@@ -494,18 +591,26 @@ final class MacOSIconsAPIService: @unchecked Sendable {
         } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .timedOut {
+            recordFailure("URLError(\(urlError.errorCode)/timedOut)")
             throw MacOSIconsAPIError.timeout
+        } catch let urlError as URLError {
+            recordFailure("URLError(\(urlError.errorCode))")
+            throw MacOSIconsAPIError.network(urlError.localizedDescription)
         } catch {
+            recordFailure("Error")
             throw MacOSIconsAPIError.network(error.localizedDescription)
         }
 
         guard let http = response as? HTTPURLResponse else {
+            recordFailure("nonHTTP")
             throw MacOSIconsAPIError.invalidResponse
         }
         guard (200...299).contains(http.statusCode) else {
+            recordFailure("HTTP(\(http.statusCode))")
             throw MacOSIconsAPIError.httpError(statusCode: http.statusCode, message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
         }
         guard Int64(data.count) <= Self.maxAssetBytes else {
+            recordFailure("tooLarge(\(data.count))")
             throw MacOSIconsAPIError.assetTooLarge
         }
         return data

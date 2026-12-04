@@ -55,6 +55,7 @@ struct MenuBarQuickSwitcherView: View {
     // MARK: - 播放控制条状态
     @State private var isVolumeExpanded = false
     @State private var isRateExpanded = false
+    @State private var isResourceMonitorExpanded = false
 
     private var videoTaskID: String {
         "\(viewModel.isPreviewActive)|\(viewModel.activationGeneration)|\(viewModel.selectedItem?.id ?? "")|\(viewModel.selectedItem?.videoPreviewURL?.absoluteString ?? "")"
@@ -72,6 +73,12 @@ struct MenuBarQuickSwitcherView: View {
         reduceMotion
             ? .easeInOut(duration: 0.12)
             : .spring(response: 0.28, dampingFraction: 0.90, blendDuration: 0)
+    }
+
+    private var resourceMorphAnimation: Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.18)
+            : .spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0)
     }
 
     private var panelShape: RoundedRectangle {
@@ -136,6 +143,7 @@ struct MenuBarQuickSwitcherView: View {
         .onChange(of: viewModel.isPreviewActive) { _, presented in
             isVolumeExpanded = false
             isRateExpanded = false
+            isResourceMonitorExpanded = false
             if presented { refreshPlaybackControls() }
         }
         .onChange(of: viewModel.selectedItem?.videoPreviewURL) { _, _ in
@@ -225,6 +233,16 @@ struct MenuBarQuickSwitcherView: View {
                         }
                     }
 
+                if isResourceMonitorExpanded {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(resourceMorphAnimation) {
+                                isResourceMonitorExpanded = false
+                            }
+                        }
+                }
+
                 HStack(spacing: heroActionGap) {
                     if viewModel.canDesignCurrentWallpaper {
                         heroActionButton(
@@ -268,7 +286,27 @@ struct MenuBarQuickSwitcherView: View {
                 .frame(width: heroWidth, height: heroHeight)
                 .background(Color.primary.opacity(0.06))
                 .clipShape(heroShape)
+                .overlay {
+                    if isResourceMonitorExpanded {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(resourceMorphAnimation) {
+                                    isResourceMonitorExpanded = false
+                                }
+                            }
+                    }
+                }
             }
+
+            MenuBarResourceMonitorGlassControl(
+                isExpanded: $isResourceMonitorExpanded,
+                isPanelActive: viewModel.isPreviewActive,
+                buttonSize: heroActionButtonSize,
+                reduceMotion: reduceMotion
+            )
+            .padding(heroActionInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(width: heroWidth, height: heroHeight)
         .clipShape(heroShape)
@@ -894,6 +932,301 @@ enum PlaybackGlassID: Hashable {
 enum ExpanderKindKey: Hashable {
     case volume
     case rate
+}
+
+// MARK: - 资源占用液态玻璃变形按钮与卡片（macOS 26 Liquid Glass Morph）
+
+private enum ResourceMonitorGlassID: Hashable, Sendable {
+    case surface
+}
+
+/// 菜单栏弹窗左上角资源监控控件：
+/// macOS 26+ 使用 `GlassEffectContainer` + 同一 `glassEffectID` + `.glassEffectTransition(.matchedGeometry)`，
+/// 点击圆形液态玻璃按钮时原生形变为 CPU / GPU / 内存实时占用卡片；
+/// macOS 14/15 回退 `.ultraThinMaterial` 缩放淡入。
+private struct MenuBarResourceMonitorGlassControl: View {
+    @Binding var isExpanded: Bool
+    let isPanelActive: Bool
+    let buttonSize: CGFloat
+    let reduceMotion: Bool
+
+    @StateObject private var monitor = AppResourceUsageMonitor()
+    @State private var scope: ResourceUsageScope = .app
+    @Namespace private var glassNamespace
+    @Namespace private var scopePillNamespace
+
+    private let expandedWidth: CGFloat = 214
+    private let cardCornerRadius: CGFloat = 18
+
+    private var activeSnapshot: AppResourceUsageSnapshot {
+        monitor.snapshot(for: scope)
+    }
+
+    private var headerBadgeText: String? {
+        switch scope {
+        case .app:
+            guard activeSnapshot.processCount > 0 else { return nil }
+            return String(format: t("menubar.quick.processCount"), activeSnapshot.processCount)
+        case .system:
+            return String(format: t("menubar.quick.coreCount"), activeSnapshot.logicalCoreCount)
+        }
+    }
+
+    private var isMonitoringActive: Bool {
+        isPanelActive && isExpanded
+    }
+
+    private var morphAnimation: Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.18)
+            : .spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0)
+    }
+
+    private var scopeSwitchAnimation: Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.14)
+            : .spring(response: 0.28, dampingFraction: 0.84, blendDuration: 0)
+    }
+
+    var body: some View {
+        Group {
+            if #available(macOS 26.0, *) {
+                // 26 原生液态玻璃形变：不叠 matchedGeometryEffect，由 GlassEffectContainer + 相同 glassEffectID 接管形变。
+                GlassEffectContainer(spacing: 12) {
+                    if isExpanded {
+                        expandedCard
+                            .glassEffect(
+                                Glass.regular.tint(Color.primary.opacity(0.05)),
+                                in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                            )
+                            .glassEffectID(ResourceMonitorGlassID.surface, in: glassNamespace)
+                            .glassEffectTransition(.matchedGeometry)
+                    } else {
+                        collapsedButton
+                            .glassEffect(
+                                Glass.regular.tint(Color.primary.opacity(0.05)).interactive(),
+                                in: Circle()
+                            )
+                            .glassEffectID(ResourceMonitorGlassID.surface, in: glassNamespace)
+                            .glassEffectTransition(.matchedGeometry)
+                    }
+                }
+            } else {
+                ZStack(alignment: .topLeading) {
+                    if isExpanded {
+                        expandedCard
+                            .background(
+                                .ultraThinMaterial,
+                                in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                            }
+                            .transition(
+                                .scale(scale: 0.84, anchor: .topLeading).combined(with: .opacity)
+                            )
+                    } else {
+                        collapsedButton
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            }
+                            .transition(
+                                .scale(scale: 0.84, anchor: .topLeading).combined(with: .opacity)
+                            )
+                    }
+                }
+            }
+        }
+        .animation(morphAnimation, value: isExpanded)
+        .onChange(of: isMonitoringActive, initial: true) { _, active in
+            if active {
+                monitor.start()
+            } else {
+                monitor.stop()
+            }
+        }
+        .onDisappear {
+            monitor.stop()
+        }
+    }
+
+    private var collapsedButton: some View {
+        Button {
+            withAnimation(morphAnimation) {
+                isExpanded = true
+            }
+        } label: {
+            Image(systemName: "cpu")
+                .font(.system(size: 15, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.white)
+                .frame(width: buttonSize, height: buttonSize)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(t("menubar.quick.resourceUsage"))
+        .accessibilityLabel(Text(t("menubar.quick.resourceUsage")))
+    }
+
+    private var expandedCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 5) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Text(t("menubar.quick.resourceUsage"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                if let badge = headerBadgeText {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Button {
+                    withAnimation(morphAnimation) {
+                        isExpanded = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(Color.primary.opacity(0.08), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(t("menubar.quick.close")))
+            }
+
+            scopeToggleControl
+
+            VStack(spacing: 8) {
+                metricRow(
+                    icon: "cpu",
+                    label: "CPU",
+                    value: activeSnapshot.formattedCPU,
+                    progress: activeSnapshot.cpuProgress,
+                    baseColor: .blue
+                )
+                metricRow(
+                    icon: "square.3.layers.3d",
+                    label: "GPU",
+                    value: activeSnapshot.formattedGPU,
+                    progress: activeSnapshot.gpuProgress,
+                    baseColor: .purple
+                )
+                metricRow(
+                    icon: "memorychip",
+                    label: t("menubar.quick.memory"),
+                    value: activeSnapshot.formattedMemory,
+                    progress: activeSnapshot.memoryProgress,
+                    baseColor: .teal
+                )
+            }
+            .animation(.easeOut(duration: 0.35), value: activeSnapshot)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .frame(width: expandedWidth)
+        .fixedSize()
+    }
+
+    private var scopeToggleControl: some View {
+        HStack(spacing: 2) {
+            scopeSegmentButton(title: t("menubar.quick.scopeApp"), target: .app)
+            scopeSegmentButton(title: t("menubar.quick.scopeSystem"), target: .system)
+        }
+        .padding(2)
+        .background(Color.primary.opacity(0.09), in: Capsule(style: .continuous))
+    }
+
+    private func scopeSegmentButton(title: String, target: ResourceUsageScope) -> some View {
+        let isSelected = scope == target
+        return Button {
+            guard scope != target else { return }
+            withAnimation(scopeSwitchAnimation) {
+                scope = target
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 20)
+                .background {
+                    if isSelected {
+                        Capsule(style: .continuous)
+                            .fill(Color.primary.opacity(0.16))
+                            .overlay {
+                                Capsule(style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                            }
+                            .matchedGeometryEffect(id: "resourceScopePill", in: scopePillNamespace)
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func metricRow(
+        icon: String,
+        label: String,
+        value: String,
+        progress: Double,
+        baseColor: Color
+    ) -> some View {
+        let tint = metricTint(progress: progress, base: baseColor)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 13, alignment: .center)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(value)
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .contentTransition(.numericText())
+                    .lineLimit(1)
+            }
+
+            GeometryReader { geo in
+                let clamped = min(max(progress, 0), 1)
+                let fillWidth = clamped > 0 ? max(4, geo.size.width * clamped) : 0
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(0.14))
+                    if fillWidth > 0 {
+                        Capsule(style: .continuous)
+                            .fill(tint.gradient)
+                            .frame(width: fillWidth)
+                    }
+                }
+            }
+            .frame(height: 4.5)
+        }
+    }
+
+    private func metricTint(progress: Double, base: Color) -> Color {
+        if progress >= 0.85 { return .red }
+        if progress >= 0.65 { return .orange }
+        return base
+    }
 }
 
 /// 竖向滑块（音量/速度共用），版式对齐系统播放器的竖向音量条：

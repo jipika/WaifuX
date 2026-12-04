@@ -11,7 +11,7 @@
 <p align="center">
   <samp>
     <b>Open Source All-in-One ACG App for macOS</b><br>
-    <b>Static Wallpapers · Dynamic Wallpapers · Anime Videos</b><br>
+    <b>Static Wallpapers · Dynamic Wallpapers · Anime Videos · Icon Studio</b><br>
     <b>Multi-source Aggregation, Full-scenario Coverage</b>
   </samp>
 </p>
@@ -58,6 +58,10 @@
     <td width="50%"><img src="screenshots/anime_video.png" width="100%" /><br><p align="center">Video Player - Episode Select</p></td>
     <td width="50%"><img src="screenshots/paging_mode.png" width="100%" /><br><p align="center">My Library - Settings</p></td>
   </tr>
+  <tr>
+    <td width="50%"><img src="screenshots/icon_studio.png" width="100%" /><br><p align="center">Icon Studio - App Icon Customization &amp; Batch Theming</p></td>
+    <td width="50%"><img src="screenshots/settings_modules.png" width="100%" /><br><p align="center">Modules - Toggle Feature Tabs on Demand</p></td>
+  </tr>
 </table>
 
 ---
@@ -69,6 +73,8 @@
 | 🖼 **Static Wallpapers** | ✅ | Dual source switching: Wallhaven + 4K Wall, full 4K/8K resolution coverage |
 | 🎬 **Dynamic Wallpapers** | ✅ | Support for MotionBGs and other dynamic background sources — bring your desktop to life |
 | 📺 **Anime Videos** | ✅ | Built-in multi-source parsing engine for streaming and watching anime |
+| 🎨 **Icon Studio** | ✅ | Search macOSicons online (with Liquid Glass / Dark filters & 30-day local cache), live Dock preview, built-in app icon extraction, local image icon creation, favorites/history, batch theming workbench, and one-click restore to default |
+| 🧩 **Modular Tabs** | ✅ | Toggle Static Wallpapers, Dynamic Wallpapers, Anime, and Icon Studio tabs independently in Settings → Modules |
 | 🔍 **Smart Search & Filter** | ✅ | Keywords, tags, categories, color, resolution — find exactly what you want |
 | ⭐ **Collections** | ✅ | Save favorite wallpapers and videos to build your personal ACG library |
 | ⚡️ **One-click Apply** | ✅ | Set as desktop wallpaper or dynamic desktop directly while browsing |
@@ -179,6 +185,7 @@ WaifuX does **not store or host any content** itself — it acts solely as an ag
 - [Wallhaven](https://wallhaven.cc) wallpapers are fetched via their public API
 - [MotionBGs](https://motionbgs.com) content is configured by users themselves
 - Anime video parsing sources are provided and configured by users
+- [macOSicons](https://macosicons.com) icons are retrieved from public community listings and used locally for user-customized app icons
 - All content copyrights belong to the original websites and authors
 
 ### 2. Wallpaper Engine Compatibility (Experimental / Beta)

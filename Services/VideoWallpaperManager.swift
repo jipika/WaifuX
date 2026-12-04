@@ -117,6 +117,32 @@ enum VideoWallpaperDisplayRecoveryPolicy {
     ) -> Bool {
         !externalRenderingActive && (afterDisplayWake || displayConfigurationChanged)
     }
+
+    /// 外置独立视频进程收到屏幕参数通知（如应用切换导致 Dock/visibleFrame 微调）时，
+    /// 只有进程未运行、显示器拓扑/分辨率/缩放真正变化、或目标屏尚未挂载才允许重配，
+    /// 避免无谓重发 `.set` 拆掉正在播放的管线引发桌面闪跳。
+    static func shouldReconfigureExternalRenderer<Signature: Equatable>(
+        displayConfigurationChanged: Bool,
+        rendererIsRunning: Bool,
+        currentTargetConfigurations: [Signature],
+        lastAppliedConfigurations: [Signature],
+        targetScreenIDs: Set<String>,
+        liveVideoScreenIDs: Set<String>
+    ) -> Bool {
+        if !rendererIsRunning {
+            return true
+        }
+        if displayConfigurationChanged {
+            return true
+        }
+        if currentTargetConfigurations != lastAppliedConfigurations {
+            return true
+        }
+        if !targetScreenIDs.isSubset(of: liveVideoScreenIDs) {
+            return true
+        }
+        return false
+    }
 }
 
 @MainActor
@@ -1049,6 +1075,9 @@ final class VideoWallpaperManager: ObservableObject {
     /// 上一次收到屏幕参数通知时的完整屏幕布局。仅当布局真的发生变化时，
     /// 才把热插拔视为原生视频解码管线边界，避免普通 AppKit 通知触发重建。
     private var lastObservedScreenConfigurations: Set<ScreenConfigurationSignature> = []
+    /// 外置渲染器在 1.5s 防抖窗口内是否观测到真实显示器配置变化，防止紧随其后的
+    /// visibleFrame 抖动通知把第一次真实变化冲掉。
+    private var pendingExternalDisplayConfigurationChanged = false
     /// 屏幕参数通知的日志去重状态。`didChangeScreenParametersNotification` 在唤醒/
     /// 显示器热插拔时会被系统在 1 秒内连发几十次，通知风暴下配合屏幕级联回调可达
     /// 每秒数百次。日志本身不是问题根源，但每次都要拼 metadata 并写盘，实测曾把
@@ -7154,16 +7183,35 @@ final class VideoWallpaperManager: ObservableObject {
                 self.lastLoggedScreenSignatureAt = Date()
                 AppLogger.error(.wallpaper, "Video wallpaper screen parameters changed", metadata: screenParametersMetadata)
             }
-            if #available(macOS 26.0, *) {
+            if #available(macOS 26.0, *), displayConfigurationChanged {
                 LockScreenWallpaperService.shared.syncDisplayInstancesToSocketServer()
             }
             if self.externalRenderingActive {
-                guard self.hasActiveVideoWallpaper else { return }
+                guard self.hasActiveVideoWallpaper else {
+                    self.pendingExternalDisplayConfigurationChanged = false
+                    return
+                }
+                self.pendingExternalDisplayConfigurationChanged =
+                    self.pendingExternalDisplayConfigurationChanged || displayConfigurationChanged
                 self.pendingRebuildWorkItem?.cancel()
                 let workItem = DispatchWorkItem { [weak self] in
                     guard let self,
                           self.externalRenderingActive,
                           self.hasActiveVideoWallpaper else {
+                        self?.pendingExternalDisplayConfigurationChanged = false
+                        return
+                    }
+                    let observedDisplayConfigurationChanged =
+                        self.pendingExternalDisplayConfigurationChanged
+                    self.pendingExternalDisplayConfigurationChanged = false
+                    self.relinkDisplayStateForCurrentScreens()
+                    guard self.hasEffectiveExternalTargetDisplayChange(
+                        displayConfigurationChanged: observedDisplayConfigurationChanged
+                    ) else {
+                        AppLogger.debug(
+                            .wallpaper,
+                            "Ignored screen parameter notification for external video renderer because target display configuration is unchanged"
+                        )
                         return
                     }
                     Task { @MainActor [weak self] in
@@ -7925,8 +7973,27 @@ final class VideoWallpaperManager: ObservableObject {
         return currentConfigurations != lastAppliedScreenConfigurations
     }
 
+    private func hasEffectiveExternalTargetDisplayChange(
+        displayConfigurationChanged: Bool = false
+    ) -> Bool {
+        let currentConfigurations = currentTargetScreenConfigurations()
+        let targetScreenIDs = Set(externalTargetScreens().map(\.wallpaperScreenIdentifier))
+        return VideoWallpaperDisplayRecoveryPolicy.shouldReconfigureExternalRenderer(
+            displayConfigurationChanged: displayConfigurationChanged,
+            rendererIsRunning: externalRenderer.isRunning,
+            currentTargetConfigurations: currentConfigurations,
+            lastAppliedConfigurations: lastAppliedScreenConfigurations,
+            targetScreenIDs: targetScreenIDs,
+            liveVideoScreenIDs: externalLiveVideoScreenIDs
+        )
+    }
+
     private func repairWindowsForCurrentDisplayConfiguration(reason: String) {
         if externalRenderingActive {
+            relinkDisplayStateForCurrentScreens()
+            guard hasEffectiveExternalTargetDisplayChange() else {
+                return
+            }
             Task { @MainActor [weak self] in
                 await self?.reconfigureExternalRendererForCurrentScreens(reason: reason)
             }
