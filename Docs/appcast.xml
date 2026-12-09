@@ -6,15 +6,15 @@
     <description>WaifuX Updates</description>
     <language>zh</language>
     <item>
-      <title>Version 38.0.164</title>
-      <sparkle:version>38.0.164</sparkle:version>
-      <sparkle:shortVersionString>38.0.164</sparkle:shortVersionString>
-      <pubDate>Fri, 04 Dec 2026 16:38:02 +0800</pubDate>
+      <title>Version 38.0.165</title>
+      <sparkle:version>38.0.165</sparkle:version>
+      <sparkle:shortVersionString>38.0.165</sparkle:shortVersionString>
+      <pubDate>Wed, 09 Dec 2026 23:01:19 +0800</pubDate>
       <description><![CDATA[
-<h3>WaifuX 38.0.164</h3><ul><li><strong>🐛 fix(进程): 清理孤儿 WaifuXSteamService 进程 (581311cc)</strong><ul><li>WaifuXSteamService 实际以 dotnet 进程运行，仅靠进程名匹配会漏掉它，直接匹配 dotnet</li><li>又会误伤用户本机其它 .NET 程序。改为「进程名 + 可执行路径落在 SteamService 目录」双</li><li>条件精确识别，并在 App 退出与 Agent 收尾路径清理 ppid==1 的孤儿实例，正常 Helper 子</li><li>进程不受影响。</li><li>同一提交附带猜你喜欢网格 Cell 的渲染性能优化：item 内容未变时跳过 SwiftUI 重建与取</li><li>图，缓存 overlay/shadow bounds 阻止 hover 期间每帧重设 NSHostingView.frame 与重建</li><li>CGPath，3D 倾斜按 2pt 位移节流，封面淡入改用纯 CoreAnimation opacity 动画替代</li><li>NSAnimationContext。</li></ul></li></ul>
+<h3>WaifuX 38.0.165</h3><ul><li><strong>✨ feat(探索): 新增 VSThemes 等壁纸源与沉浸模式并优化网格刷新 (9c0cfc93)</strong><ul><li>接入 VSThemes（含 PC 与移动端竖屏、登录态跨进程同步、详情规格解析与</li><li>后台内容拦截复用）及 LiveWallpapers4Free 动态壁纸源，统一各源真实字</li><li>节下载进度。</li><li>新增桌面沉浸模式与悬浮控制条，同步升级渲染器二进制以适配沉浸展示与</li><li>切换过渡，并增强 Pixiv 鉴权、作品解析及动态桌面清单能力。</li><li>修复探索页重置及同数量/增长替换时网格残留旧卡片、触底分页状态锁死、</li><li>静态封面重复拉取与 2x 重复解码问题，提升滚动与翻页流畅度。</li></ul></li><li>🚀 release: 发版 38.0.164 (70a618cd)</li><li><strong>🐛 fix(进程): 清理孤儿 WaifuXSteamService 进程 (581311cc)</strong><ul><li>WaifuXSteamService 实际以 dotnet 进程运行，仅靠进程名匹配会漏掉它，直接匹配 dotnet</li><li>又会误伤用户本机其它 .NET 程序。改为「进程名 + 可执行路径落在 SteamService 目录」双</li><li>条件精确识别，并在 App 退出与 Agent 收尾路径清理 ppid==1 的孤儿实例，正常 Helper 子</li><li>进程不受影响。</li><li>同一提交附带猜你喜欢网格 Cell 的渲染性能优化：item 内容未变时跳过 SwiftUI 重建与取</li><li>图，缓存 overlay/shadow bounds 阻止 hover 期间每帧重设 NSHostingView.frame 与重建</li><li>CGPath，3D 倾斜按 2pt 位移节流，封面淡入改用纯 CoreAnimation opacity 动画替代</li><li>NSAnimationContext。</li></ul></li></ul>
       ]]></description>
       <enclosure
-        url="https://github.com/jipika/WaifuX/releases/download/v38.0.164/WaifuX.dmg"
+        url="https://github.com/jipika/WaifuX/releases/download/v38.0.165/WaifuX.dmg"
         type="application/octet-stream"
         length="0"
       />
