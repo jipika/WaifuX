@@ -70,6 +70,14 @@ private struct WebDaemonControlMessage: Codable {
     let screen: Int?
 }
 
+/// Web daemon 沉浸模式控制消息。
+private struct WebDaemonImmersionMessage: Codable {
+    let command: String
+    let enabled: Bool
+    let screen: Int?
+    let expectsResponse: Bool
+}
+
 /// 与 wallpaperengine-cli daemon IPC 的音频频谱数据消息。
 /// 协议：command="audioData", spectrum=[128 floats]（0..63=L, 64..127=R）；daemon 不回响应。
 private struct WebDaemonAudioDataMessage: Codable {
@@ -201,6 +209,8 @@ private struct ScreenProcessInfo {
     /// `--wallpaper-control` JSON 文件路径（wgpu 每 200ms 轮询，热切换壁纸/更新属性）。
     /// 首次启动时传入此参数，后续切换壁纸只写此文件，不杀进程。
     let wallpaperControlURL: URL?
+    /// `--immersion-control` JSON 文件路径（独立于 handoff 协议，热切换沉浸顶层）。
+    let immersionControlURL: URL?
     /// 保留建窗时的 point 原点、尺寸及 backing scale；任一项变化均不能复用旧窗口。
     let launchedScreenGeometry: SceneRendererScreenGeometry
     /// 首帧等待预算基点：fresh launch = 渲染进程 spawn 完成时刻。
@@ -272,6 +282,8 @@ final class WallpaperEngineXBridge: ObservableObject {
     @Published private(set) var isExternalPaused = false
     /// 每次每屏渲染状态变化时递增，供依赖具体壁纸路径的 UI 刷新。
     @Published private(set) var renderStateChangeCount: UInt64 = 0
+    /// 沉浸模式激活标志：热切换在线 Scene/Web 窗口层级，并在冷启新进程时继承。
+    private var isImmersionModeActive = false
 
     // MARK: - 进程管理
 
@@ -1258,6 +1270,9 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
             ensureAudioRelayMatchesActiveWallpaper(projectRoot: resolvedPath)
+            if isImmersionModeActive {
+                sendImmersionToWebDaemon(enabled: true, screen: nil)
+            }
             pauseForDisplaySleepIfNeeded()
             Task { @MainActor [weak self] in
                 do {
@@ -1585,6 +1600,7 @@ final class WallpaperEngineXBridge: ObservableObject {
             let canvasSizeURL = createCanvasSizeURL(screenID: screenID)
             let audioControlURL = createAudioControlURL(screenID: screenID)
             let wallpaperControlURL = createWallpaperControlURL(screenID: screenID)
+            let immersionControlURL = createImmersionControlURL(screenID: screenID)
 
             // 初始裁切。优先用画布/视频真实尺寸算居中 cover，避免渲染器默认 Cover 偏一侧。
             let cropSettings = DisplayCropSettingsStore.shared.settings(for: screen)
@@ -1684,6 +1700,12 @@ final class WallpaperEngineXBridge: ObservableObject {
             )
             perScreenArgs += ["--wallpaper-control", wallpaperControlURL.path]
 
+            writeImmersionControl(url: immersionControlURL, enabled: isImmersionModeActive)
+            perScreenArgs += ["--immersion-control", immersionControlURL.path]
+            if isImmersionModeActive {
+                perScreenArgs += ["--immersion"]
+            }
+
             if let effectiveUserProperties, !effectiveUserProperties.isEmpty {
                 perScreenArgs += ["--user-properties", effectiveUserProperties]
             }
@@ -1708,6 +1730,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                     cropControlURL: cropControlURL,
                     canvasSizeURL: canvasSizeURL,
                     wallpaperControlURL: wallpaperControlURL,
+                    immersionControlURL: immersionControlURL,
                     launchedScreenGeometry: geometry,
                     sceneBudgetStartedAt: Date()
                 )
@@ -2740,6 +2763,58 @@ final class WallpaperEngineXBridge: ObservableObject {
             // 防止旧版本 daemon 二进制（无 SIGPIPE 防护）的用户升级 App 后继续踩坑。
             var responseBuf = Data(repeating: 0, count: 64)
             _ = responseBuf.withUnsafeMutableBytes { recv(fd, $0.baseAddress, 64, 0) }
+        }
+    }
+
+    /// 热切换所有在线 Scene（wallpaper-wgpu）与 Web（wallpaperengine-cli）窗口的沉浸层级。
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        for info in screenProcesses.values where info.process.isRunning {
+            if let immersionURL = info.immersionControlURL {
+                writeImmersionControl(url: immersionURL, enabled: enabled)
+            }
+        }
+        if activeRenderKind == .web || screenRenderStates.values.contains(where: { $0.renderKind == .web }) {
+            sendImmersionToWebDaemon(enabled: enabled, screen: nil)
+        }
+    }
+
+    private func writeImmersionControl(url: URL, enabled: Bool) {
+        let payload: [String: Any] = ["immersion": enabled]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func sendImmersionToWebDaemon(enabled: Bool, screen: Int?) {
+        let msg = WebDaemonImmersionMessage(
+            command: "setImmersion",
+            enabled: enabled,
+            screen: screen,
+            expectsResponse: false
+        )
+        guard let data = try? JSONEncoder().encode(msg) else { return }
+        DispatchQueue.global(qos: .userInteractive).async {
+            let socketPath = "/tmp/wallpaperengine-cli.sock"
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            strncpy(&addr.sun_path, socketPath, MemoryLayout.size(ofValue: addr.sun_path) - 1)
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            let size = MemoryLayout<sockaddr_un>.size
+            let connected = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(size)) }
+            }
+            guard connected == 0 else { return }
+            var length = UInt32(data.count)
+            let payload = Data(bytes: &length, count: MemoryLayout<UInt32>.size) + data
+            _ = payload.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, payload.count, 0) }
+            shutdown(fd, SHUT_WR)
         }
     }
 
@@ -5029,6 +5104,14 @@ final class WallpaperEngineXBridge: ObservableObject {
             .appendingPathComponent("waifux-wallpaper-wgpu-wallpaper-\(String(safeID))-\(UUID().uuidString).json")
     }
 
+    private func createImmersionControlURL(screenID: String) -> URL {
+        let safeID = screenID.map { ch -> Character in
+            ch.isLetter || ch.isNumber || ch == "-" || ch == "_" ? ch : "_"
+        }
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("waifux-wallpaper-wgpu-immersion-\(String(safeID))-\(UUID().uuidString).json")
+    }
+
     /// 热切换前删除上一张场景写出的 canvas 尺寸，避免被误用作新场景的裁切依据。
     private func invalidateCanvasSizeFile(at url: URL) {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
@@ -5359,6 +5442,9 @@ final class WallpaperEngineXBridge: ObservableObject {
         if let wallpaperControlURL = info.wallpaperControlURL {
             try? FileManager.default.removeItem(at: wallpaperControlURL)
         }
+        if let immersionControlURL = info.immersionControlURL {
+            try? FileManager.default.removeItem(at: immersionControlURL)
+        }
     }
 
     private static func legacyCLIScreenIndex(for screen: NSScreen) -> Int? {
@@ -5389,6 +5475,9 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             if let canvasSizeURL = info.canvasSizeURL {
                 try? FileManager.default.removeItem(at: canvasSizeURL)
+            }
+            if let immersionControlURL = info.immersionControlURL {
+                try? FileManager.default.removeItem(at: immersionControlURL)
             }
         }
     }

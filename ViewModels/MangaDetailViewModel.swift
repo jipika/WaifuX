@@ -88,7 +88,10 @@ final class MangaDetailViewModel: ObservableObject {
             illustIDs: pageIDs,
             workCategory: "manga"
         )
-        let worksByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        let worksByID = Dictionary(
+            works.filter { !$0.isMasked && !$0.url.isEmpty }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let items = pageIDs.compactMap { worksByID[$0]?.toWallpaper() }.filter(\.isPixivManga)
         return AuthorMangaPageResult(items: items, hasMore: hasMore)
     }
@@ -132,10 +135,16 @@ final class MangaDetailViewModel: ObservableObject {
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let detailCover = detail.urls.regular
+            ?? detail.urls.original
+            ?? detail.urls.small
+            ?? detail.urls.thumb
+            ?? ""
+
         let seedChapter = MangaChapter(
             id: illustId,
             title: title,
-            coverURL: seedCover ?? detail.urls.regular,
+            coverURL: seedCover ?? detailCover,
             pageCount: detail.pageCount,
             createdAt: Self.isoDate(from: detail.uploadDate),
             pages: []
@@ -170,7 +179,7 @@ final class MangaDetailViewModel: ObservableObject {
                     let ch = MangaChapter(
                         id: entry.id,
                         title: entry.title.isEmpty ? String(format: LocalizationService.shared.t("第%@话"), String(describing: idx + 1)) : entry.title,
-                        coverURL: entry.coverUrl ?? detail.urls.regular,
+                        coverURL: entry.coverUrl ?? detailCover,
                         pageCount: entry.pageCount ?? 0,
                         createdAt: Self.isoDate(from: entry.createDate),
                         pages: isCurrentEntry ? [] : [] // 默认空：用户点击再加载
@@ -202,7 +211,7 @@ final class MangaDetailViewModel: ObservableObject {
                 authorId: detail.userId,
                 description: seriesDescriptionFinal,
                 tags: tags,
-                coverURL: seedCover ?? detail.urls.regular,
+                coverURL: seedCover ?? detailCover,
                 chapters: loadedChapters,
                 source: .pixiv
             )
@@ -219,7 +228,7 @@ final class MangaDetailViewModel: ObservableObject {
             authorId: detail.userId,
             description: seriesDescriptionFinal,
             tags: tags,
-            coverURL: seedCover ?? detail.urls.regular,
+            coverURL: seedCover ?? detailCover,
             chapters: loadedChapters,
             source: .pixiv
         )
@@ -426,12 +435,16 @@ final class MangaDetailViewModel: ObservableObject {
 
     private static func mapPages(_ entries: [PixivMangaPageEntry]) -> [MangaPage] {
         entries.enumerated().map { idx, e in
-            MangaPage(
+            let original = e.urls.original ?? e.urls.regular ?? e.urls.small ?? e.urls.thumbMini ?? ""
+            let regular = e.urls.regular ?? e.urls.original ?? e.urls.small ?? e.urls.thumbMini ?? ""
+            let small = e.urls.small ?? regular
+            let thumb = e.urls.thumbMini ?? small
+            return MangaPage(
                 id: idx,
-                thumbURL: e.urls.thumbMini,
-                smallURL: e.urls.small,
-                regularURL: e.urls.regular,
-                originalURL: e.urls.original
+                thumbURL: thumb,
+                smallURL: small,
+                regularURL: regular,
+                originalURL: original
             )
         }
     }

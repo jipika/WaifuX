@@ -8,6 +8,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
     case previousWallpaper
     case togglePause
     case toggleMute
+    case toggleImmersionMode
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
         case .previousWallpaper: return 2
         case .togglePause: return 3
         case .toggleMute: return 4
+        case .toggleImmersionMode: return 5
         }
     }
 
@@ -26,6 +28,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
         case 2: self = .previousWallpaper
         case 3: self = .togglePause
         case 4: self = .toggleMute
+        case 5: self = .toggleImmersionMode
         default: return nil
         }
     }
@@ -36,6 +39,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
         case .previousWallpaper: return "backward.end.fill"
         case .togglePause: return "playpause.fill"
         case .toggleMute: return "speaker.slash.fill"
+        case .toggleImmersionMode: return "viewfinder"
         }
     }
 
@@ -45,6 +49,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
         case .previousWallpaper: return "shortcuts.action.previousWallpaper"
         case .togglePause: return "shortcuts.action.togglePause"
         case .toggleMute: return "shortcuts.action.toggleMute"
+        case .toggleImmersionMode: return "shortcuts.action.toggleImmersionMode"
         }
     }
 
@@ -54,6 +59,7 @@ enum GlobalShortcutAction: String, CaseIterable, Codable, Identifiable, Sendable
         case .previousWallpaper: return "shortcuts.action.previousWallpaper.desc"
         case .togglePause: return "shortcuts.action.togglePause.desc"
         case .toggleMute: return "shortcuts.action.toggleMute.desc"
+        case .toggleImmersionMode: return "shortcuts.action.toggleImmersionMode.desc"
         }
     }
 }

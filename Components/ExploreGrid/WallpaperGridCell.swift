@@ -214,12 +214,12 @@ final class WallpaperGridCell: ExploreGridItem {
             setCoverContentsGravity(.resizeAspectFill)
             let targetSize = preferredImageTargetSize()
             let urls = preferredImageURLs(for: currentWallpaper, targetSize: targetSize)
-            // URL 变了，或 bounds 从占位尺寸变成真实尺寸（差 > 24pt）时重载，
-            // 避免竖图一直用 300pt 占位解码导致糊。
+            // URL 变了、bounds 真实尺寸明显变大、或此前加载失败仍空白时触发 loadImage；
+            // 若同组 URL 正在下载，ExploreGridItem.loadImage 会直接跳过而不会中断在飞请求。
             let sizeChanged =
                 abs(targetSize.width - lastImageTargetSize.width) > 24
                 || abs(targetSize.height - lastImageTargetSize.height) > 24
-            if urls != wallpaperImageURLs || sizeChanged {
+            if urls != wallpaperImageURLs || sizeChanged || coverImageView.image == nil {
                 wallpaperImageURLs = urls
                 lastImageTargetSize = targetSize
                 loadImage(
@@ -232,64 +232,104 @@ final class WallpaperGridCell: ExploreGridItem {
         }
     }
 
-    /// 根据 Cell 实际显示尺寸计算降采样目标（**点**，非像素）。
-    /// `loadImage` 配合 `scaleFactor` 得到像素：max(w,h) * scale。
+    /// 根据 Cell 列宽与当前壁纸自身宽高比计算**确定性**降采样目标（**点**，非像素）。
     ///
-    /// 竖卡糊的根因之一：旧逻辑把长边硬封到 720pt，高竖卡（高 800~1000pt）在 2x
-    /// 屏上实际只解码 ~1440px，再 aspectFill 放大就糊。这里按真实 cover 区域给目标，
-    /// 仅在极端竖卡上做更高上限。
+    /// ⚠️ 绝不能读取 `coverImageView.bounds.height`：复用 cell 在 `configure()` 时仍保留着
+    /// 上一张不同比例壁纸的旧高度，若拿旧高度算 `DownsamplingImageProcessor(size:)`，
+    /// 滚下去再滚回来必生成全新缓存键 → 内存/磁盘全 miss → 被迫重新联网拉图、卡片闪空。
+    /// 这里按 64pt 列宽分桶 + 壁纸自身比例算出 32pt 对齐的稳定尺寸，保证同一壁纸往返滚动 100% 命中缓存。
     private func preferredImageTargetSize() -> CGSize {
-        let baseWidth = coverImageView.bounds.width > 0
-            ? coverImageView.bounds.width
-            : 300
+        let rawWidth = containerView.bounds.width > 0
+            ? containerView.bounds.width
+            : (coverImageView.bounds.width > 0 ? coverImageView.bounds.width : 360)
+        let bucketedWidth = max(64, ceil(rawWidth / 64) * 64)
         let aspectRatio = CGFloat(currentWallpaper?.effectiveAspectRatioValue ?? 1.0)
         let clampedRatio = min(max(aspectRatio, 0.35), 3.6)
-        let baseHeight = coverImageView.bounds.height > 0
-            ? coverImageView.bounds.height
-            : (baseWidth / clampedRatio)
+        let rawHeight = bucketedWidth / clampedRatio
 
-        // aspectFill：解码目标至少覆盖显示区域
-        var targetWidth = max(baseWidth, 64)
-        var targetHeight = max(baseHeight, 64)
+        var targetWidth = bucketedWidth
+        var targetHeight = max(rawHeight, 64)
 
-        // 竖卡更高，长边允许到 1200pt（2x ≈ 2400px），横卡 800pt 足够
-        let maxEdge: CGFloat = aspectRatio < 0.95 ? 1200 : 800
+        let maxEdge: CGFloat = 640
         let currentMaxEdge = max(targetWidth, targetHeight)
         if currentMaxEdge > maxEdge {
             let reduction = maxEdge / currentMaxEdge
             targetWidth *= reduction
             targetHeight *= reduction
         }
-        return CGSize(width: targetWidth, height: targetHeight)
+        return CGSize(
+            width: max(64, ceil(targetWidth / 32) * 32),
+            height: max(64, ceil(targetHeight / 32) * 32)
+        )
     }
 
-    /// 封面显示区的实际宽高比（w/h），供 loadImage 做比例优先选图。
-    /// bounds 未就绪（首次 configure）时退回 clamp 后的原图比例，
-    /// 与 wallpaperCellAspectRatio 的 clamp（0.35–3.6）保持一致。
+    /// 封面显示区的期望宽高比（w/h），供 loadImage 做比例优先选图。
+    /// 直接采用当前壁纸自身 clamp 后的比例（与 wallpaperCellAspectRatio 一致），
+    /// 避免在 `configure()` 阶段读到复用 cell 上一张壁纸遗留的旧 `coverImageView.bounds`。
     private func coverAspectRatio() -> CGFloat {
+        if let ratio = currentWallpaper?.effectiveAspectRatioValue, ratio > 0 {
+            return min(max(CGFloat(ratio), 0.35), 3.6)
+        }
         let bounds = coverImageView.bounds
         if bounds.width > 0, bounds.height > 0 {
             return bounds.width / bounds.height
         }
-        let ratio = CGFloat(currentWallpaper?.effectiveAspectRatioValue ?? 1.0)
-        return min(max(ratio, 0.35), 3.6)
+        return 1.0
     }
 
+    /// 探索列表仅使用缩略图，严禁加载原图（path / img-original / Konachan imagePath / 4K original）：
+    /// - Wallhaven：`thumbs.original` 是 th.wallhaven.cc/orig/（保比例缩略图，非原图），竖卡优先；
+    /// - Konachan：`thumbs.large` 是 samplePath（~1500px 预览），`thumbs.original`/`path` 是数 MB~数十 MB 原图，绝不进列表；
+    /// - 4KWallpapers：`thumbs.large` 是 2t 缩略图，`thumbs.original`/`path` 可能是 4K/8K 原图，绝不进列表；
+    /// - Pixiv：榜单/搜索 `thumbs.large` 已是缩略图（480x960 / 250x250），仅在 480x960 失败时补 240x480 轻量兜底，排除 img-original。
     private func preferredImageURLs(for wallpaper: Wallpaper, targetSize: CGSize) -> [URL] {
-        // Wallhaven 缩略图实测（2026-09，th.wallhaven.cc）：
-        // - lg 恒定 432×243（16:9 中心横裁）、small 恒定 300×200（3:2 横裁），任意原图比例都裁
-        // - orig 保原图比例，但长边封顶 300px
-        // 竖卡清晰度策略（300px 上限在 2x 屏放大仍糊，用户要求真清晰）：
-        // 1) orig 排第一——比例匹配、几十 KB，先上屏保底；
-        // 2) path（full 原图）插第二——比例必匹配，loadImage 按「比例 > 像素边」评分，
-        //    下载完成即升级为最终显示，且达到 goodEnough 提前 break，lg/small 不再被请求。
-        //    full 只对竖卡启用：横卡 lg 比例匹配且像素需求 ≈1:1，足够清晰，
-        //    列表对横卡仍然严禁 fullImageURL（数 MB~数十 MB，滚动流量/缓存压力不可控）。
-        //    path 为 http(s) 才启用（本地 file:// 的缩略图已是清晰的本地图，不走 Kingfisher 网络源）。
+        let pathURL = Wallpaper.normalizedImageURL(from: wallpaper.path)
+        if wallpaper.id.hasPrefix("local_") || pathURL?.isFileURL == true {
+            return Self.deduplicatedURLs([
+                wallpaper.thumbURL,
+                wallpaper.originalThumbURL,
+                wallpaper.smallThumbURL,
+                pathURL
+            ])
+        }
+
+        let source = wallpaper.source?.lowercased()
+        let isPixiv = source == "pixiv" || wallpaper.id.hasPrefix("pixiv_")
+
+        if isPixiv {
+            var raw: [URL?] = []
+            if let large = wallpaper.thumbURL, !Self.isPixivOriginalURL(large) {
+                raw.append(large)
+            }
+            if let small = wallpaper.smallThumbURL, !Self.isPixivOriginalURL(small) {
+                raw.append(small)
+            }
+            // 慢代理下 480x960 (~210KB) 偶发超时时，用同比例 240x480 (~60KB) 兜底避免卡片长期空白。
+            if let primary = raw.compactMap({ $0 }).first,
+               let lighter = Self.pixivLighterThumbnailFallbackURL(from: primary) {
+                raw.append(lighter)
+            }
+            if raw.compactMap({ $0 }).isEmpty {
+                raw.append(wallpaper.thumbURL ?? wallpaper.smallThumbURL ?? wallpaper.originalThumbURL)
+            }
+            return Self.deduplicatedURLs(raw)
+        }
+
+        if source == "konachan" || source == "4kwallpapers" {
+            let primary = Self.deduplicatedURLs([
+                wallpaper.thumbURL,
+                wallpaper.smallThumbURL
+            ])
+            if !primary.isEmpty {
+                return primary
+            }
+            return Self.deduplicatedURLs([wallpaper.originalThumbURL])
+        }
+
+        // Wallhaven（及未标 source 的默认 Wallhaven 项）：thumbs.original 是 th.wallhaven.cc/orig/ 缩略图
         let aspectRatio = CGFloat(wallpaper.effectiveAspectRatioValue)
         let isPortraitCard = aspectRatio < 0.95 || targetSize.height > targetSize.width * 1.05
-
-        var candidates: [URL?] = isPortraitCard
+        let candidates: [URL?] = isPortraitCard
             ? [
                 wallpaper.originalThumbURL,
                 wallpaper.thumbURL,
@@ -301,18 +341,26 @@ final class WallpaperGridCell: ExploreGridItem {
                 wallpaper.smallThumbURL
             ]
 
-        if isPortraitCard,
-           let pathURL = Wallpaper.normalizedImageURL(from: wallpaper.path),
-           let scheme = pathURL.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            candidates.insert(pathURL, at: 1)
-        }
+        return Self.deduplicatedURLs(candidates)
+    }
 
+    private static func isPixivOriginalURL(_ url: URL) -> Bool {
+        url.host?.lowercased() == "i.pximg.net" && url.path.contains("/img-original/")
+    }
+
+    private static func pixivLighterThumbnailFallbackURL(from url: URL) -> URL? {
+        guard url.host?.lowercased() == "i.pximg.net",
+              url.absoluteString.contains("/c/480x960/") else {
+            return nil
+        }
+        return URL(string: url.absoluteString.replacingOccurrences(of: "/c/480x960/", with: "/c/240x480/"))
+    }
+
+    private static func deduplicatedURLs(_ candidates: [URL?]) -> [URL] {
         var seen: Set<String> = []
         return candidates.compactMap { url in
             guard let url else { return nil }
-            let key = url.absoluteString
-            guard seen.insert(key).inserted else { return nil }
+            guard seen.insert(url.absoluteString).inserted else { return nil }
             return url
         }
     }

@@ -149,12 +149,16 @@ final class AuthorWallpaperGridCell: ExploreGridItem {
         cachedCategoryTextWidth = hasCategory ? ceil(categoryLabel.fittingSize.width) : 0
         cachedResolutionTextWidth = hasResolution ? ceil(resolutionLabel.fittingSize.width) : 0
 
-        // 封面候选与原 coverImageURL（thumb ?? small ?? full）一致；
-        // loadImage 自带降采样与复用取消，单个候选失败会顺延下一个。
+        // 作者列表卡片只加载缩略图（仅本地文件或完全无缩略图时才回退 fullImageURL），避免列表拉原图拖慢加载。
         setCoverContentsGravity(.resizeAspectFill)
+        let thumbCandidates = [wallpaper.thumbURL, wallpaper.smallThumbURL].compactMap { $0 }
+        let coverURLs: [URL] = !thumbCandidates.isEmpty
+            ? thumbCandidates
+            : [wallpaper.fullImageURL].compactMap { $0 }
         loadImage(
-            urls: [wallpaper.thumbURL, wallpaper.smallThumbURL, wallpaper.fullImageURL].compactMap { $0 },
-            targetSize: CGSize(width: Layout.cardWidth, height: Layout.imageHeight)
+            urls: coverURLs,
+            targetSize: CGSize(width: Layout.cardWidth, height: Layout.imageHeight),
+            imageIdentity: wallpaper.id
         )
 
         // 手动 frame 布局的 cell 在复用时不会因文本变化自动重排，

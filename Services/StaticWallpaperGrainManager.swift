@@ -12,6 +12,18 @@ final class StaticWallpaperGrainManager {
 
     /// 每个屏幕的颗粒蒙层窗口（key 为 screenID）
     private var grainWindows: [String: NSWindow] = [:]
+    private var isImmersionModeActive: Bool = false
+
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        let targetLevel: NSWindow.Level = enabled
+            ? ImmersionModeManager.overlayWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        for window in grainWindows.values {
+            window.level = targetLevel
+            window.orderFrontRegardless()
+        }
+    }
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -115,7 +127,9 @@ final class StaticWallpaperGrainManager {
             defer: false
         )
         window.setFrame(frame, display: true)
-        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1) // 比桌面高一层
+        window.level = isImmersionModeActive
+            ? ImmersionModeManager.overlayWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1) // 比桌面高一层
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         window.isOpaque = false
         window.backgroundColor = .clear

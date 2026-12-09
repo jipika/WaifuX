@@ -303,6 +303,8 @@ struct WallpaperExploreContentView: View {
     @State private var lastSyncedFirstWallpaperID: String?
     @State private var loadMoreTask: Task<Void, Never>?
     @State private var showWallpaperURLSheet = false
+    @State private var showPixivLoginSheet = false
+    @State private var isPixivAccountActionBusy = false
     @State private var wallpaperURLInput = ""
     @State private var isResolvingWallpaperURL = false
     @State private var wallpaperURLError: String?
@@ -359,6 +361,9 @@ struct WallpaperExploreContentView: View {
         .overlay(alertOverlay)
         .overlay(alignment: .center) { wallpaperURLOverlay }
         .animation(.easeInOut(duration: 0.18), value: showWallpaperURLSheet)
+        .sheet(isPresented: $showPixivLoginSheet, onDismiss: handlePixivLoginSheetDismiss) {
+            PixivLoginSheet(authService: PixivAuthService.shared)
+        }
     }
 
     /// 后半段观察者：数据源 / 分类 / 排序变更。
@@ -463,6 +468,9 @@ struct WallpaperExploreContentView: View {
                     if searchText.isEmpty { searchText = viewModel.searchQuery }
                     recomputeVisibleWallpapers()
                     syncAtmosphereIfNeeded()
+                    if sourceManager.activeSource == .pixiv {
+                        Task { await PixivAuthService.shared.checkLoginState() }
+                    }
                 }
                 isFirstAppearance = false
             } else {
@@ -645,6 +653,7 @@ struct WallpaperExploreContentView: View {
             guard fullHeight > 1, !visibleWallpapers.isEmpty else { return 0 }
             return min(fullHeight, max(0, headerConsumedHeight))
         }()
+        let isCollapsing = fullHeight > 1 && consumed > 0.5
         let currentHeight: CGFloat = {
             guard fullHeight > 1 else { return 0 }
             if visibleWallpapers.isEmpty { return fullHeight }
@@ -666,11 +675,12 @@ struct WallpaperExploreContentView: View {
                     updateMeasuredFullHeaderHeight(height)
                 }
             }
-            // alignment.bottom：裁掉顶部、保留底部 → 视觉上内容往上滚出
+            // 仅在滚动收起态锁定裁切高度并用 alignment.bottom 裁顶保底；
+            // 展开态让 SwiftUI 按固有高度当帧排版，避免筛选标签增减行时锁住旧高度把内容往上顶再落回。
             .frame(
                 maxWidth: .infinity,
-                minHeight: fullHeight > 1 ? currentHeight : nil,
-                maxHeight: fullHeight > 1 ? currentHeight : nil,
+                minHeight: isCollapsing ? currentHeight : nil,
+                maxHeight: isCollapsing ? currentHeight : nil,
                 alignment: .bottom
             )
             .clipped()
@@ -682,7 +692,7 @@ struct WallpaperExploreContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
             }
-            .allowsHitTesting(currentHeight > 0.5)
+            .allowsHitTesting(!isCollapsing || currentHeight > 0.5)
     }
 
     private var scrollToTopButton: some View {
@@ -708,13 +718,17 @@ struct WallpaperExploreContentView: View {
     }
 
     private func updateMeasuredFullHeaderHeight(_ height: CGFloat) {
-        // 测量来自 hidden 副本的固有高度，始终可更新。
+        // 测量来自固有高度，禁止隐式动画避免高度回写引发漂移回弹。
         guard height > 1 else { return }
         guard abs(height - measuredFullHeaderHeight) > 0.5 else { return }
-        measuredFullHeaderHeight = height
-        // fullHeight 变矮时，把已消耗量钳回合法范围
-        if headerConsumedHeight > height {
-            headerConsumedHeight = height
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            measuredFullHeaderHeight = height
+            // fullHeight 变矮时，把已消耗量钳回合法范围
+            if headerConsumedHeight > height {
+                headerConsumedHeight = height
+            }
         }
     }
 
@@ -806,8 +820,8 @@ struct WallpaperExploreContentView: View {
                                 searchText = tag.name
                                 viewModel.searchQuery = tag.name
                             }
-                            reloadData()
                         }
+                        reloadData()
                     }
                 }
             }
@@ -831,8 +845,8 @@ struct WallpaperExploreContentView: View {
                                 searchText = tag.name
                                 viewModel.searchQuery = tag.name
                             }
-                            reloadData()
                         }
+                        reloadData()
                     }
                 }
             }
@@ -862,8 +876,8 @@ struct WallpaperExploreContentView: View {
                                 searchText = cat.query
                                 viewModel.searchQuery = cat.query
                             }
-                            reloadData()
                         }
+                        reloadData()
                     }
                 }
             }
@@ -1231,13 +1245,22 @@ struct WallpaperExploreContentView: View {
 
             if viewModel.currentSourceSupportsWallhavenSorting {
                 SortMenu(options: SortingOption.allCases, selected: $viewModel.sortingOption, tint: exploreAtmosphere.tint.primary)
-            } else if WallpaperSourceManager.shared.activeSource == .konachan {
+            } else if sourceManager.activeSource == .konachan {
                 SortMenu(options: KonachanSorting.allCases, selected: $konachanSorting, tint: exploreAtmosphere.tint.primary)
-            } else if WallpaperSourceManager.shared.activeSource == .pixiv {
-                SortMenu(options: PixivRankingMode.allCases, selected: $viewModel.selectedPixivRankingMode, tint: exploreAtmosphere.tint.primary)
-                    .onChange(of: viewModel.selectedPixivRankingMode) { _, _ in
-                        reloadData()
+            } else if sourceManager.activeSource == .pixiv {
+                HStack(spacing: 10) {
+                    SiteAccountButton(
+                        tint: exploreAtmosphere.tint.primary,
+                        isLoggedIn: viewModel.isPixivLoggedIn,
+                        isBusy: isPixivAccountActionBusy
+                    ) {
+                        await handlePixivAccountAction()
                     }
+                    SortMenu(options: PixivRankingMode.allCases, selected: $viewModel.selectedPixivRankingMode, tint: exploreAtmosphere.tint.primary)
+                        .onChange(of: viewModel.selectedPixivRankingMode) { _, _ in
+                            reloadData()
+                        }
+                }
             } else {
                 SortMenu(options: FourKSortingOption.allCases, selected: $fourKSorting, tint: exploreAtmosphere.tint.primary)
             }
@@ -1292,6 +1315,9 @@ struct WallpaperExploreContentView: View {
             onReachBottom: {
                 // header 未收完时不触发 loadMore（网格本应锁顶）
                 guard remainingHeader <= 0.5 else { return }
+                guard viewModel.hasMorePages,
+                      !viewModel.isLoading,
+                      !isLoadingMore else { return }
                 // AppKit 在 near-bottom 时会反复回调；用 wasNearBottom + 冷却防级联。
                 if let cooldown = loadMoreCooldownUntil, Date() < cooldown { return }
                 guard !scrollCoordinator.wasNearBottom else { return }
@@ -1332,10 +1358,8 @@ struct WallpaperExploreContentView: View {
         let ext = URL(string: wallpaper.path)?.pathExtension.lowercased() ?? ""
         let excluded = ["gif", "apng", "mp4", "webm", "mov", "m4v"]
         let mime = wallpaper.fileType?.lowercased() ?? ""
-        // Pixiv maps ugoira to category=anime with a JPEG preview, so the file extension alone
-        // cannot distinguish that animated work from a static illustration.
-        let isPixivAnimation = wallpaper.source == "pixiv" && wallpaper.category.lowercased() == "anime"
-        guard isVisible, !wallpaper.isPixivManga, !isPixivAnimation,
+        // Pixiv Ugoira（动图）以静态首帧展示封面，不能走静态图展开过渡。
+        guard isVisible, !wallpaper.isPixivManga, !wallpaper.isPixivUgoira,
               !["image/gif", "image/apng"].contains(mime), !mime.hasPrefix("video/"), !excluded.contains(ext),
               source.itemID == wallpaper.id else {
             onPrepareCardTransition?(nil)
@@ -1610,6 +1634,28 @@ struct WallpaperExploreContentView: View {
         }
     }
 
+    /// Pixiv 探索页「登录站点 / 退出登录」按钮动作
+    private func handlePixivAccountAction() async {
+        guard !isPixivAccountActionBusy else { return }
+        if viewModel.isPixivLoggedIn {
+            isPixivAccountActionBusy = true
+            defer { isPixivAccountActionBusy = false }
+            await PixivAuthService.shared.logout()
+        } else {
+            showPixivLoginSheet = true
+        }
+    }
+
+    /// 登录弹窗关闭后复查一次 WKWebView cookie，兼容用户手动关闭窗口的情况
+    private func handlePixivLoginSheetDismiss() {
+        guard !PixivAuthService.shared.isLoggedIn else { return }
+        Task { @MainActor in
+            isPixivAccountActionBusy = true
+            defer { isPixivAccountActionBusy = false }
+            await PixivAuthService.shared.checkLoginState()
+        }
+    }
+
     /// 把 ViewModel 已恢复的排序同步到本地 @State（4K / Konachan 菜单绑定本地状态）
     private func syncExploreSortStateFromViewModel() {
         if fourKSorting != viewModel.selected4KSorting {
@@ -1625,7 +1671,7 @@ struct WallpaperExploreContentView: View {
             viewModel.puritySFW = true
             viewModel.puritySketchy = false
             viewModel.purityNSFW = false
-        } else if viewModel.currentSourceRequiresAPIKeyForNSFW && !viewModel.apiKeyConfigured {
+        } else if !viewModel.canShowNSFWOptionForCurrentSource {
             viewModel.purityNSFW = false
             if !viewModel.puritySFW && !viewModel.puritySketchy {
                 viewModel.puritySFW = true
@@ -1740,20 +1786,24 @@ struct WallpaperExploreContentView: View {
 
     private func triggerLoadMore() {
         guard viewModel.hasMorePages else {
+            scrollCoordinator.wasNearBottom = false
             WallpaperExploreDiagnostics.markLoadMoreSkipped(source: "triggerLoadMore", reason: "noMorePages")
             return
         }
         guard !viewModel.isLoading else {
+            scrollCoordinator.wasNearBottom = false
             WallpaperExploreDiagnostics.markLoadMoreSkipped(source: "triggerLoadMore", reason: "viewModelLoading")
             return
         }
         guard !isLoadingMore else {
+            scrollCoordinator.wasNearBottom = false
             WallpaperExploreDiagnostics.markLoadMoreSkipped(source: "triggerLoadMore", reason: "alreadyLoadingMore")
             return
         }
 
         // ⛔ 冷却期内不触发 loadMore（防止 contentSize 增长后的无限级联）
         if let cooldown = loadMoreCooldownUntil, Date() < cooldown {
+            scrollCoordinator.wasNearBottom = false
             WallpaperExploreDiagnostics.markLoadMoreSkipped(source: "triggerLoadMore", reason: "cooldown")
             return
         }
@@ -2339,7 +2389,7 @@ private enum PurityFilter: String, CaseIterable, Identifiable {
 private extension WallpaperExploreContentView {
     var visiblePurityFilters: [PurityFilter] {
         if !viewModel.currentSourceSupportsNSFW { return [.sfw] }
-        if viewModel.currentSourceRequiresAPIKeyForNSFW && !viewModel.apiKeyConfigured {
+        if !viewModel.canShowNSFWOptionForCurrentSource {
             return [.sfw, .sketchy]
         }
         return Array(PurityFilter.allCases)
@@ -2357,7 +2407,9 @@ private extension WallpaperExploreContentView {
         if viewModel.currentSourceSupportsNSFW {
             if viewModel.puritySFW { chips.append(.init(kind: .purity(.sfw), title: "SFW", accentHex: "43C463")) }
             if viewModel.puritySketchy { chips.append(.init(kind: .purity(.sketchy), title: "Sketchy", accentHex: "FFB347")) }
-            if viewModel.purityNSFW { chips.append(.init(kind: .purity(.nsfw), title: "NSFW", accentHex: "FF5A7D")) }
+            if viewModel.purityNSFW && viewModel.canShowNSFWOptionForCurrentSource {
+                chips.append(.init(kind: .purity(.nsfw), title: "NSFW", accentHex: "FF5A7D"))
+            }
         }
         if let hex = viewModel.selectedColors.first,
            let preset = WallhavenAPI.colorPreset(for: hex) {
@@ -2389,22 +2441,33 @@ private extension WallpaperExploreContentView {
         }
     }
 
+    func ensureAtLeastOnePuritySelected() {
+        let hasEffectiveNSFW = viewModel.purityNSFW && viewModel.canShowNSFWOptionForCurrentSource
+        if !viewModel.puritySFW && !viewModel.puritySketchy && !hasEffectiveNSFW {
+            viewModel.puritySFW = true
+        }
+    }
+
     func togglePurity(_ filter: PurityFilter) {
-        // Wallhaven 的 NSFW 需要 API Key；Konachan 使用自己的分级与会话。
-        if filter.requiresAPIKey
-            && viewModel.currentSourceRequiresAPIKeyForNSFW
-            && !viewModel.apiKeyConfigured {
-            // 使用异步触发 alert，避免阻塞当前点击事件处理
-            DispatchQueue.main.async {
-                showAPIKeyAlert = true
+        // Wallhaven 的 NSFW 需要 API Key；Pixiv 的 NSFW 需要登录账号。
+        if filter == .nsfw && !viewModel.canShowNSFWOptionForCurrentSource {
+            if viewModel.currentSourceRequiresAPIKeyForNSFW {
+                // 使用异步触发 alert，避免阻塞当前点击事件处理
+                DispatchQueue.main.async {
+                    showAPIKeyAlert = true
+                }
             }
             return
         }
+        let before = (viewModel.puritySFW, viewModel.puritySketchy, viewModel.purityNSFW)
         switch filter {
         case .sfw: viewModel.puritySFW.toggle()
         case .sketchy: viewModel.puritySketchy.toggle()
         case .nsfw: viewModel.purityNSFW.toggle()
         }
+        ensureAtLeastOnePuritySelected()
+        let after = (viewModel.puritySFW, viewModel.puritySketchy, viewModel.purityNSFW)
+        guard before != after else { return }
         reloadData()
     }
 
@@ -2428,11 +2491,15 @@ private extension WallpaperExploreContentView {
     func removeFilter(_ chip: FilterChipData) {
         switch chip.kind {
         case .purity(let purity):
+            let before = (viewModel.puritySFW, viewModel.puritySketchy, viewModel.purityNSFW)
             switch purity {
             case .sfw: viewModel.puritySFW = false
             case .sketchy: viewModel.puritySketchy = false
             case .nsfw: viewModel.purityNSFW = false
             }
+            ensureAtLeastOnePuritySelected()
+            let after = (viewModel.puritySFW, viewModel.puritySketchy, viewModel.purityNSFW)
+            guard before != after else { return }
         case .color:
             viewModel.selectedColors = []
         case .resolution(let resolution):

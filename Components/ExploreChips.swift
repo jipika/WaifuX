@@ -202,7 +202,7 @@ public struct TagChip: View {
 
 // MARK: - 探索页搜索栏
 
-public struct ExploreSearchBar: View {
+public struct ExploreSearchBar<TrailingSlot: View>: View {
     @Binding var text: String
     let placeholder: String
     let tint: Color
@@ -211,6 +211,8 @@ public struct ExploreSearchBar: View {
     var translatedText: String? = nil
     var isTranslating: Bool = false
     var onDismissTranslation: (() -> Void)? = nil
+    private let showsTrailingSlot: Bool
+    private let trailingSlot: TrailingSlot
 
     @Environment(\.arcIsLightMode) private var isLightMode
     private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
@@ -223,7 +225,9 @@ public struct ExploreSearchBar: View {
         onClear: @escaping () -> Void,
         translatedText: String? = nil,
         isTranslating: Bool = false,
-        onDismissTranslation: (() -> Void)? = nil
+        onDismissTranslation: (() -> Void)? = nil,
+        showsTrailingSlot: Bool = true,
+        @ViewBuilder trailingSlot: () -> TrailingSlot
     ) {
         self._text = text
         self.placeholder = placeholder
@@ -233,6 +237,8 @@ public struct ExploreSearchBar: View {
         self.translatedText = translatedText
         self.isTranslating = isTranslating
         self.onDismissTranslation = onDismissTranslation
+        self.showsTrailingSlot = showsTrailingSlot
+        self.trailingSlot = trailingSlot()
     }
 
     public var body: some View {
@@ -266,8 +272,20 @@ public struct ExploreSearchBar: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            if showsTrailingSlot {
+                HStack(spacing: 6) {
+                    Rectangle()
+                        .fill(txt.primary.opacity(0.14))
+                        .frame(width: 1, height: 18)
+
+                    trailingSlot
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 16)
+        .padding(.trailing, showsTrailingSlot ? 6 : 16)
         .frame(maxWidth: 460)
         .frame(height: 46)
         .exploreFrostedCapsule(
@@ -305,6 +323,33 @@ public struct ExploreSearchBar: View {
             Capsule(style: .continuous)
                 .stroke(tint.opacity(0.25), lineWidth: 0.5)
         )
+    }
+}
+
+public extension ExploreSearchBar where TrailingSlot == EmptyView {
+    init(
+        text: Binding<String>,
+        placeholder: String,
+        tint: Color,
+        onSubmit: @escaping () -> Void,
+        onClear: @escaping () -> Void,
+        translatedText: String? = nil,
+        isTranslating: Bool = false,
+        onDismissTranslation: (() -> Void)? = nil
+    ) {
+        self.init(
+            text: text,
+            placeholder: placeholder,
+            tint: tint,
+            onSubmit: onSubmit,
+            onClear: onClear,
+            translatedText: translatedText,
+            isTranslating: isTranslating,
+            onDismissTranslation: onDismissTranslation,
+            showsTrailingSlot: false
+        ) {
+            EmptyView()
+        }
     }
 }
 
@@ -454,6 +499,17 @@ public struct FilterChip: View {
                 accentColor: tint,
                 useNoise: false // 按钮不显示颗粒效果
             )
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(tint.opacity(0.16))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(tint.opacity(0.65), lineWidth: 1)
+                        }
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .buttonStyle(.plain)
         .scaleEffect(isHovered ? 1.02 : 1.0)
@@ -520,5 +576,172 @@ public extension View {
         .overlay(
             shape.stroke(ArcBackgroundSettings.shared.isLightMode ? Color.black.opacity(0.08) : Color.white.opacity(0.2), lineWidth: 0.5)
         )
+    }
+}
+
+// MARK: - 站点账号按钮（VSThemes / Pixiv 等需登录站点共用）
+
+/// 探索页站点账号胶囊按钮（图标 + 文案 + hover 描边）。
+/// 未登录显示「登录站点」，已登录显示绿勾 +「退出登录」，处理中显示自绘旋转指示器。
+struct SiteAccountButton: View {
+    let tint: Color
+    let isLoggedIn: Bool
+    let isBusy: Bool
+    var isDisabled: Bool = false
+    var compact: Bool = false
+    let action: () async -> Void
+
+    @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
+    @State private var isHovered = false
+
+    private var labelText: String {
+        if isBusy { return t("vsthemes.login.waiting") }
+        return isLoggedIn ? t("vsthemes.logout.action") : t("vsthemes.login.action")
+    }
+
+    private var iconName: String {
+        isLoggedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.plus"
+    }
+
+    private var accentForeground: Color {
+        if isLoggedIn { return LiquidGlassColors.onlineGreen }
+        return arcSettings.primaryText.opacity(isHovered ? 0.94 : 0.78)
+    }
+
+    var body: some View {
+        Button {
+            guard !isBusy, !isDisabled else { return }
+            Task { await action() }
+        } label: {
+            HStack(spacing: 6) {
+                if isBusy {
+                    SiteAccountBusySpinner(
+                        diameter: compact ? 10 : 11,
+                        color: tint
+                    )
+                } else {
+                    Image(systemName: iconName)
+                        .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                        .foregroundStyle(accentForeground)
+                }
+                Text(labelText)
+                    .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                    .foregroundStyle(isLoggedIn ? arcSettings.primaryText.opacity(0.9) : accentForeground)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, compact ? 9 : 11)
+            .padding(.vertical, compact ? 4 : 6)
+            .liquidGlassSurface(.subtle, in: Capsule(), lightweight: true)
+            .overlay {
+                Capsule()
+                    .fill(tint.opacity(isHovered ? 0.12 : 0))
+                    .overlay {
+                        Capsule()
+                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy || isDisabled)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+/// 站点账户设置常驻胶囊按钮（视觉对齐 SiteAccountButton，位于「退出登录」右侧）。
+struct SiteAccountSettingsButton: View {
+    let tint: Color
+    let isBusy: Bool
+    var isDisabled: Bool = false
+    let action: () async -> Void
+
+    @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            guard !isBusy, !isDisabled else { return }
+            Task { await action() }
+        } label: {
+            HStack(spacing: 6) {
+                if isBusy {
+                    SiteAccountBusySpinner(diameter: 11, color: tint)
+                } else {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(arcSettings.primaryText.opacity(isHovered ? 0.94 : 0.78))
+                }
+                Text(t("vsthemes.accountSettings.action"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(arcSettings.primaryText.opacity(isHovered ? 0.94 : 0.86))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .liquidGlassSurface(.subtle, in: Capsule(), lightweight: true)
+            .overlay {
+                Capsule()
+                    .fill(tint.opacity(isHovered ? 0.12 : 0))
+                    .overlay {
+                        Capsule()
+                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isBusy || isDisabled)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+/// 等待态指示器：纯 SwiftUI 自绘。
+///
+/// ⚠️ macOS 的 `ProgressView()` 由 `NSProgressIndicator` 承载，离屏渲染
+/// （`ImageRenderer` / 快照）画不出来会退化成「符号缺失」占位图（橙底禁止符，
+/// 2026-12-08 实测）。这里用 Canvas 画渐隐弧段，App 内与快照渲染完全一致，
+/// 且颜色取自当前源的 tint，不依赖系统控件外观。
+struct SiteAccountBusySpinner: View {
+    var diameter: CGFloat = 11
+    var color: Color = .white
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate
+            let steps = 8
+            let turn = Int(phase * 8) % steps
+            Canvas { ctx, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let radius = min(size.width, size.height) / 2 - diameter * 0.14
+                let lineWidth = max(1.1, diameter * 0.16)
+                for index in 0..<steps {
+                    let age = (index - turn + steps) % steps
+                    let opacity = 0.22 + 0.78 * Double(steps - age) / Double(steps)
+                    let angle = Double(index) / Double(steps) * 2 * .pi - .pi / 2
+                    let inner = radius * 0.42
+                    var path = Path()
+                    path.move(to: CGPoint(
+                        x: center.x + CGFloat(cos(angle)) * inner,
+                        y: center.y + CGFloat(sin(angle)) * inner))
+                    path.addLine(to: CGPoint(
+                        x: center.x + CGFloat(cos(angle)) * radius,
+                        y: center.y + CGFloat(sin(angle)) * radius))
+                    ctx.stroke(
+                        path,
+                        with: .color(color.opacity(opacity)),
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                }
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .accessibilityLabel(t("vsthemes.login.waiting"))
     }
 }

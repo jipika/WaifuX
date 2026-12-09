@@ -154,8 +154,9 @@ struct HomeContentView: View {
     // 轮播专用 MotionBG 数据（独立于 explore 列表）
     @State private var heroMediaItems: [MediaItem] = []
 
-    // Pixiv 首页 hero 高清预取任务（featured 合并 master1200 后预热缓存）
+    // Pixiv 首页 hero 原图预取任务（featured 逐条合并 img-original 后增量预热缓存）
     @State private var homeHDPrefetchTask: Task<Void, Never>?
+    @State private var prefetchedPixivHeroURLs: Set<URL> = []
 
     // 更高更沉浸的轮播图，接近参考图比例
     private func heroHeight(for width: CGFloat) -> CGFloat {
@@ -322,6 +323,7 @@ struct HomeContentView: View {
             homeSkeletonTimedOut = false
             homeHDPrefetchTask?.cancel()
             homeHDPrefetchTask = nil
+            prefetchedPixivHeroURLs.removeAll()
             ForegroundPrefetchManager.shared.stop(namespace: HomePrefetchNamespace.wallpaperShelf)
             ForegroundPrefetchManager.shared.stop(namespace: HomePrefetchNamespace.mediaShelf)
         }
@@ -377,23 +379,37 @@ struct HomeContentView: View {
         }
     }
 
-    /// Pixiv 源：featured 合并进 master1200 URL 后，把 hero 候选的高清图预热进 Kingfisher 缓存，
-    /// 轮播切到时直接命中。走全局 downloader（Referer/直连 URLProtocol 同链路）；限量 8。
+    /// Pixiv 源：featured 逐条合并进原图 URL 后，增量把 hero 候选的原图预热进 Kingfisher 缓存，
+    /// 轮播切到时直接命中。走全局 downloader（Referer/直连 URLProtocol 同链路）；限量 8 张 Pixiv 轮播图。
     private func prefetchPixivHeroHD() {
-        homeHDPrefetchTask?.cancel()
         guard isViewVisible, isTabActive,
-              WallpaperSourceManager.shared.activeSource == .pixiv else { return }
-        let urls = heroItems.prefix(8).compactMap { item -> URL? in
-            guard case .wallpaper(let w) = item, w.source == "pixiv" else { return nil }
-            let url = w.fullImageURL
-            return url?.absoluteString.contains("img-master") == true ? url : nil
+              WallpaperSourceManager.shared.activeSource == .pixiv else {
+            prefetchedPixivHeroURLs.removeAll()
+            return
         }
-        guard !urls.isEmpty else { return }
+        let targetURLs = Array(heroItems.compactMap { item -> URL? in
+            guard case .wallpaper(let w) = item,
+                  w.source == "pixiv" || w.id.hasPrefix("pixiv_"),
+                  let url = w.fullImageURL,
+                  !PixivService.isLowResThumbnailURL(url.absoluteString) else { return nil }
+            return url
+        }.prefix(8))
+        let targetSet = Set(targetURLs)
+        prefetchedPixivHeroURLs.formIntersection(targetSet)
+        let newURLs = targetURLs.filter { !prefetchedPixivHeroURLs.contains($0) }
+        guard !newURLs.isEmpty else { return }
+        prefetchedPixivHeroURLs.formUnion(newURLs)
+        let previousTask = homeHDPrefetchTask
         homeHDPrefetchTask = Task {
+            _ = await previousTask?.value
+            guard !Task.isCancelled else { return }
             await withTaskGroup(of: Void.self) { group in
-                for url in urls {
+                for url in newURLs {
                     group.addTask {
-                        _ = try? await KingfisherManager.shared.retrieveImage(with: .network(url))
+                        _ = try? await KingfisherManager.shared.retrieveImage(
+                            with: .network(url),
+                            options: [.cacheOriginalImage]
+                        )
                     }
                 }
             }
@@ -994,8 +1010,9 @@ private struct HeroSlide: View {
     let height: CGFloat
 
     @State private var imageLoadFailed = false
-    /// Pixiv 高清层加载失败时隐藏顶层，保留低清打底，不露失败占位
+    /// Pixiv 原图层加载失败时，若当前是 img-original 先降级到 master1200；仍失败再隐藏顶层保留打底小图。
     @State private var hdLayerFailed = false
+    @State private var fallbackToMaster1200 = false
 
     private var palette: HeroDrivenPalette {
         switch item {
@@ -1008,10 +1025,13 @@ private struct HeroSlide: View {
         item.imageURL
     }
 
-    /// Pixiv 排行接口只给 240px 小图：先用缩略图即时打底，
-    /// ViewModel 解析出 master1200 后高清层原地淡入升级；非 Pixiv 源 path 即全分辨率，单层原逻辑。
+    /// Pixiv 排行接口只给缩略图：先用缩略图即时打底，
+    /// ViewModel 解析出 `img-original` 原图后高清层按 Retina 视口像素原地淡入升级；
+    /// 非 Pixiv 源 path 即全分辨率，走单层原逻辑。
     private var isPixivHero: Bool {
-        if case .wallpaper(let w) = item { return w.source == "pixiv" }
+        if case .wallpaper(let w) = item {
+            return w.source == "pixiv" || w.id.hasPrefix("pixiv_")
+        }
         return false
     }
 
@@ -1019,9 +1039,30 @@ private struct HeroSlide: View {
         isPixivHero ? (item.thumbnailURL ?? imageURL) : imageURL
     }
 
+    private var pixivMasterFallbackURL: URL? {
+        guard isPixivHero,
+              let base = baseImageURL?.absoluteString,
+              let master = PixivService.masterPreviewURL(from: base) else { return nil }
+        return URL(string: master)
+    }
+
     private var hdImageURL: URL? {
         guard isPixivHero, let full = imageURL, full != baseImageURL else { return nil }
+        if fallbackToMaster1200,
+           PixivService.isConfirmedOriginalURL(full.absoluteString),
+           let master = pixivMasterFallbackURL,
+           master != full {
+            return master
+        }
         return full
+    }
+
+    private var heroDownsampleSize: CGSize {
+        CGSize(width: max(width, 64), height: max(height, 64))
+    }
+
+    private var heroDisplayScale: CGFloat {
+        NSScreen.main?.backingScaleFactor ?? 2
     }
 
     var body: some View {
@@ -1049,18 +1090,27 @@ private struct HeroSlide: View {
 
             if let hdURL = hdImageURL, !hdLayerFailed {
                 KFImage(hdURL)
+                    .setProcessor(DownsamplingImageProcessor(size: heroDownsampleSize))
+                    .scaleFactor(heroDisplayScale)
                     .cacheOriginalImage()
                     .fade(duration: 0.25)
                     .placeholder { _ in Color.clear }
                     .retry(maxCount: 2, interval: .seconds(2))
                     .onFailure { _ in
-                        // 高清失败保留打底小图，不露失败占位
-                        hdLayerFailed = true
+                        if !fallbackToMaster1200,
+                           PixivService.isConfirmedOriginalURL(hdURL.absoluteString),
+                           pixivMasterFallbackURL != nil {
+                            fallbackToMaster1200 = true
+                        } else {
+                            // 原图与 master1200 均失败时保留打底小图，不露失败占位
+                            hdLayerFailed = true
+                        }
                     }
                     .resizable()
                     .scaledToFill()
                     .frame(width: width, height: height)
                     .clipped()
+                    .id(hdURL.absoluteString)
             }
 
             if isCurrent, let videoURL = item.previewVideoURL {
@@ -1075,6 +1125,7 @@ private struct HeroSlide: View {
         .onChange(of: imageURL) { _ in
             imageLoadFailed = false
             hdLayerFailed = false
+            fallbackToMaster1200 = false
         }
     }
 

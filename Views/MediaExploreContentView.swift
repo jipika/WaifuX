@@ -127,6 +127,7 @@ struct MediaExploreContentView: View {
     @State private var lastSyncedFirstItemID: String?
     @State private var isApplyingProgrammaticReset = false
     @State private var isSourceMenuHovered = false
+    @State private var isVSThemesDeviceMenuHovered = false
 
     @State private var searchTask: Task<Void, Never>?
     @State private var loadMoreTask: Task<Void, Never>?
@@ -175,11 +176,17 @@ struct MediaExploreContentView: View {
 
     // Wallsflow 筛选
     @State private var selectedWallsflowCategorySlug: String = "live-wallpapers"
+    @State private var selectedVSThemesCategorySlug: String? = nil
+    @State private var selectedVSThemesSort: VSThemesParser.Sort = .relevance
+    @State private var selectedVSThemesMobileSort: VSThemesParser.MobileSort = .all
+
+    // LiveWallpapers4Free 筛选（nil = 全部）
+    @State private var selectedLiveWallpapers4FreeCategoryID: Int? = nil
 
     // Dynamic Wallpaper (DongTai) 筛选
     @State private var selectedDongTaiCategories: Set<DynamicWallpaperCategory> = []
     @State private var selectedDongTaiListType: DynamicWallpaperListType = .all
-    @State private var selectedDongTaiSort: DynamicWallpaperSortOption = .popular
+    @State private var selectedDongTaiSort: DynamicWallpaperSortOption = .newest
     @State private var dongtaiFilterAudio: Bool? = nil
     @State private var dongtaiFilterFourK: Bool? = nil
     private var workshopService: WorkshopService {
@@ -242,7 +249,7 @@ struct MediaExploreContentView: View {
                         onDismiss: { showWorkshopURLSheet = false },
                         title: t("通过链接打开壁纸"),
                         placeholder: t("粘贴壁纸链接..."),
-                        supportedFormatsHint: t("支持格式：steamcommunity.com/sharedfiles/filedetails/?id=1234567890、motionbgs.com/xxx、wallsflow.com/…/数字-slug.html，或动态桌面 OSS 视频直链")
+                        supportedFormatsHint: t("支持格式：steamcommunity.com/sharedfiles/filedetails/?id=1234567890、vsthemes.org/en/wallpapers/…、motionbgs.com/xxx、livewallpapers4free.com/xxx、wallsflow.com/…/数字-slug.html，或动态桌面 OSS 视频直链")
                     )
                 }
             }
@@ -272,6 +279,18 @@ struct MediaExploreContentView: View {
         .onChange(of: selectedHotTag) { _, _ in handleFilterChange() }
         .onChange(of: selectedWorkshopSort) { _, _ in handleWorkshopSortChange() }
         .onChange(of: selectedDongTaiSort) { _, _ in handleDongTaiSortChange() }
+        .onChange(of: selectedVSThemesSort) { _, newValue in
+            guard !isApplyingProgrammaticReset else { return }
+            guard workshopSourceManager.activeSource == .vsthemes else { return }
+            prepareForFeedReplacement()
+            viewModel.setVSThemesSort(newValue)
+        }
+        .onChange(of: selectedVSThemesMobileSort) { _, newValue in
+            guard !isApplyingProgrammaticReset else { return }
+            guard workshopSourceManager.activeSource == .vsthemes else { return }
+            prepareForFeedReplacement()
+            viewModel.setVSThemesMobileSort(newValue)
+        }
         .onChange(of: searchText) { _, newValue in
             translationBridge.detectLanguage(for: newValue)
             handleFilterChange()
@@ -283,6 +302,8 @@ struct MediaExploreContentView: View {
             if newValue {
                 // 加载开始时自动刷新
             } else {
+                // 首屏/重刷结束时解除可能残留的触底防重标志，避免加载中滚到底后卡死分页
+                scrollCoordinator.wasNearBottom = false
                 syncAtmosphereIfNeeded()
             }
         }
@@ -295,6 +316,12 @@ struct MediaExploreContentView: View {
             }
             if newCount > 60 { showScrollToTop = true }
         }
+        // 首项变化（如同数量 24→24 重置/切分类/切排序）也同步更新大气层氛围与网格状态
+        .onChange(of: viewModel.items.first?.id) { _, newFirstID in
+            if newFirstID != nil {
+                syncAtmosphereIfNeeded()
+            }
+        }
         // 收藏集合变化：数量不变，递增 reloadToken 让 AppKit 重配可见 cell
         .onChange(of: viewModel.favoriteIDSet) { _, _ in
             gridReloadToken &+= 1
@@ -302,6 +329,10 @@ struct MediaExploreContentView: View {
         // 整表替换 feed（换源/搜索/筛选）但数量恰好相同时，强制重配可见 cell
         .onChange(of: gridContentRefreshToken) { _, _ in
             gridReloadToken &+= 1
+        }
+        // 动态桌面远端数据热更新后，即便首屏数量不变也强制刷新可见 cell
+        .onChange(of: viewModel.dongtaiDatasetRevision) { _, _ in
+            gridContentRefreshToken &+= 1
         }
         .onReceive(NotificationCenter.default.publisher(for: .workshopSourceChanged)) { _ in
             handleSourceChange()
@@ -361,6 +392,7 @@ struct MediaExploreContentView: View {
             guard fullHeight > 1, !viewModel.items.isEmpty else { return 0 }
             return min(fullHeight, max(0, headerConsumedHeight))
         }()
+        let isCollapsing = fullHeight > 1 && consumed > 0.5
         let currentHeight: CGFloat = {
             guard fullHeight > 1 else { return 0 }
             if viewModel.items.isEmpty { return fullHeight }
@@ -382,11 +414,11 @@ struct MediaExploreContentView: View {
                     updateMeasuredFullHeaderHeight(height)
                 }
             }
-            // alignment.bottom：裁掉顶部、保留底部 → 视觉上内容往上滚出
+            // 仅在滚动收起态锁定裁切高度并用 alignment.bottom 裁顶保底；展开态按固有高度当帧排版避免上下漂移。
             .frame(
                 maxWidth: .infinity,
-                minHeight: fullHeight > 1 ? currentHeight : nil,
-                maxHeight: fullHeight > 1 ? currentHeight : nil,
+                minHeight: isCollapsing ? currentHeight : nil,
+                maxHeight: isCollapsing ? currentHeight : nil,
                 alignment: .bottom
             )
             .clipped()
@@ -398,26 +430,31 @@ struct MediaExploreContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
             }
-            .allowsHitTesting(currentHeight > 0.5)
+            .allowsHitTesting(!isCollapsing || currentHeight > 0.5)
     }
 
     private func mediaGridContainer(contentWidth: CGFloat) -> some View {
         // AppKit NSCollectionView 自滚动 + 视口高度。
         // allowsScrolling=true → clipView 等于可见区域，cell 正常复用，不会撑满内存。
-        // 壁纸引擎（Steam Workshop）源封面本身是正方形：该源下卡片改用 1:1 封面并多显示一列。
+        // 壁纸引擎（Steam Workshop）源封面本身是正方形：该源下卡片改用 1:1 封面并多显示一列；
+        // VSThemes 移动端为 9:16 竖屏动态壁纸：改用竖屏封面比例并多显示一列。
         let usesSquareCover = workshopSourceManager.activeSource == .wallpaperEngine
-        let columnCount = usesSquareCover
+        let usesPortraitCover = workshopSourceManager.activeSource == .vsthemes
+            && viewModel.vsthemesDeviceKind == .mobile
+        let columnCount = (usesSquareCover || usesPortraitCover)
             ? ExploreGridLayout.squareCoverColumnCount(for: contentWidth)
             : ExploreGridLayout.columnCount(for: contentWidth)
         let spacing = ExploreGridLayout.spacing
         let cardWidth = max(1, floor((contentWidth - spacing * CGFloat(columnCount - 1)) / CGFloat(columnCount)))
-        // 统一卡片高度（16:10 封面 + 44pt 底栏；壁纸引擎源为 1:1 封面 + 44pt 底栏），
-        // 与旧 LazyVGrid 的 uniformMediaCardHeight 一致
+        // 统一卡片高度（16:10 封面 + 44pt 底栏；壁纸引擎源 1:1；VSThemes 移动端 9:16）
+        let coverAspectRatio: CGFloat = {
+            if usesPortraitCover { return 9.0 / 16.0 }
+            if usesSquareCover { return MediaCardMetrics.squareCoverAspectRatio }
+            return MediaCardMetrics.defaultCoverAspectRatio
+        }()
         let uniformAspectRatio = MediaItem.effectiveAspectRatio(
             columnWidth: cardWidth,
-            coverAspectRatio: usesSquareCover
-                ? MediaCardMetrics.squareCoverAspectRatio
-                : MediaCardMetrics.defaultCoverAspectRatio
+            coverAspectRatio: coverAspectRatio
         )
         // 一页只生成一次 Set；不要让每个新 Cell 都重复构造同一份收藏索引。
         let favoriteIDSet = viewModel.favoriteIDSet
@@ -467,6 +504,11 @@ struct MediaExploreContentView: View {
             onReachBottom: {
                 // header 未收完时不触发 loadMore（网格本应锁顶）
                 guard remainingHeader <= 0.5 else { return }
+                // 首屏/加载中/无更多页时不锁 wasNearBottom，避免 VSThemes 等流式补扫期间滚到底导致分页永久卡死。
+                guard viewModel.hasMorePages,
+                      !viewModel.isLoading,
+                      !isLoadingMore,
+                      !viewModel.isLoadingMore else { return }
                 // AppKit 在 near-bottom 时会反复回调；用 wasNearBottom + 冷却防级联。
                 if let cooldown = loadMoreCooldownUntil, Date() < cooldown { return }
                 guard !scrollCoordinator.wasNearBottom else { return }
@@ -575,10 +617,14 @@ struct MediaExploreContentView: View {
     private func updateMeasuredFullHeaderHeight(_ height: CGFloat) {
         guard height > 1 else { return }
         guard abs(height - measuredFullHeaderHeight) > 0.5 else { return }
-        measuredFullHeaderHeight = height
-        // fullHeight 变矮时，把已消耗量钳回合法范围
-        if headerConsumedHeight > height {
-            headerConsumedHeight = height
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            measuredFullHeaderHeight = height
+            // fullHeight 变矮时，把已消耗量钳回合法范围
+            if headerConsumedHeight > height {
+                headerConsumedHeight = height
+            }
         }
     }
 
@@ -674,6 +720,9 @@ struct MediaExploreContentView: View {
             case .dongtai:
                 dongtaiFilterSection
                 dongtaiActiveFiltersSection
+            case .vsthemes:
+                filterSection
+                vsthemesActiveFiltersSection
             default:
                 EmptyView()
             }
@@ -704,7 +753,10 @@ struct MediaExploreContentView: View {
         VStack(alignment: .leading, spacing: 18) {
             headerTitle
             searchRow
-            if workshopSourceManager.activeSource != .wallpaperEngine && workshopSourceManager.activeSource != .dongtai {
+            if workshopSourceManager.activeSource != .wallpaperEngine
+                && workshopSourceManager.activeSource != .dongtai
+                && workshopSourceManager.activeSource != .liveWallpapers4Free
+                && workshopSourceManager.activeSource != .vsthemes {
                 hotTagsRow
             }
         }
@@ -722,7 +774,7 @@ struct MediaExploreContentView: View {
 
                 // 源切换 Menu（支持扩展更多源）
                 Menu {
-                    ForEach(WorkshopSourceManager.SourceType.allCases, id: \.self) { source in
+                    ForEach(WorkshopSourceManager.SourceType.visibleCases, id: \.self) { source in
                         Button {
                             workshopSourceManager.switchTo(source)
                         } label: {
@@ -794,8 +846,11 @@ struct MediaExploreContentView: View {
                 isTranslating: (workshopSourceManager.activeSource != .wallpaperEngine && workshopSourceManager.activeSource != .dongtai) ? translationBridge.isTranslating : false,
                 onDismissTranslation: (workshopSourceManager.activeSource != .wallpaperEngine && workshopSourceManager.activeSource != .dongtai) ? {
                     dismissTranslationAndSearchOriginal()
-                } : nil
-            )
+                } : nil,
+                showsTrailingSlot: workshopSourceManager.activeSource == .vsthemes
+            ) {
+                vsthemesDeviceMenu
+            }
 
             HStack(spacing: 12) {
                 WorkshopURLInputButton(tint: exploreAtmosphere.tint.primary) {
@@ -862,8 +917,12 @@ struct MediaExploreContentView: View {
             workshopTypeSection
         case .dongtai:
             dongtaiCategorySection
+        case .liveWallpapers4Free:
+            liveWallpapers4FreeCategorySection
         case .wallsflow:
             wallsflowCategorySection
+        case .vsthemes:
+            vsthemesCategorySection
         default:
             FlowLayout(spacing: 12) {
                 ForEach(MediaCategory.allCases) { category in
@@ -933,6 +992,33 @@ struct MediaExploreContentView: View {
 
     @ViewBuilder
     private var filterSection: some View {
+        if workshopSourceManager.activeSource == .vsthemes && viewModel.vsthemesDeviceKind == .pc {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("contentLevel"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(arcSettings.secondaryText.opacity(0.46))
+                FlowLayout(spacing: 10) {
+                    ForEach(vsthemesVisibleContentLevels, id: \.id) { level in
+                        FilterChip(
+                            title: level.title,
+                            subtitle: level.subtitle,
+                            isSelected: viewModel.vsthemesContentLevel.id == level.id,
+                            tint: level.tint
+                        ) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                prepareForFeedReplacement()
+                                if viewModel.vsthemesContentLevel.id == level.id {
+                                    // 点击已选中项：回到默认 Everyone（SFW），交互与壁纸引擎一致
+                                    viewModel.setVSThemesContentLevel(.everyone)
+                                } else {
+                                    viewModel.setVSThemesContentLevel(level)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if workshopSourceManager.activeSource == .wallpaperEngine {
             VStack(alignment: .leading, spacing: 10) {
                 Text(t("contentLevel"))
@@ -1114,6 +1200,260 @@ struct MediaExploreContentView: View {
         Task { await applyWorkshopFilters() }
     }
 
+    // MARK: - VSThemes 分类与当前筛选（UI 与交互对齐壁纸引擎）
+
+    @ViewBuilder
+    private var vsthemesCategorySection: some View {
+        if viewModel.vsthemesDeviceKind == .pc {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(t("categories"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(arcSettings.secondaryText.opacity(0.46))
+                FlowLayout(spacing: 12) {
+                    CategoryChip(
+                        icon: "square.grid.2x2",
+                        title: t("filter.all"),
+                        accentColors: ["5E60CE", "48BFE3"],
+                        isSelected: selectedVSThemesCategorySlug == nil
+                    ) {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                            selectedVSThemesCategorySlug = nil
+                            Task { await applyVSThemesCategory(slug: nil) }
+                        }
+                    }
+                    ForEach(VSThemesParser.categorySlugs, id: \.self) { slug in
+                        CategoryChip(
+                            icon: vsthemesCategoryIcon(for: slug),
+                            title: vsthemesCategoryDisplayName(for: slug),
+                            accentColors: vsthemesCategoryColors(for: slug),
+                            isSelected: selectedVSThemesCategorySlug == slug
+                        ) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                // 点击已选中分类可取消回到「全部」，并在下方当前筛选栏同步显示可 X 掉的芯片
+                                let nextSlug = (selectedVSThemesCategorySlug == slug) ? nil : slug
+                                selectedVSThemesCategorySlug = nextSlug
+                                Task { await applyVSThemesCategory(slug: nextSlug) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// VSThemes PC / 移动端切换槽（嵌入搜索框右侧，点击展开下拉选项即切换）。
+    private var vsthemesDeviceMenu: some View {
+        let isMobile = viewModel.vsthemesDeviceKind == .mobile
+        return Menu {
+            ForEach(VSThemesParser.DeviceKind.allCases) { kind in
+                let isSelected = viewModel.vsthemesDeviceKind == kind
+                Button {
+                    guard kind != viewModel.vsthemesDeviceKind else { return }
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        if kind == .mobile {
+                            selectedVSThemesCategorySlug = nil
+                        }
+                        prepareForFeedReplacement()
+                        gridLayoutRefreshToken &+= 1
+                        viewModel.setVSThemesDeviceKind(kind)
+                    }
+                } label: {
+                    HStack {
+                        Text(kind.title)
+                        if isSelected { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: viewModel.vsthemesDeviceKind.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(viewModel.vsthemesDeviceKind.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(
+                isMobile
+                    ? arcSettings.primaryText.opacity(0.95)
+                    : arcSettings.primaryText.opacity(isVSThemesDeviceMenuHovered ? 0.92 : 0.78)
+            )
+            .padding(.horizontal, 11)
+            .frame(height: 34)
+            .background {
+                Capsule(style: .continuous)
+                    .fill(
+                        isMobile
+                            ? exploreAtmosphere.tint.primary.opacity(isVSThemesDeviceMenuHovered ? 0.24 : 0.16)
+                            : arcSettings.primaryText.opacity(isVSThemesDeviceMenuHovered ? 0.10 : 0.05)
+                    )
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .stroke(
+                        isMobile
+                            ? exploreAtmosphere.tint.primary.opacity(isVSThemesDeviceMenuHovered ? 0.48 : 0.30)
+                            : arcSettings.primaryText.opacity(isVSThemesDeviceMenuHovered ? 0.24 : 0.12),
+                        lineWidth: 0.5
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        // AppKit 会缓存 Menu 的原生项；切换后强制重建以刷新勾选态。
+        .id(viewModel.vsthemesDeviceKind)
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: 34)
+        .help(t("vsthemes.device.label"))
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isVSThemesDeviceMenuHovered = hovering
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var vsthemesActiveFiltersSection: some View {
+        if workshopSourceManager.activeSource == .vsthemes && viewModel.vsthemesDeviceKind == .pc {
+            let chips = vsthemesActiveFilterChips
+            if !chips.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Text(t("currentFilters"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(arcSettings.secondaryText.opacity(0.46))
+                        Button(t("clear")) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                selectedVSThemesCategorySlug = nil
+                                selectedVSThemesMobileSort = .all
+                                prepareForFeedReplacement()
+                                viewModel.clearItems()
+                                searchTask?.cancel()
+                                searchTask = Task { @MainActor in
+                                    defer { searchTask = nil }
+                                    await viewModel.clearVSThemesFilters()
+                                    syncAtmosphereIfNeeded()
+                                }
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(arcSettings.secondaryText.opacity(0.72))
+                        .buttonStyle(.plain)
+                    }
+                    FlowLayout(spacing: 10) {
+                        ForEach(chips) { chip in
+                            WorkshopActiveFilterChip(
+                                title: chip.title,
+                                accentHex: chip.accentHex
+                            ) {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    removeVSThemesFilter(chip)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private struct VSThemesFilterChipData: Identifiable {
+        let id: String
+        let title: String
+        let accentHex: String
+        let kind: Kind
+        enum Kind { case category, level }
+    }
+
+    private var vsthemesActiveFilterChips: [VSThemesFilterChipData] {
+        guard viewModel.vsthemesDeviceKind == .pc else { return [] }
+        var chips: [VSThemesFilterChipData] = []
+        if let slug = selectedVSThemesCategorySlug {
+            chips.append(VSThemesFilterChipData(
+                id: "cat_\(slug)",
+                title: vsthemesCategoryDisplayName(for: slug),
+                accentHex: vsthemesCategoryColors(for: slug).first ?? "5E60CE",
+                kind: .category
+            ))
+        }
+        let level = viewModel.vsthemesContentLevel
+        if level != .everyone {
+            chips.append(VSThemesFilterChipData(
+                id: "level_\(level.id)",
+                title: level.title,
+                accentHex: level.accentHex,
+                kind: .level
+            ))
+        }
+        return chips
+    }
+
+    private func removeVSThemesFilter(_ chip: VSThemesFilterChipData) {
+        switch chip.kind {
+        case .category:
+            selectedVSThemesCategorySlug = nil
+            Task { await applyVSThemesCategory(slug: nil) }
+        case .level:
+            prepareForFeedReplacement()
+            viewModel.setVSThemesContentLevel(.everyone)
+        }
+    }
+
+    private func vsthemesCategoryDisplayName(for slug: String) -> String {
+        let key = "vsthemes.category.\(slug)"
+        let localized = t(key)
+        return localized == key ? slug.capitalized : localized
+    }
+
+    private var vsthemesVisibleContentLevels: [WorkshopSourceManager.WorkshopContentLevel] {
+        viewModel.vsthemesSiteVerified
+            ? [.everyone, .questionable, .mature]
+            : [.everyone, .questionable]
+    }
+
+    private func vsthemesCategoryColors(for slug: String) -> [String] {
+        switch slug {
+        case "anime": return ["FF5E98", "FF9A5B"]
+        case "games": return ["FFBE0B", "FB5607"]
+        case "girl": return ["F15BB5", "9B5DE5"]
+        case "cars": return ["E71D36", "FF9F1C"]
+        case "abstract": return ["9B5DE5", "F15BB5"]
+        case "nature": return ["00F5D4", "01BE96"]
+        case "space": return ["3A86FF", "00BBF9"]
+        case "music": return ["00BBF9", "00F5D4"]
+        case "fantasy": return ["8338EC", "FF006E"]
+        case "cities": return ["457B9D", "A8DADC"]
+        case "animals": return ["A8E6CF", "1A936F"]
+        case "minimal": return ["D4A373", "BC6C25"]
+        case "computer": return ["4CC9F0", "4361EE"]
+        case "cartoons": return ["FEE440", "F15BB5"]
+        case "films": return ["E71D36", "FF9F1C"]
+        case "memes": return ["FF006E", "8338EC"]
+        default: return ["9B5DE5", "F15BB5"]
+        }
+    }
+
+    private func vsthemesCategoryIcon(for slug: String) -> String {
+        switch slug {
+        case "anime": return "sparkles.tv.fill"
+        case "games": return "gamecontroller.fill"
+        case "girl": return "person.fill"
+        case "cars": return "car.fill"
+        case "abstract": return "circle.hexagongrid.fill"
+        case "nature": return "leaf.fill"
+        case "space": return "moon.stars.fill"
+        case "music": return "music.note"
+        case "fantasy": return "wand.and.stars"
+        case "cities": return "building.2.fill"
+        case "animals": return "pawprint.fill"
+        case "minimal": return "minus.circle.fill"
+        case "computer": return "desktopcomputer"
+        case "cartoons": return "face.smiling.fill"
+        case "films": return "film.fill"
+        case "memes": return "theatermasks.fill"
+        default: return "square.grid.2x2"
+        }
+    }
+
     // MARK: - Wallsflow 分类
 
     private var wallsflowCategorySection: some View {
@@ -1197,12 +1537,115 @@ struct MediaExploreContentView: View {
         }
     }
 
-    /// 应用 Wallsflow 分类筛选
+    /// 应用 VSThemes 分类筛选（托管到 searchTask，便于点击重置或连点分类时立即取消旧排队请求）
+    private func applyVSThemesCategory(slug: String?) async {
+        prepareForFeedReplacement()
+        viewModel.clearItems()
+        searchTask?.cancel()
+        let task = Task { @MainActor in
+            defer { searchTask = nil }
+            await viewModel.loadVSThemesCategory(slug: slug)
+            syncAtmosphereIfNeeded()
+        }
+        searchTask = task
+        await task.value
+    }
+
     private func applyWallsflowCategory(slug: String) async {
         prepareForFeedReplacement()
         viewModel.isLoading = false
         viewModel.clearItems()
         await viewModel.loadWallsflowCategory(slug: slug)
+        syncAtmosphereIfNeeded()
+    }
+
+    // MARK: - LiveWallpapers4Free 分类
+
+    private var liveWallpapers4FreeCategorySection: some View {
+        FlowLayout(spacing: 12) {
+            CategoryChip(
+                icon: "square.grid.2x2",
+                title: t("filter.all"),
+                accentColors: ["00BBF9", "00F5D4"],
+                isSelected: selectedLiveWallpapers4FreeCategoryID == nil
+            ) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                    selectedLiveWallpapers4FreeCategoryID = nil
+                    Task { await applyLiveWallpapers4FreeCategory(categoryID: nil) }
+                }
+            }
+            ForEach(LiveWallpapers4FreeCategory.allCategories) { category in
+                CategoryChip(
+                    icon: lw4fCategoryIcon(for: category.slug),
+                    title: lw4fCategoryDisplayName(for: category),
+                    accentColors: lw4fCategoryColors(for: category.slug),
+                    isSelected: selectedLiveWallpapers4FreeCategoryID == category.id
+                ) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        selectedLiveWallpapers4FreeCategoryID = category.id
+                        Task { await applyLiveWallpapers4FreeCategory(categoryID: category.id) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func lw4fCategoryDisplayName(for category: LiveWallpapers4FreeCategory) -> String {
+        let key = "lw4f.category.\(category.slug)"
+        let localized = t(key)
+        return localized == key ? category.name : localized
+    }
+
+    private func lw4fCategoryIcon(for slug: String) -> String {
+        switch slug {
+        case "anime-live-wallpapers": return "sparkles"
+        case "fantasy-live-wallpapers": return "wand.and.stars"
+        case "games-live-wallpapers": return "gamecontroller.fill"
+        case "4k": return "4k.tv.fill"
+        case "8k-7680x4320": return "sparkles.tv.fill"
+        case "qhd-ultrawide-3440x1440": return "rectangle.ratio.16.to.9.fill"
+        case "movies-tv-live-wallpapers": return "film.fill"
+        case "abstract-live-wallpapers": return "scribble.variable"
+        case "3d-live-wallpapers": return "cube.fill"
+        case "sci-fi-live-wallpapers": return "moon.stars.fill"
+        case "nature-live-wallpapers": return "leaf.fill"
+        case "cars-live-wallpapers": return "car.fill"
+        case "technology-live-wallpapers": return "cpu.fill"
+        case "animals-live-wallpapers": return "pawprint.fill"
+        case "people-live-wallpapers": return "person.fill"
+        case "world-live-wallpapers": return "globe.asia.australia.fill"
+        default: return "photo.fill"
+        }
+    }
+
+    private func lw4fCategoryColors(for slug: String) -> [String] {
+        switch slug {
+        case "anime-live-wallpapers": return ["FF5E98", "FF9A5B"]
+        case "fantasy-live-wallpapers": return ["9B5DE5", "F15BB5"]
+        case "games-live-wallpapers": return ["FFBE0B", "FB5607"]
+        case "4k": return ["00BBF9", "3A86FF"]
+        case "8k-7680x4320": return ["7209B7", "4361EE"]
+        case "qhd-ultrawide-3440x1440": return ["00F5D4", "00BBF9"]
+        case "movies-tv-live-wallpapers": return ["E71D36", "FF9F1C"]
+        case "abstract-live-wallpapers": return ["FF006E", "8338EC"]
+        case "3d-live-wallpapers": return ["4CC9F0", "4361EE"]
+        case "sci-fi-live-wallpapers": return ["3A86FF", "00BBF9"]
+        case "nature-live-wallpapers": return ["00F5D4", "01BE96"]
+        case "cars-live-wallpapers": return ["E71D36", "FF9F1C"]
+        case "technology-live-wallpapers": return ["4895EF", "4CC9F0"]
+        case "animals-live-wallpapers": return ["A8E6CF", "1A936F"]
+        case "people-live-wallpapers": return ["FF5E98", "FF9A5B"]
+        case "world-live-wallpapers": return ["2EC4B6", "3A86FF"]
+        default: return ["00BBF9", "00F5D4"]
+        }
+    }
+
+    /// 应用 LiveWallpapers4Free 分类筛选
+    private func applyLiveWallpapers4FreeCategory(categoryID: Int?) async {
+        prepareForFeedReplacement()
+        viewModel.isLoading = false
+        viewModel.clearItems()
+        await viewModel.loadLiveWallpapers4FreeCategory(categoryID: categoryID)
         syncAtmosphereIfNeeded()
     }
 
@@ -1445,9 +1888,51 @@ struct MediaExploreContentView: View {
 
             switch workshopSourceManager.activeSource {
             case .wallpaperEngine:
-                SortMenu(options: WorkshopSortOption.allCases, selected: $selectedWorkshopSort, tint: exploreAtmosphere.tint.primary)
+                HStack(spacing: 10) {
+                    WorkshopSteamAccountButton(tint: exploreAtmosphere.tint.primary) {
+                        if selectedWorkshopContentLevel == .mature {
+                            selectedWorkshopContentLevel = .everyone
+                            Task { await applyWorkshopFilters() }
+                        }
+                    }
+                    SortMenu(options: WorkshopSortOption.allCases, selected: $selectedWorkshopSort, tint: exploreAtmosphere.tint.primary)
+                }
             case .dongtai:
-                SortMenu(options: DynamicWallpaperSortOption.allCases, selected: $selectedDongTaiSort, tint: exploreAtmosphere.tint.primary)
+                HStack(spacing: 10) {
+                    DongTaiSyncButton(tint: exploreAtmosphere.tint.primary) {
+                        _ = await viewModel.syncDongTaiRemoteData(force: true)
+                    }
+                    SortMenu(options: DynamicWallpaperSortOption.allCases, selected: $selectedDongTaiSort, tint: exploreAtmosphere.tint.primary)
+                }
+            case .vsthemes:
+                HStack(spacing: 10) {
+                    SiteAccountButton(
+                        tint: exploreAtmosphere.tint.primary,
+                        isLoggedIn: viewModel.vsthemesLoggedIn,
+                        isBusy: viewModel.vsthemesLoginInProgress,
+                        isDisabled: viewModel.vsthemesSettingsInProgress
+                    ) {
+                        if viewModel.vsthemesLoggedIn {
+                            await viewModel.logoutVSThemes()
+                        } else {
+                            await viewModel.loginVSThemes()
+                        }
+                    }
+                    if viewModel.vsthemesLoggedIn {
+                        SiteAccountSettingsButton(
+                            tint: exploreAtmosphere.tint.primary,
+                            isBusy: viewModel.vsthemesSettingsInProgress,
+                            isDisabled: viewModel.vsthemesLoginInProgress
+                        ) {
+                            await viewModel.openVSThemesAdultSettings()
+                        }
+                    }
+                    if viewModel.vsthemesDeviceKind == .mobile {
+                        SortMenu(options: VSThemesParser.MobileSort.allCases, selected: $selectedVSThemesMobileSort, tint: exploreAtmosphere.tint.primary)
+                    } else {
+                        SortMenu(options: VSThemesParser.Sort.allCases, selected: $selectedVSThemesSort, tint: exploreAtmosphere.tint.primary)
+                    }
+                }
             default:
                 EmptyView()
             }
@@ -1482,12 +1967,28 @@ struct MediaExploreContentView: View {
                     : viewModel.errorKind.errorDisplayType
                 let noResultsStyle = viewModel.errorKind == .noResults
                     || viewModel.errorKind == .chineseUnsupported
-                ErrorStateView(
-                    type: displayType,
-                    title: noResultsStyle ? t("explore.search.noResults.title") : nil,
-                    message: errorMessage,
-                    retryAction: { Task { await smartRetry() } }
-                )
+                if viewModel.errorKind == .sourceBanned {
+                    // 内容方显式封禁：重试无意义，主操作换成一键切到可用源。
+                    ErrorStateView(
+                        type: displayType,
+                        message: errorMessage,
+                        retryAction: {
+                            Task {
+                                await WallsflowService.shared.clearCache()
+                                workshopSourceManager.switchTo(.dongtai)
+                            }
+                        },
+                        retryTitle: String(format: t("error.sourceBanned.switch"),
+                                           String(describing: WorkshopSourceManager.SourceType.dongtai.displayName))
+                    )
+                } else {
+                    ErrorStateView(
+                        type: displayType,
+                        title: noResultsStyle ? t("explore.search.noResults.title") : nil,
+                        message: errorMessage,
+                        retryAction: { Task { await smartRetry() } }
+                    )
+                }
             } else {
                 ErrorStateView(
                     type: .empty,
@@ -1582,6 +2083,12 @@ struct MediaExploreContentView: View {
         if selectedDongTaiSort != viewModel.dongtaiSortBy {
             selectedDongTaiSort = viewModel.dongtaiSortBy
         }
+        if selectedVSThemesSort != viewModel.vsthemesSort {
+            selectedVSThemesSort = viewModel.vsthemesSort
+        }
+        if selectedVSThemesMobileSort != viewModel.vsthemesMobileSort {
+            selectedVSThemesMobileSort = viewModel.vsthemesMobileSort
+        }
     }
 
     private func selectCategory(_ category: MediaCategory) {
@@ -1608,6 +2115,8 @@ struct MediaExploreContentView: View {
                 await viewModel.loadWorkshopFeed()
             case .dongtai:
                 await viewModel.loadDongTaiFeed()
+            case .liveWallpapers4Free:
+                await viewModel.loadLiveWallpapers4FreeFeed()
             case .wallsflow:
                 await viewModel.loadWallsflowFeed()
             default:
@@ -1623,9 +2132,9 @@ struct MediaExploreContentView: View {
     private func submitSearch(with query: String? = nil) {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // BG 源：中文翻译处理（仅在无外部 query 时触发）
-        let isMotionBG = workshopSourceManager.activeSource != .wallpaperEngine && workshopSourceManager.activeSource != .dongtai && workshopSourceManager.activeSource != .wallsflow
-        if query == nil && isMotionBG && !trimmed.isEmpty {
+        // 英文站点源（MotionBG / LiveWallpapers4Free / Wallsflow / VSThemes）：中文输入自动走翻译桥接
+        let needsEnglishTranslation = !workshopSourceManager.activeSource.supportsChineseSearch
+        if query == nil && needsEnglishTranslation && !trimmed.isEmpty {
             let chineseDetected = translationBridge.isChinese(trimmed)
             let needsTranslation = chineseDetected
                 && !translationBridge.translationDismissed
@@ -1677,8 +2186,12 @@ struct MediaExploreContentView: View {
                 await applyWorkshopFilters(query: query)
             case .dongtai:
                 await viewModel.searchDongTai(query: query)
+            case .liveWallpapers4Free:
+                await viewModel.searchLiveWallpapers4Free(query: query)
             case .wallsflow:
                 await viewModel.searchWallsflow(query: query)
+            case .vsthemes:
+                await viewModel.searchVSThemes(query: query)
             default:
                 await viewModel.search(query: query)
             }
@@ -1686,9 +2199,7 @@ struct MediaExploreContentView: View {
     }
 
     private func handleTranslationCompleted() {
-        guard workshopSourceManager.activeSource != .wallpaperEngine,
-              workshopSourceManager.activeSource != .dongtai,
-              workshopSourceManager.activeSource != .wallsflow else { return }
+        guard !workshopSourceManager.activeSource.supportsChineseSearch else { return }
         guard let pending = pendingSearchText else { return }
         pendingSearchText = nil
         let query = translationBridge.effectiveQuery(for: pending)
@@ -1699,8 +2210,8 @@ struct MediaExploreContentView: View {
     private func handleFilterChange() {
         guard !isApplyingProgrammaticReset else { return }
 
-        // Workshop/DongTai/Wallsflow 模式下不支持标签过滤
-        if workshopSourceManager.activeSource == .wallpaperEngine || workshopSourceManager.activeSource == .dongtai || workshopSourceManager.activeSource == .wallsflow {
+        // 非 MotionBG 源不支持 MotionBG 热门标签过滤
+        if workshopSourceManager.activeSource != .motionBG {
             syncAtmosphereIfNeeded()
             return
         }
@@ -1791,14 +2302,20 @@ struct MediaExploreContentView: View {
         Task {
             do {
                 let isWE = WorkshopService.extractWorkshopID(from: url) != nil
+                let isVSThemes = URL(string: url).map(VSThemesParser.isWallpaperDetailURL) ?? false
                 let isDongTai = DynamicWallpaperService.shared.canHandleOSSURL(url)
+                let isLW4F = LiveWallpapers4FreeService.isLiveWallpapers4FreeURL(url)
                 let isWallsflow = url.lowercased().contains("wallsflow.com")
                 let isMotionBG = url.lowercased().contains("motionbgs.com")
                 let item: MediaItem
                 if isWE {
                     item = try await viewModel.resolveWorkshopItemByURL(url)
+                } else if isVSThemes {
+                    item = try await viewModel.resolveVSThemesItemByURL(url)
                 } else if isDongTai {
                     item = try await viewModel.resolveDongTaiItemByURL(url)
+                } else if isLW4F {
+                    item = try await viewModel.resolveLiveWallpapers4FreeItemByURL(url)
                 } else if isWallsflow {
                     item = try await viewModel.resolveWallsflowItemByURL(url)
                 } else if isMotionBG {
@@ -1807,7 +2324,7 @@ struct MediaExploreContentView: View {
                     throw NSError(
                         domain: "WaifuX",
                         code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: t("无法解析此链接，仅支持 Steam Workshop / MotionBG / Wallsflow / 动态桌面 OSS 链接")]
+                        userInfo: [NSLocalizedDescriptionKey: t("无法解析此链接，仅支持 Steam Workshop / VSThemes / MotionBG / LiveWallpapers4Free / Wallsflow / 动态桌面 OSS 链接")]
                     )
                 }
                 await MainActor.run {
@@ -1831,10 +2348,16 @@ struct MediaExploreContentView: View {
         guard viewModel.hasMorePages,
               !viewModel.isLoading,
               !isLoadingMore,
-              !viewModel.isLoadingMore else { return }
+              !viewModel.isLoadingMore else {
+            scrollCoordinator.wasNearBottom = false
+            return
+        }
 
         // ⛔ 冷却期内不触发 loadMore（防止 contentSize 增长后的无限级联）
-        if let cooldown = loadMoreCooldownUntil, Date() < cooldown { return }
+        if let cooldown = loadMoreCooldownUntil, Date() < cooldown {
+            scrollCoordinator.wasNearBottom = false
+            return
+        }
 
         isLoadingMore = true
         loadMoreFailed = false
@@ -1889,21 +2412,31 @@ struct MediaExploreContentView: View {
         selectedDongTaiSort = viewModel.dongtaiSortBy
         dongtaiFilterAudio = nil
         dongtaiFilterFourK = nil
+        let wasVSThemesMobile = workshopSourceManager.activeSource == .vsthemes
+            && viewModel.vsthemesDeviceKind == .mobile
         selectedWallsflowCategorySlug = "live-wallpapers"
+        selectedVSThemesCategorySlug = nil
+        selectedVSThemesSort = viewModel.vsthemesSort
+        selectedVSThemesMobileSort = .all
+        selectedLiveWallpapers4FreeCategoryID = nil
         selectedCategory = .all
         selectedSort = .newest
         lastSyncedFirstItemID = nil
         loadMoreFailed = false
         viewModel.errorMessage = nil
         prepareForFeedReplacement()
+        if wasVSThemesMobile {
+            // 从移动端 9:16 竖屏网格重置回 PC 16:10 网格时强制刷新列宽与卡片几何
+            gridLayoutRefreshToken &+= 1
+        }
 
         if reloadData {
             reloadDefaultFeedAfterReset()
-        } else {
-            Task { @MainActor in
-                await Task.yield()
-                isApplyingProgrammaticReset = false
-            }
+        }
+        // 仅屏蔽本轮同步状态回写触发的 SwiftUI onChange，避免在数秒网络加载期间吞掉用户后续操作
+        Task { @MainActor in
+            await Task.yield()
+            isApplyingProgrammaticReset = false
         }
     }
 
@@ -1918,14 +2451,12 @@ struct MediaExploreContentView: View {
         searchTask = Task { @MainActor in
             defer {
                 isInitialLoading = false
-                isApplyingProgrammaticReset = false
                 searchTask = nil
             }
 
             await viewModel.resetAndLoadDefaultFeed()
 
             syncAtmosphereIfNeeded()
-
         }
     }
 
@@ -2399,4 +2930,158 @@ struct WorkshopURLInputSheet: View {
     }
 }
 
+/// 动态桌面数据源手动同步按钮（独立观察 DynamicWallpaperService，避免触发整个探索页 body 重算）
+private struct DongTaiSyncButton: View {
+    let tint: Color
+    let onSync: () async -> Void
+
+    @ObservedObject private var service = DynamicWallpaperService.shared
+    @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
+    @State private var isHovered = false
+    @State private var dismissTask: Task<Void, Never>?
+
+    private var labelText: String {
+        if service.isSyncing {
+            return t("dongtai.sync.syncing")
+        }
+        switch service.lastSyncFeedback {
+        case .updated(let addedCount, _):
+            if addedCount > 0 {
+                return String(format: t("dongtai.sync.updated"), addedCount)
+            }
+            return t("dongtai.sync.refreshed")
+        case .upToDate:
+            return t("dongtai.sync.upToDate")
+        case .failed:
+            return t("dongtai.sync.failed")
+        case nil:
+            return t("dongtai.sync.check")
+        }
+    }
+
+    private var iconName: String {
+        switch service.lastSyncFeedback {
+        case .updated, .upToDate:
+            return "checkmark.circle.fill"
+        case .failed:
+            return "exclamationmark.triangle.fill"
+        case nil:
+            return "arrow.triangle.2.circlepath"
+        }
+    }
+
+    private var accentForeground: Color {
+        switch service.lastSyncFeedback {
+        case .updated, .upToDate:
+            return LiquidGlassColors.onlineGreen
+        case .failed:
+            return Color.orange
+        case nil:
+            return arcSettings.primaryText.opacity(isHovered ? 0.94 : 0.78)
+        }
+    }
+
+    var body: some View {
+        Button {
+            guard !service.isSyncing else { return }
+            Task { await onSync() }
+        } label: {
+            HStack(spacing: 6) {
+                if service.isSyncing {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.85)
+                } else {
+                    Image(systemName: iconName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(accentForeground)
+                }
+                Text(labelText)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(service.lastSyncFeedback == nil ? accentForeground : arcSettings.primaryText.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .liquidGlassSurface(.subtle, in: Capsule(), lightweight: true)
+            .overlay {
+                Capsule()
+                    .fill(tint.opacity(isHovered ? 0.12 : 0))
+                    .overlay {
+                        Capsule()
+                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(service.isSyncing)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+        .onChange(of: service.lastSyncFeedback) { _, newValue in
+            dismissTask?.cancel()
+            guard newValue != nil else { return }
+            dismissTask = Task {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
+                service.clearSyncFeedback()
+            }
+        }
+        .onDisappear {
+            dismissTask?.cancel()
+        }
+    }
+}
+
 //
+
+// SortMenu 适配：协议定义在 Components 层，Services 不反向依赖。
+extension VSThemesParser.Sort: SortOptionProtocol {}
+extension VSThemesParser.MobileSort: SortOptionProtocol {}
+
+/// 壁纸引擎（Steam）源快捷登录按钮：与 VSThemes / Pixiv 同款胶囊样式。
+/// 独立观察 `SteamServiceManager`，避免扫码轮换状态驱动整页瀑布流重算。
+private struct WorkshopSteamAccountButton: View {
+    let tint: Color
+    let onLoggedOut: () -> Void
+
+    @ObservedObject private var steamService = SteamServiceManager.shared
+    @ObservedObject private var sourceManager = WorkshopSourceManager.shared
+    @State private var showLoginSheet = false
+
+    private var isLoggedIn: Bool {
+        steamService.isLoggedIn || sourceManager.hasStoredSteamIdentity
+    }
+
+    private var isLoginInProgress: Bool {
+        guard !isLoggedIn else { return false }
+        switch steamService.loginState {
+        case .loggingIn, .waitingForQR, .waitingForMobileConfirmation, .waitingForCode:
+            return true
+        case .idle, .success, .failed:
+            return false
+        }
+    }
+
+    var body: some View {
+        SiteAccountButton(
+            tint: tint,
+            isLoggedIn: isLoggedIn,
+            isBusy: isLoginInProgress && !showLoginSheet
+        ) {
+            if isLoggedIn {
+                SteamServiceManager.shared.logout()
+                sourceManager.clearSteamIdentity()
+                onLoggedOut()
+            } else {
+                showLoginSheet = true
+            }
+        }
+        .sheet(isPresented: $showLoginSheet) {
+            SteamServiceLoginSheet()
+        }
+    }
+}

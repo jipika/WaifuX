@@ -26,6 +26,22 @@ final class StaticImageWallpaperOverlayManager {
 
     /// 每个屏幕的静态图 overlay 窗口（key 为 screenID）
     private var imageWindows: [String: NSWindow] = [:]
+    private var isImmersionModeActive: Bool = false
+
+    func hasActiveImageWindow(for screenID: String) -> Bool {
+        imageWindows[screenID] != nil
+    }
+
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        let targetLevel: NSWindow.Level = enabled
+            ? ImmersionModeManager.wallpaperWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        for window in imageWindows.values {
+            window.level = targetLevel
+            window.orderFrontRegardless()
+        }
+    }
     private var remoteActiveScreens = Set<String>()
     private var isTerminating = false
 
@@ -490,8 +506,10 @@ final class StaticImageWallpaperOverlayManager {
             defer: false
         )
         window.setFrame(frame, display: true)
-        // 与 VideoWallpaperManager 视频壁纸窗口一致：精确 desktop 级
-        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        // 与 VideoWallpaperManager 视频壁纸窗口一致：正常 desktop 级，沉浸态 screenSaver 级
+        window.level = isImmersionModeActive
+            ? ImmersionModeManager.wallpaperWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         // 与 VideoWallpaperManager 视频窗口一致的菜单栏采样契约：按半透明层合成
         // （alphaValue≈1 视觉无差别），避免 macOS 27 菜单栏背板采样冻结在不透明表面。

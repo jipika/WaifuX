@@ -9,6 +9,11 @@ enum NetworkError: Error, LocalizedError {
     case timeout
     /// Pixiv 等站点对需登录的接口（如 R18 排行榜）返回 403
     case loginRequired(message: String)
+    /// 内容方在边缘节点显式封禁本 App（如 Wallsflow 2026-12-06 的点名 403 页）。
+    /// 与瞬时网络故障、CF 托管挑战不同：重试 / 换出口 / 过挑战都无意义，UI 应引导换源。
+    case sourceBanned(message: String)
+    /// URL 构造失败（数据源拼接非法地址）。
+    case invalidURL
 
     /// Cloudflare 反爬拦截提示（NetworkService / 各 HTML 解析器共用同一文案）
     static var cloudflareBlockedMessage: String { t("请求被 Cloudflare 反爬拦截。请在「设置 → 代理」启用 VPN/代理后重试。") }
@@ -29,6 +34,10 @@ enum NetworkError: Error, LocalizedError {
             return t("error.network.message")
         case .loginRequired(let message):
             return message
+        case .sourceBanned(let message):
+            return message
+        case .invalidURL:
+            return t("error.parse.failed")
         }
     }
 }
@@ -50,6 +59,8 @@ enum ExploreErrorKind: Equatable {
     case parse
     /// 被 Cloudflare 反爬拦截（需要代理，归入网络排查）
     case blocked
+    /// 内容方显式封禁本 App（重试无意义，引导切换数据源）
+    case sourceBanned
     /// 其他未知错误
     case unknown
 }
@@ -73,6 +84,10 @@ enum ExploreErrorClassifier {
                 return .parse
             case .loginRequired:
                 return .blocked
+            case .sourceBanned:
+                return .sourceBanned
+            case .invalidURL:
+                return .parse
             }
         case is URLError:
             // .cancelled 已被调用方提前拦截；其余 URLError 都按网络问题处理

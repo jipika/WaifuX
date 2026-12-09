@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		0003D56AFD21A81189C19D8B /* WallpaperExtensionContextRecoveryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19F8E9C6A0824A860D97C1C1 /* WallpaperExtensionContextRecoveryPolicy.swift */; };
+		001B114BAED81FA4C7DCC3E3 /* ImmersionModeManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93A1F5206D44EB70438271BC /* ImmersionModeManager.swift */; };
 		004FF2C864E3876EBE274AB0 /* KonachanService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1823EAC90BA4264646D4E1D3 /* KonachanService.swift */; };
 		005E654F7F92E4F2E8274624 /* PreviewWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9B5C035A06A1E8C23DC0D1 /* PreviewWindowManager.swift */; };
 		006554FF4BCD348417530755 /* GlobalWallpaperSyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E83F19134CF8D1D06493D43 /* GlobalWallpaperSyncCoordinator.swift */; };
@@ -66,6 +67,7 @@
 		13396788EFBECE9A1E2C708F /* WaifuXScreenSaver.bundle in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = F88F37DF1436FA2B02F35B0E /* WaifuXScreenSaver.bundle */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		14E73E906343D6F00EB02D73 /* AnimeProgressStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404E1B6C897DB662F6D35134 /* AnimeProgressStore.swift */; };
 		14F80BFA94CBCEAD54E35BF5 /* AnimeDownloadManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7613B3E63CA0792398D3A030 /* AnimeDownloadManagementView.swift */; };
+		15C5DF4944DB4EACE7EA20F2 /* VSThemesWebFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5147430028D9AE651DD1849 /* VSThemesWebFetcher.swift */; };
 		1690A3149D7BB0D38115C959 /* RuleRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A2B9FA650F7E9301E7CF0C7 /* RuleRepository.swift */; };
 		1740B0EA8A7B7102BB604DAE /* WallpaperDynamicTextParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EB00ACA846F3DBC547A2F3A /* WallpaperDynamicTextParser.swift */; };
 		1750A0E5F95C9ECD90EAD7F2 /* SceneConfigOverridePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EB8D69CAADE135414C7A5CA /* SceneConfigOverridePanel.swift */; };
@@ -85,6 +87,7 @@
 		1A9632409BCF492AB4FDA6E2 /* WaifuXApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CAD6E3F8ECF4F3C50EA34BC /* WaifuXApp.swift */; };
 		1AA52BEA773EF36FC63764F9 /* WallpaperDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA65FFAE56365FA08F8C12B2 /* WallpaperDetailSheet.swift */; };
 		1C11D899442AE48D8E398F62 /* BackgroundAgentRegistration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 483395668B36F8060DF33031 /* BackgroundAgentRegistration.swift */; };
+		1C4EAAAFFE35C2D136B2D16B /* VSThemesWebFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5147430028D9AE651DD1849 /* VSThemesWebFetcher.swift */; };
 		1D495FD40724DF6114C4C9A8 /* CurrentWallpaperService.swift in Sources */ = {isa = PBXBuildFile; fileRef = DADC823781C0192623E58370 /* CurrentWallpaperService.swift */; };
 		1D6F0EA05C9DDEB904A4A2E8 /* AnimeFeatureLocalization.swift in Sources */ = {isa = PBXBuildFile; fileRef = F38ED78C067AD44638CFE4A0 /* AnimeFeatureLocalization.swift */; };
 		1E04CE586233F48EA937AD2A /* WaterfallChunkLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CD8B596D01DC9242589A80B /* WaterfallChunkLayout.swift */; };
@@ -101,9 +104,11 @@
 		222A7043606E2DB81928E62F /* WallpaperSnapshotPixelBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01DA9F0890FE82E2FC622F16 /* WallpaperSnapshotPixelBudget.swift */; };
 		2327F566C4DED4C065D733A2 /* AnimeDownloadStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BB0A61FBD29A0940E134F8E /* AnimeDownloadStore.swift */; };
 		232BCC08D5E1BF5521A51688 /* ErrorStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39D6BA8E5F4378581C163E29 /* ErrorStateView.swift */; };
+		23583ECA31687F8BA249F969 /* ImmersionControlBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59955EDEBE94F3161A635F2E /* ImmersionControlBarController.swift */; };
 		2432996D839DDE6007830201 /* NetworkService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A1F069303042F1C890A63B /* NetworkService.swift */; };
 		244360C6D9A879BD98BA4253 /* Debouncer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C63D47E7AC33D30D991B8DD /* Debouncer.swift */; };
 		24452F603345E247E352EF41 /* CloudSyncMetadataEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2E5DE45E91132310564514 /* CloudSyncMetadataEngine.swift */; };
+		247937E88818FE8D420B7673 /* ImmersionControlBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59955EDEBE94F3161A635F2E /* ImmersionControlBarController.swift */; };
 		248D0F541955136354F9B593 /* MediaItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC6136D9FACBC166FFE1B697 /* MediaItem.swift */; };
 		24E3D3F8D01D7129B8BA0C11 /* HTMLParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC5EF18290E78CAC93FAF3FA /* HTMLParser.swift */; };
 		26022A22ED21FA0682CD256C /* SceneConfigOverrideService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F844D3946D7D634FFBE47D3 /* SceneConfigOverrideService.swift */; };
@@ -191,6 +196,7 @@
 		43871C929C8B6E8BBBAF5150 /* LiquidGlassClockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8A2EDD64DA363D5234CE77B /* LiquidGlassClockView.swift */; };
 		43E82B37F78C649EFF819BD5 /* MacOSIconsWebChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91846931FC37E4BA28968A56 /* MacOSIconsWebChannel.swift */; };
 		44023BF05A1B7B4516075884 /* DirectoryMigrationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71F280593ACA1323B52459B /* DirectoryMigrationService.swift */; };
+		440577CFA6DBDC3454921350 /* LiveWallpapers4FreeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07AE64BD43C1821F58280D69 /* LiveWallpapers4FreeService.swift */; };
 		440B2BE3AEE3128383CAF705 /* GlobalShortcutModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02606CF46C769BFE62FC90F8 /* GlobalShortcutModels.swift */; };
 		440DE0D43642A2F3A1E55AA5 /* VideoPlaybackRecoveryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F42F4888D10B30E0ED0A725 /* VideoPlaybackRecoveryPolicy.swift */; };
 		4415416534FA231E0D11997D /* CloudSyncMetadataEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2E5DE45E91132310564514 /* CloudSyncMetadataEngine.swift */; };
@@ -211,6 +217,7 @@
 		4B6479C746FACB84DF9A36FA /* WaifuXWallpaperExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 27870E65B78B16ACC80035D1 /* WaifuXWallpaperExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		4B67D849F4B28441FE122E93 /* StatusBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9FBFD203D24AC295FEDADA9 /* StatusBarController.swift */; };
 		4BB3A8E3F4B7B7FBA5CA4EFF /* TopNavigationBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05A871A337E95110230471F2 /* TopNavigationBar.swift */; };
+		4BEB5319C26E1F2E7200245F /* VSThemesPackageExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9161D05B48A34D23D8DB26C /* VSThemesPackageExtractor.swift */; };
 		4BF7B91D2CB501146BAA71DD /* WallsflowService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DA2FF2BF95D650BD6997B2A /* WallsflowService.swift */; };
 		4C44D0AAD33C35F06931E5E5 /* DynamicWallpaperPosterURLProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D296AB48EF0C960EBDEDC0F0 /* DynamicWallpaperPosterURLProtocol.swift */; };
 		4C9361204A5D3115434CEB23 /* LiquidGlassMetalRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A57F1B7402811BEA53CACDC /* LiquidGlassMetalRenderer.swift */; };
@@ -275,6 +282,7 @@
 		61985929285678B346851F2E /* HTMLXPathParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D47711E7464F497AF7C6D86 /* HTMLXPathParser.swift */; };
 		61C6D6D4FD4D6C5953A70CA9 /* LocalizationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20800427BABE4A3571DDE289 /* LocalizationService.swift */; };
 		62E9D5370478B4BFE7EC14FA /* WallpaperExtensionContextRecoveryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19F8E9C6A0824A860D97C1C1 /* WallpaperExtensionContextRecoveryPolicy.swift */; };
+		631E8362B16BA4CC409139D7 /* ProgressDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = F740CE76BA5648FC333613C0 /* ProgressDownload.swift */; };
 		6373DFBC63F074E66CB3CA37 /* MediaItem+LocalFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 162DE3A33B89326DEA17F24C /* MediaItem+LocalFiles.swift */; };
 		63F3F2358884E87F2D46395C /* AuthorSheetGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6004D9EE3E4094C7390C3CA7 /* AuthorSheetGrid.swift */; };
 		63F7FC4DDAA1AD30224FE163 /* DesktopIconManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D154DF41056CBDAB804D79D2 /* DesktopIconManager.swift */; };
@@ -288,6 +296,7 @@
 		665C80997AFFE13CF895B7BA /* KonachanTagSearchField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12FC41C865F45726FABC4946 /* KonachanTagSearchField.swift */; };
 		673D0EECCEEDD6DEB4097A89 /* IOSurfaceFrameRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32F24F7D7BD1CC77E3D77B4F /* IOSurfaceFrameRenderer.swift */; };
 		68EFED251F86E9887F891FA2 /* WallpaperWebMediaRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC2752BBE2DEE06CA5A01DB3 /* WallpaperWebMediaRelay.swift */; };
+		69748CC94A74CD8327BE9326 /* VSThemesParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76735DE8F976A7765EAE9CD /* VSThemesParser.swift */; };
 		69DD28B982081A5DFB5CCDFF /* LiquidGlassClockOverlayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7161F6D026FC623EB6D42B01 /* LiquidGlassClockOverlayManager.swift */; };
 		6A4DCFD0B8ED3B3D13C42E93 /* BMPCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FCC0C608F584DA039E7092E /* BMPCache.swift */; };
 		6A90F83EFC248CC25B1E071E /* SourceHintIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEDFE715B248A8496E3CE357 /* SourceHintIcon.swift */; };
@@ -328,6 +337,7 @@
 		7BC389A69AE6E064D3C51CA8 /* ProcessLiveness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99034642CC25CC2AF3D0AD28 /* ProcessLiveness.swift */; };
 		7BE02314734DADA1C09E6947 /* DesktopWallpaperSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26E549172081FEBF234C3A56 /* DesktopWallpaperSyncManager.swift */; };
 		7C44B5D49FAF5CCD95D961DA /* WallpaperAgentRecoveryExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49EAB13B8BE6EFC337ABD779 /* WallpaperAgentRecoveryExecutor.swift */; };
+		7C5CF97F338EF89ECABAF3D7 /* VSThemesParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76735DE8F976A7765EAE9CD /* VSThemesParser.swift */; };
 		7CABDFC2219873A3F5923405 /* VideoPreloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 346599B5EA4571FB1FEAA1F3 /* VideoPreloader.swift */; };
 		7CD96C38B1ED35C461971926 /* com.waifux.app.helper.relinked.plist in CopyFiles */ = {isa = PBXBuildFile; fileRef = 6B3346443311AF70F26E0812 /* com.waifux.app.helper.relinked.plist */; };
 		7CE9D7595407EF27D532FE30 /* DanmakuView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDB6DD5A499E7BFC1DB6DB1B /* DanmakuView.swift */; };
@@ -344,6 +354,7 @@
 		81AB5AA8F403A0E0FD99B5E1 /* KonachanModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E0B8FBA853691DEFB867233 /* KonachanModels.swift */; };
 		82ABE10B890C119164FBDE34 /* CropAdjustOverlayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB01EA6E8B1A48E8EB0E3C51 /* CropAdjustOverlayController.swift */; };
 		82C6828062143F1DAA893D1E /* VideoTranscodeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D658BC393B2A381F062DE3F5 /* VideoTranscodeService.swift */; };
+		830499159CEA459BAAA651CD /* ImmersionModeManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93A1F5206D44EB70438271BC /* ImmersionModeManager.swift */; };
 		838771FFD000EDC1F470802C /* GlobalShortcutModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02606CF46C769BFE62FC90F8 /* GlobalShortcutModels.swift */; };
 		83A6CC3AC5D9AEA14E0137AD /* ThemeManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AD469B75CDD31EF99BF7E1A /* ThemeManager.swift */; };
 		846CA46DA7667488BDFE4055 /* WallpaperSnapshotPixelBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01DA9F0890FE82E2FC622F16 /* WallpaperSnapshotPixelBudget.swift */; };
@@ -359,6 +370,7 @@
 		89E51684BEF2D22B3A91233E /* ExploreAtmosphere.swift in Sources */ = {isa = PBXBuildFile; fileRef = E97EC9C6232E75963BB2CFA0 /* ExploreAtmosphere.swift */; };
 		89EEB736ABDCD8B3BFE22D2D /* AuthorMediaSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F77E22AE7AF053C03A811E31 /* AuthorMediaSheet.swift */; };
 		8A3EDCCC779455C4CF13E9C3 /* Kanna in Frameworks */ = {isa = PBXBuildFile; productRef = BC19BD96AF0FA90F9C5AEE8E /* Kanna */; };
+		8A6444E9CE9B4932CC071A9C /* VSThemesService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AAECB472D6D5CC7973DEF3B /* VSThemesService.swift */; };
 		8A8A4A026A79EBE73B257262 /* CloudSyncWebDAVEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF442C4D8F0156061BAEEE4A /* CloudSyncWebDAVEngine.swift */; };
 		8A8ED8229FA48E7F289F409A /* LibraryFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED321504BADDC0FCBA8515DB /* LibraryFolder.swift */; };
 		8AA0F53C3CCAF68305CC91E0 /* LocalizationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20800427BABE4A3571DDE289 /* LocalizationService.swift */; };
@@ -366,6 +378,7 @@
 		8C994D419BEE729BDBA034DB /* WebOfflineBakeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84F5A5EB05B301C9FC8E859 /* WebOfflineBakeService.swift */; };
 		8CFD1D3880AF31F54F34F9B2 /* WaifuXHelper.app in Embed Dependencies */ = {isa = PBXBuildFile; fileRef = 9CC29D8908C63DD81540BBB4 /* WaifuXHelper.app */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		8CFE1B1A6F5DB6560CC8A732 /* SpiralRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFA1B5B4DCE8925AB0A0FCAB /* SpiralRecovery.swift */; };
+		8D19041DA5B5B077EB0CA487 /* VSThemesService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AAECB472D6D5CC7973DEF3B /* VSThemesService.swift */; };
 		8D2BD782AB1A4774207D5804 /* GuessYouLikeViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91E6D95488469530050E4E91 /* GuessYouLikeViewModel.swift */; };
 		8D400EA60CBD8DF2E6734EF0 /* NSScreen+Wallpaper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E087E594159B2CA1EFC903C /* NSScreen+Wallpaper.swift */; };
 		8D578500A676505D3EC9AB41 /* ArcBackgroundPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34088609B67C582BB4C80973 /* ArcBackgroundPanel.swift */; };
@@ -582,6 +595,7 @@
 		E544D46BB305A201F8933FEB /* FullScreenWallpaperView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BD158374E9260871EF76B53 /* FullScreenWallpaperView.swift */; };
 		E5C14D22CB3F473CAF3579C5 /* AnimePlayerFeatureControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D964C2330AE0157F9C0C4AB /* AnimePlayerFeatureControls.swift */; };
 		E62F10F75CABB92B3FB549BC /* AnimeProgressStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404E1B6C897DB662F6D35134 /* AnimeProgressStore.swift */; };
+		E65081F69F27CA1313DE1D79 /* ProgressDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = F740CE76BA5648FC333613C0 /* ProgressDownload.swift */; };
 		E721812719872412E439B046 /* VideoToolboxProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D9714C3DBCF062B148341C8 /* VideoToolboxProcessor.swift */; };
 		E7AEBAE86E9B4235D30A3043 /* BackgroundAgentConnectionBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E42819D0777A9FFA51FF1123 /* BackgroundAgentConnectionBanner.swift */; };
 		E7C2A817C1051684A336603E /* RendererComponentStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D7A600C4E6E8061C61922EA /* RendererComponentStore.swift */; };
@@ -607,12 +621,14 @@
 		F0FD4304E81DF63495497CFE /* CloudSyncConflictResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3772811EA029208208E5520D /* CloudSyncConflictResolver.swift */; };
 		F130DD2907A6B607B8E231A9 /* AppGroupCacheBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = D14939A9C3DA965DB90E5F22 /* AppGroupCacheBudget.swift */; };
 		F14648D0D15753315F4343CF /* LockScreenFramePusher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F6054F72B5D7FC378FF8A39 /* LockScreenFramePusher.swift */; };
+		F1B36216D19C31E12DD1A1AA /* LiveWallpapers4FreeService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07AE64BD43C1821F58280D69 /* LiveWallpapers4FreeService.swift */; };
 		F23998429BA32DBCC489B770 /* WorkshopSubscriptionAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D1C46FC23E7150861EBE761 /* WorkshopSubscriptionAutomation.swift */; };
 		F272A3A79159AB9BE51FC62C /* MediaFilters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E863AB4B82C85983EF0D89 /* MediaFilters.swift */; };
 		F27BD3289E6FE683B96B5F8E /* KonachanModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E0B8FBA853691DEFB867233 /* KonachanModels.swift */; };
 		F3CD394FF653258BA6B82A44 /* WallpaperBatteryPauseOwnership.swift in Sources */ = {isa = PBXBuildFile; fileRef = 92959BF8FBE306E607126F1D /* WallpaperBatteryPauseOwnership.swift */; };
 		F6B314289678D02D78F98D1A /* VideoFreezeFrameBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B9574E3CFE70B1383E7B2B6 /* VideoFreezeFrameBudget.swift */; };
 		F6D9EBD61428BBA584220CBC /* BackgroundAgentRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30E975760184EEBB188EAA9 /* BackgroundAgentRuntime.swift */; };
+		F71C34499C4EE1C0BD288F9F /* VSThemesPackageExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9161D05B48A34D23D8DB26C /* VSThemesPackageExtractor.swift */; };
 		F71F39A8F22032C0EF88CE16 /* NetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83707A763B2805C336790529 /* NetworkMonitor.swift */; };
 		F7518442986ABDC8804325F2 /* WaifuXScreenSaverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0259E2E044B30059A1F302EA /* WaifuXScreenSaverView.swift */; };
 		F78C93519764FC05E829ED49 /* WallsflowService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DA2FF2BF95D650BD6997B2A /* WallsflowService.swift */; };
@@ -734,6 +750,7 @@
 		06A7D355D1916B1DB52A531C /* LockScreenWallpaperService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockScreenWallpaperService.swift; sourceTree = "<group>"; };
 		06E8ED8FB15B670114BAE301 /* BackgroundChildProcessCleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundChildProcessCleanup.swift; sourceTree = "<group>"; };
 		072FE495730F47CFF6313B19 /* GuideEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuideEngine.swift; sourceTree = "<group>"; };
+		07AE64BD43C1821F58280D69 /* LiveWallpapers4FreeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveWallpapers4FreeService.swift; sourceTree = "<group>"; };
 		07DC2B3FBA18EFF4D127F256 /* WallpaperApplySupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperApplySupport.swift; sourceTree = "<group>"; };
 		08B67008CBA0E630EDEC272D /* WaifuXPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaifuXPreferences.swift; sourceTree = "<group>"; };
 		08BE43AC31F0C5EA01FDC4A1 /* SystemMemoryPressure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMemoryPressure.swift; sourceTree = "<group>"; };
@@ -773,6 +790,7 @@
 		19A8887CFC60BA0605B2EDBD /* ViewExtensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewExtensions.swift; sourceTree = "<group>"; };
 		19F8E9C6A0824A860D97C1C1 /* WallpaperExtensionContextRecoveryPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperExtensionContextRecoveryPolicy.swift; sourceTree = "<group>"; };
 		1A428D034AAB1CB9E9F81CB4 /* AnimeRule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimeRule.swift; sourceTree = "<group>"; };
+		1AAECB472D6D5CC7973DEF3B /* VSThemesService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VSThemesService.swift; sourceTree = "<group>"; };
 		1B4C9B3A72E0C4262A9157B1 /* PixivAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixivAuthService.swift; sourceTree = "<group>"; };
 		1DC27B57E0DE3878E3881770 /* AgentMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentMain.swift; sourceTree = "<group>"; };
 		1EBC0A700BAC0396D0C64DA4 /* LocalWallpaperScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalWallpaperScanner.swift; sourceTree = "<group>"; };
@@ -868,6 +886,7 @@
 		5433F5B3470D14D8CE5A3029 /* WallpaperSchedulerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperSchedulerViewModel.swift; sourceTree = "<group>"; };
 		54B454F08F1EDDCF8083FCBB /* WallpaperExtensionAgentHealer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperExtensionAgentHealer.swift; sourceTree = "<group>"; };
 		5820276CDE6D037731572404 /* ExploreGridCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExploreGridCoordinator.swift; sourceTree = "<group>"; };
+		59955EDEBE94F3161A635F2E /* ImmersionControlBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImmersionControlBarController.swift; sourceTree = "<group>"; };
 		59A47C8C6588ABBA3395B14E /* WallpaperPropertyEditor.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = WallpaperPropertyEditor.html; sourceTree = "<group>"; };
 		5A081A86646C339D74FD8840 /* AppFluidMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppFluidMotion.swift; sourceTree = "<group>"; };
 		5A2B9FA650F7E9301E7CF0C7 /* RuleRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuleRepository.swift; sourceTree = "<group>"; };
@@ -969,6 +988,7 @@
 		92959BF8FBE306E607126F1D /* WallpaperBatteryPauseOwnership.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperBatteryPauseOwnership.swift; sourceTree = "<group>"; };
 		92D4708E4CAE32166F62F415 /* IconStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconStudioView.swift; sourceTree = "<group>"; };
 		92F7E4EFC4F9FF86BBDC4354 /* CloudSyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncModels.swift; sourceTree = "<group>"; };
+		93A1F5206D44EB70438271BC /* ImmersionModeManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImmersionModeManager.swift; sourceTree = "<group>"; };
 		93B2EB16B350D0A586479BD5 /* NetworkState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkState.swift; sourceTree = "<group>"; };
 		9497D9AD9E4903E6E46C9C96 /* we-mpkg-tool-x86_64 */ = {isa = PBXFileReference; path = "we-mpkg-tool-x86_64"; sourceTree = "<group>"; };
 		94A1E8E7D55E0BF7960198BE /* FourKWallpapersService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FourKWallpapersService.swift; sourceTree = "<group>"; };
@@ -994,6 +1014,7 @@
 		A66BCEAF473D8316F61C67BB /* UserLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserLibrary.swift; sourceTree = "<group>"; };
 		A6A6360B800A996A267E5291 /* KonachanAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KonachanAuthService.swift; sourceTree = "<group>"; };
 		A71F280593ACA1323B52459B /* DirectoryMigrationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectoryMigrationService.swift; sourceTree = "<group>"; };
+		A76735DE8F976A7765EAE9CD /* VSThemesParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VSThemesParser.swift; sourceTree = "<group>"; };
 		A7E1DE3B2CFC2D83B49686A6 /* WallpaperContextGeneration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperContextGeneration.swift; sourceTree = "<group>"; };
 		A84F5A5EB05B301C9FC8E859 /* WebOfflineBakeService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebOfflineBakeService.swift; sourceTree = "<group>"; };
 		A8F438CAC14E78029789AEFB /* WallpaperTransitionImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperTransitionImageLoader.swift; sourceTree = "<group>"; };
@@ -1023,6 +1044,7 @@
 		B82E0285C3BBC415C5F37E73 /* FrameInterpolationLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameInterpolationLogger.swift; sourceTree = "<group>"; };
 		B8302C156772645BB6D561D7 /* WallpaperExtension-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "WallpaperExtension-Bridging-Header.h"; sourceTree = "<group>"; };
 		B8ABAC235052098531A787A3 /* NetworkError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkError.swift; sourceTree = "<group>"; };
+		B9161D05B48A34D23D8DB26C /* VSThemesPackageExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VSThemesPackageExtractor.swift; sourceTree = "<group>"; };
 		BA8D96EADBCE058B7A28C68A /* CloudSyncWebDAVClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncWebDAVClient.swift; sourceTree = "<group>"; };
 		BAE578A6C10A347B2106E12E /* ImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportService.swift; sourceTree = "<group>"; };
 		BB01EA6E8B1A48E8EB0E3C51 /* CropAdjustOverlayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CropAdjustOverlayController.swift; sourceTree = "<group>"; };
@@ -1039,6 +1061,7 @@
 		C3A785B99BB14AE1B9F4EEDF /* MacOSIconsRateGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacOSIconsRateGate.swift; sourceTree = "<group>"; };
 		C4316F2C0312F0FB5F9322E7 /* ContentService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentService.swift; sourceTree = "<group>"; };
 		C50A2C1E05CEFE851FCCE28B /* WallpaperPrefs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WallpaperPrefs.swift; sourceTree = "<group>"; };
+		C5147430028D9AE651DD1849 /* VSThemesWebFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VSThemesWebFetcher.swift; sourceTree = "<group>"; };
 		C5A6FAAE3D996B466B7354FC /* LiquidGlassDesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassDesignSystem.swift; sourceTree = "<group>"; };
 		C7443AC63532A05488FF1BE4 /* PixivSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixivSettingsTab.swift; sourceTree = "<group>"; };
 		C7E5EA68B40F08C0C4032C1D /* FourKWallpapersParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FourKWallpapersParser.swift; sourceTree = "<group>"; };
@@ -1134,6 +1157,7 @@
 		F6F0547CAC2D1D59D8496AB8 /* GuessYouLikeCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuessYouLikeCardView.swift; sourceTree = "<group>"; };
 		F701973D8C5C2047B04AB921 /* AnimeAPIRuleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimeAPIRuleEngine.swift; sourceTree = "<group>"; };
 		F70AF4E0DC2432552BB950E3 /* ScreenSaverService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenSaverService.swift; sourceTree = "<group>"; };
+		F740CE76BA5648FC333613C0 /* ProgressDownload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgressDownload.swift; sourceTree = "<group>"; };
 		F77E22AE7AF053C03A811E31 /* AuthorMediaSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthorMediaSheet.swift; sourceTree = "<group>"; };
 		F7DFAADB0F65F41C1AA267F3 /* AnimeParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimeParser.swift; sourceTree = "<group>"; };
 		F811DCEB4E7240A71F2AFC97 /* AnimeSearchHeuristics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimeSearchHeuristics.swift; sourceTree = "<group>"; };
@@ -1332,6 +1356,7 @@
 				8F2FD2BD21A777E2E97A6158 /* IconStudioBatchView.swift */,
 				3393EB099B9AC1BBE3B7100C /* IconStudioDockPreviewBar.swift */,
 				DB1DED971B8DCC1CD1162468 /* IconStudioLocalCreatorView.swift */,
+				59955EDEBE94F3161A635F2E /* ImmersionControlBarController.swift */,
 				D94C2D02368D4203B1514CF0 /* ImportProgressView.swift */,
 				12FC41C865F45726FABC4946 /* KonachanTagSearchField.swift */,
 				515A797DB6CCD82CA6AEF42F /* LibraryCards.swift */,
@@ -1429,6 +1454,7 @@
 				D4D3616688B48DEF19D34E25 /* IconStudioApplierService.swift */,
 				D02249C9918B641C5CE0A130 /* IconStudioKeychainStore.swift */,
 				EFEBCA0F8E43537F9835D513 /* IconStudioPersistenceStore.swift */,
+				93A1F5206D44EB70438271BC /* ImmersionModeManager.swift */,
 				BAE578A6C10A347B2106E12E /* ImportService.swift */,
 				25E12659F1FE1871F19A9D9E /* KazumiRuleLoader.swift */,
 				A6A6360B800A996A267E5291 /* KonachanAuthService.swift */,
@@ -1438,6 +1464,7 @@
 				CB3440593DBAC2EBCC8F90E2 /* LibraryCoverMetadata.swift */,
 				6CA001EDF005B2FC12DC4043 /* LibraryFolderStore.swift */,
 				7161F6D026FC623EB6D42B01 /* LiquidGlassClockOverlayManager.swift */,
+				07AE64BD43C1821F58280D69 /* LiveWallpapers4FreeService.swift */,
 				F948918BA6DB2648E3E883A8 /* LocalImageThumbnailCache.swift */,
 				20800427BABE4A3571DDE289 /* LocalizationService.swift */,
 				B156BB8544D7F51007586B33 /* LocalWallpaperApplyService.swift */,
@@ -1462,6 +1489,7 @@
 				133F5000F979ECA2D63D75D9 /* PixivService.swift */,
 				8AC7AB66938ECBF5BAEB6C50 /* PlaybackProgressCache.swift */,
 				DCB5D4A6D1AA43902CF9E13E /* PowerSourceMonitor.swift */,
+				F740CE76BA5648FC333613C0 /* ProgressDownload.swift */,
 				121E8BF87BA7A698AAD0BD97 /* RendererComponentUpdater.swift */,
 				7CF588585C18394E4A84E4F3 /* RuleLoader.swift */,
 				5A2B9FA650F7E9301E7CF0C7 /* RuleRepository.swift */,
@@ -1500,6 +1528,10 @@
 				2D9714C3DBCF062B148341C8 /* VideoToolboxProcessor.swift */,
 				D658BC393B2A381F062DE3F5 /* VideoTranscodeService.swift */,
 				9269D131C8EB8763B1E9471C /* VideoWallpaperManager.swift */,
+				B9161D05B48A34D23D8DB26C /* VSThemesPackageExtractor.swift */,
+				A76735DE8F976A7765EAE9CD /* VSThemesParser.swift */,
+				1AAECB472D6D5CC7973DEF3B /* VSThemesService.swift */,
+				C5147430028D9AE651DD1849 /* VSThemesWebFetcher.swift */,
 				07DC2B3FBA18EFF4D127F256 /* WallpaperApplySupport.swift */,
 				373BB8D18852EC16AE5A85A5 /* WallpaperAutoPauseApplicationIdentity.swift */,
 				92959BF8FBE306E607126F1D /* WallpaperBatteryPauseOwnership.swift */,
@@ -2172,6 +2204,8 @@
 				006554FF4BCD348417530755 /* GlobalWallpaperSyncCoordinator.swift in Sources */,
 				24E3D3F8D01D7129B8BA0C11 /* HTMLParser.swift in Sources */,
 				9CE57CDB223C276E846511FB /* HeroPalette.swift in Sources */,
+				23583ECA31687F8BA249F969 /* ImmersionControlBarController.swift in Sources */,
+				001B114BAED81FA4C7DCC3E3 /* ImmersionModeManager.swift in Sources */,
 				38A711D516ECCB82B8EE2944 /* ImportService.swift in Sources */,
 				00BCC7E245DBF635281D96F0 /* KonachanAuthService.swift in Sources */,
 				F27BD3289E6FE683B96B5F8E /* KonachanModels.swift in Sources */,
@@ -2186,6 +2220,7 @@
 				7ADBABDF7275964097754A5A /* LiquidGlassDesignSystem.swift in Sources */,
 				4C9361204A5D3115434CEB23 /* LiquidGlassMetalRenderer.swift in Sources */,
 				4DC8BD7327E20358FDA3A73A /* LiquidGlassShortcutHUDView.swift in Sources */,
+				440577CFA6DBDC3454921350 /* LiveWallpapers4FreeService.swift in Sources */,
 				4508C38C3DFB92C204A588E1 /* LocalImageThumbnailCache.swift in Sources */,
 				CF6D11CFBEFBBEFF89C29EC2 /* LocalWallpaperApplyService.swift in Sources */,
 				1939DA901AD104852BC653A4 /* LocalWallpaperScanner.swift in Sources */,
@@ -2220,6 +2255,7 @@
 				9441B7B4A583D8FA155A0DC0 /* PlaybackProgressCache.swift in Sources */,
 				BA187752F5438DEB32C7B4DA /* PowerSourceMonitor.swift in Sources */,
 				7BC389A69AE6E064D3C51CA8 /* ProcessLiveness.swift in Sources */,
+				631E8362B16BA4CC409139D7 /* ProgressDownload.swift in Sources */,
 				27E9B842632415511F228F44 /* RendererComponentStore.swift in Sources */,
 				6F6C03B5FAF69F245A0E6D24 /* SceneBakeEligibilityService.swift in Sources */,
 				26022A22ED21FA0682CD256C /* SceneConfigOverrideService.swift in Sources */,
@@ -2243,6 +2279,10 @@
 				9358D7737BCF865E3870903E /* TaskQueueStatusService.swift in Sources */,
 				83A6CC3AC5D9AEA14E0137AD /* ThemeManager.swift in Sources */,
 				9585EEB15623543E67DC1C20 /* UserLibrary.swift in Sources */,
+				4BEB5319C26E1F2E7200245F /* VSThemesPackageExtractor.swift in Sources */,
+				69748CC94A74CD8327BE9326 /* VSThemesParser.swift in Sources */,
+				8D19041DA5B5B077EB0CA487 /* VSThemesService.swift in Sources */,
+				15C5DF4944DB4EACE7EA20F2 /* VSThemesWebFetcher.swift in Sources */,
 				1851D606A5F78E4632D24F9B /* VideoFreezeFrameBudget.swift in Sources */,
 				D8917387112D40F6A88C1AAB /* VideoLoopAnalysisMetalComparator.swift in Sources */,
 				E3E599380CEA00F94D060CB3 /* VideoLoopAnalysisService.swift in Sources */,
@@ -2481,6 +2521,8 @@
 				9CDEB4D6D8D9FBD20B5E84A5 /* IconStudioThumbnailLoader.swift in Sources */,
 				8621D27768176243604FF34C /* IconStudioView.swift in Sources */,
 				43385263837C00421BEB2AD7 /* IconStudioViewModel.swift in Sources */,
+				247937E88818FE8D420B7673 /* ImmersionControlBarController.swift in Sources */,
+				830499159CEA459BAAA651CD /* ImmersionModeManager.swift in Sources */,
 				05E92BFCB32FAA1323074275 /* ImportProgressView.swift in Sources */,
 				882297A396569C8F33FF528C /* ImportService.swift in Sources */,
 				3245726014C5A7F6F90732EA /* KazumiRuleLoader.swift in Sources */,
@@ -2514,6 +2556,7 @@
 				2F8FAC5827D126A92C65B483 /* LiquidGlassNextItemToast.swift in Sources */,
 				06E51987E9583135B9EDBE1F /* LiquidGlassShortcutHUDView.swift in Sources */,
 				7D439B9CC297E0893336CDFE /* LiquidGlassWallpaperCard.swift in Sources */,
+				F1B36216D19C31E12DD1A1AA /* LiveWallpapers4FreeService.swift in Sources */,
 				3D6E71D43DC0797D19DB4383 /* LoadingAnimations.swift in Sources */,
 				4B574EBB8A11BD4851FFD0EA /* LocalImageThumbnailCache.swift in Sources */,
 				A4D2898C85B9EC6DFEA23D7B /* LocalWallpaperApplyService.swift in Sources */,
@@ -2571,6 +2614,7 @@
 				005E654F7F92E4F2E8274624 /* PreviewWindowManager.swift in Sources */,
 				D4E05F5C7852AF98EB7C9B88 /* Print.swift in Sources */,
 				D8318A8E84F85610527172CE /* ProcessLiveness.swift in Sources */,
+				E65081F69F27CA1313DE1D79 /* ProgressDownload.swift in Sources */,
 				E7C2A817C1051684A336603E /* RendererComponentStore.swift in Sources */,
 				D5E49B52F5F4A61CE2A50187 /* RendererComponentUpdateView.swift in Sources */,
 				EF745AA7A51BBB40A5FA7172 /* RendererComponentUpdater.swift in Sources */,
@@ -2621,6 +2665,10 @@
 				4BB3A8E3F4B7B7FBA5CA4EFF /* TopNavigationBar.swift in Sources */,
 				4F4387B071B75FFFD212A6CB /* UpdateChecker.swift in Sources */,
 				CC45C217C242AAC9FCC2AFDF /* UserLibrary.swift in Sources */,
+				F71C34499C4EE1C0BD288F9F /* VSThemesPackageExtractor.swift in Sources */,
+				7C5CF97F338EF89ECABAF3D7 /* VSThemesParser.swift in Sources */,
+				8A6444E9CE9B4932CC071A9C /* VSThemesService.swift in Sources */,
+				1C4EAAAFFE35C2D136B2D16B /* VSThemesWebFetcher.swift in Sources */,
 				F6B314289678D02D78F98D1A /* VideoFreezeFrameBudget.swift in Sources */,
 				E9B5A2CFB8630BDB70B9226E /* VideoLoopAnalysisMetalComparator.swift in Sources */,
 				D5FFB271B5019647DE2B5944 /* VideoLoopAnalysisService.swift in Sources */,
@@ -2737,13 +2785,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				OTHER_LDFLAGS = "$(inherited)";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app;
 				PRODUCT_NAME = WaifuX;
@@ -2828,13 +2876,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuXWallpaperExtension/WaifuXWallpaperExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = WaifuXWallpaperExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.wallpaperextension;
 				PRODUCT_NAME = WaifuXWallpaperExtension;
 				SDKROOT = macosx;
@@ -2848,13 +2896,13 @@
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = WaifuXScreenSaver/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.screensaver;
 				PRODUCT_NAME = WaifuXScreenSaver;
 				SDKROOT = macosx;
@@ -2871,13 +2919,13 @@
 				CODE_SIGN_ENTITLEMENTS = BackgroundAgent/BackgroundAgent.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = BackgroundAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				OTHER_LDFLAGS = "$(inherited) $(SRCROOT)/Resources/zip_data.o $(SRCROOT)/Resources/zip_accessor.o";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.helper;
 				PRODUCT_NAME = WaifuXHelper;
@@ -2893,13 +2941,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuXWallpaperExtension/WaifuXWallpaperExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = WaifuXWallpaperExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.wallpaperextension;
 				PRODUCT_NAME = WaifuXWallpaperExtension;
 				SDKROOT = macosx;
@@ -2974,13 +3022,13 @@
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = WaifuXScreenSaver/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @loader_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.screensaver;
 				PRODUCT_NAME = WaifuXScreenSaver;
 				SDKROOT = macosx;
@@ -2997,13 +3045,13 @@
 				CODE_SIGN_ENTITLEMENTS = BackgroundAgent/BackgroundAgent.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = BackgroundAgent/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				OTHER_LDFLAGS = "$(inherited) $(SRCROOT)/Resources/zip_data.o $(SRCROOT)/Resources/zip_accessor.o";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app.helper;
 				PRODUCT_NAME = WaifuXHelper;
@@ -3020,13 +3068,13 @@
 				CODE_SIGN_ENTITLEMENTS = WaifuX.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 38.0.163;
+				CURRENT_PROJECT_VERSION = 38.0.164;
 				DEVELOPMENT_TEAM = SRHKTRJ83W;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = App/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 14.4;
-				MARKETING_VERSION = 38.0.163;
+				MARKETING_VERSION = 38.0.164;
 				OTHER_LDFLAGS = "$(inherited)";
 				PRODUCT_BUNDLE_IDENTIFIER = com.waifux.app;
 				PRODUCT_NAME = WaifuX;

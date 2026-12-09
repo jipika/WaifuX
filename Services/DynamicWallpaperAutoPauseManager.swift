@@ -317,11 +317,51 @@ final class DynamicWallpaperAutoPauseManager {
         reevaluateCurrentState()
     }
 
+    /// 当前是否处于沉浸模式：豁免所有窗口遮挡/前台/全屏/非活动屏自动暂停。
+    private var isImmersionModeActive = false
+
     /// Scene 交接会 await 真实 GPU 首帧；期间 timer/AX/电源回调仍会进来。
     /// 此时 SIGSTOP 会把首帧生产者停住，再被误报为加载超时。设置出口会同步
     /// reevaluateCurrentState，暂停策略延后到交接结束施加，不丢用户偏好。
     private var canApplyAutomaticPlayback: Bool {
-        !WallpaperEngineXBridge.shared.isSettingWallpaper
+        !WallpaperEngineXBridge.shared.isSettingWallpaper && !isImmersionModeActive
+    }
+
+    /// 沉浸模式切换时的自动暂停豁免与恢复。
+    func setImmersionModeActive(_ active: Bool) {
+        guard isImmersionModeActive != active else { return }
+        isImmersionModeActive = active
+
+        if active {
+            let inactiveToResume = inactiveDisplayPausedScreenIDs.subtracting(inactiveDisplayManuallyPausedScreenIDs)
+            let screensToResume = foregroundPausedScreenIDs
+                .union(fullscreenAutoPausedScreenIDs)
+                .union(windowCoveragePausedScreenIDs)
+                .union(inactiveToResume)
+
+            foregroundPausedScreenIDs.removeAll()
+            fullscreenCoveredScreenIDs.removeAll()
+            fullscreenAutoPausedScreenIDs.removeAll()
+            pendingFullscreenCoveredScreenIDs = nil
+            pendingFullscreenSampleCount = 0
+            windowCoverageCoveredScreenIDs.removeAll()
+            windowCoveragePausedScreenIDs.removeAll()
+            pendingWindowCoverageResumeSinceByScreenID.removeAll()
+            pendingWindowCoverageResumeWorkItem?.cancel()
+            pendingWindowCoverageResumeWorkItem = nil
+            inactiveDisplayPausedScreenIDs.removeAll()
+            inactiveDisplayManuallyPausedScreenIDs.removeAll()
+            fullscreenAutoPausedExternalEngine = false
+
+            if !screensToResume.isEmpty {
+                notifyRotationSchedulerOfTrackingChange()
+                if !batteryPauseRequested {
+                    deferOrResumeScreens(screensToResume)
+                }
+            }
+        } else {
+            reevaluateCurrentState()
+        }
     }
 
     /// 当动态壁纸刚被重新应用或被用户手动恢复时，立刻重新计算自动暂停状态。

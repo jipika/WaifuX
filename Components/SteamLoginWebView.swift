@@ -1,5 +1,7 @@
 import SwiftUI
 import WebKit
+import AppKit
+import CoreImage.CIFilterBuiltins
 
 // MARK: - Steam Login WebView
 /// 基于 WKWebView 的 Steam 登录视图
@@ -592,6 +594,477 @@ struct SteamLoginSheet: View {
         }
         .frame(width: 800, height: 650)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+// MARK: - SteamKit2 服务登录 Sheet（二维码扫码 + 账号密码，供动态探索页壁纸引擎源快捷登录）
+
+/// 复用 `SteamServiceManager` 与设置页同款认证链路：
+/// 打开后默认启动二维码扫码登录，可随时切换到账号密码 + Steam Guard 验证码登录。
+struct SteamServiceLoginSheet: View {
+    private enum LoginMethod {
+        case qr
+        case password
+    }
+
+    var onLoginSuccess: (() -> Void)? = nil
+
+    @ObservedObject private var steamService = SteamServiceManager.shared
+    @ObservedObject private var sourceManager = WorkshopSourceManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var loginMethod: LoginMethod = .qr
+    @State private var steamUsername = ""
+    @State private var steamPassword = ""
+    @State private var steamGuardCode = ""
+    @State private var isSteamPasswordVisible = false
+    @State private var isVerifyingSteamLogin = false
+    @State private var statusMessage: String?
+    @State private var didCompleteLogin = false
+
+    private var isWaitingForSteamGuardCode: Bool {
+        if case .waitingForCode = steamService.loginState {
+            return true
+        }
+        return false
+    }
+
+    private var statusColor: Color {
+        guard let statusMessage else { return .secondary }
+        if statusMessage.contains("成功") || statusMessage.contains("已保存")
+            || statusMessage.localizedCaseInsensitiveContains("sesión iniciada")
+            || statusMessage.localizedCaseInsensitiveContains("verificada") {
+            return .green
+        }
+        if statusMessage.contains("超时") || statusMessage.contains("错误") || statusMessage.contains("失败")
+            || statusMessage.localizedCaseInsensitiveContains("error")
+            || statusMessage.localizedCaseInsensitiveContains("agotado")
+            || statusMessage.localizedCaseInsensitiveContains("incorrect") {
+            return .orange
+        }
+        return .secondary
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 标题栏
+            HStack(spacing: 8) {
+                Image(systemName: "person.badge.key.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.cyan)
+                Text(t("steamServiceAccount"))
+                    .font(.headline)
+                Spacer()
+                Button(action: { dismiss() }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            // 登录主体
+            VStack(alignment: .leading, spacing: 14) {
+                if loginMethod == .qr && !isVerifyingSteamLogin {
+                    qrLoginBody
+                } else {
+                    passwordLoginBody
+                }
+            }
+            .padding(20)
+
+            Divider()
+
+            // 底部说明
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.blue)
+                    .padding(.top, 1)
+                Text(t("扫码登录的二维码在本机生成，凭据不经过第三方。Steam 下载只保存会话令牌到 macOS 钥匙串，密码与 Guard 验证码仅用于当前登录，不会写入本地。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .frame(width: 440)
+        .onAppear {
+            steamService.start()
+            sourceManager.refreshStoredSteamIdentity()
+            if case .available(let username) = sourceManager.steamCredentialState, steamUsername.isEmpty {
+                steamUsername = username
+            }
+            if steamService.isLoggedIn {
+                finishLogin(username: steamService.accountName)
+                return
+            }
+            if loginMethod == .qr {
+                switch steamService.loginState {
+                case .idle, .failed:
+                    statusMessage = nil
+                    SteamServiceManager.shared.loginWithQR()
+                default:
+                    break
+                }
+            }
+        }
+        .onChange(of: steamService.loginState) { _, newState in
+            handleLoginStateChange(newState)
+        }
+        .onChange(of: steamService.isLoggedIn) { _, loggedIn in
+            guard loggedIn, !isVerifyingSteamLogin else { return }
+            finishLogin(username: steamService.accountName)
+        }
+        .onDisappear {
+            guard !didCompleteLogin, !steamService.isLoggedIn else { return }
+            switch steamService.loginState {
+            case .loggingIn, .waitingForQR, .waitingForMobileConfirmation, .waitingForCode:
+                SteamServiceManager.shared.cancelLogin()
+            case .idle, .success, .failed:
+                break
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var qrLoginBody: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch steamService.loginState {
+            case .waitingForQR(let challenge):
+                VStack(spacing: 10) {
+                    Group {
+                        if let image = Self.makeQRCodeImage(for: challenge) {
+                            Image(nsImage: image)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 180, height: 180)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .id(challenge)
+                        } else {
+                            Text(t("二维码生成失败，请点击下方刷新。"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 180, height: 180)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    Text(t("使用 Steam 手机 App 扫描二维码"))
+                        .font(.system(size: 13, weight: .medium))
+                    Text(t("打开 Steam 手机 App 的扫码功能，扫描后按提示确认登录；二维码会自动更新。"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            statusMessage = nil
+                            SteamServiceManager.shared.loginWithQR()
+                        } label: {
+                            Label(t("刷新二维码"), systemImage: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button(t("改用账户密码登录")) {
+                            SteamServiceManager.shared.cancelLogin()
+                            loginMethod = .password
+                            statusMessage = nil
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.link)
+                    }
+                    .padding(.top, 4)
+                }
+
+            case .loggingIn:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    Text(t("正在连接 Steam，请稍候…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(t("改用账户密码登录")) {
+                        SteamServiceManager.shared.cancelLogin()
+                        loginMethod = .password
+                        statusMessage = nil
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.link)
+                }
+                .padding(.vertical, 24)
+
+            case .waitingForMobileConfirmation:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    Text(t("已扫码，请在 Steam 手机 App 上确认登录…"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(t("取消登录")) {
+                        SteamServiceManager.shared.cancelLogin()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 24)
+
+            case .waitingForCode:
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(t("Steam 要求补充验证码，请改用账号密码登录后提交。"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Button(t("改用账户密码登录")) {
+                        SteamServiceManager.shared.cancelLogin()
+                        loginMethod = .password
+                        statusMessage = nil
+                    }
+                    .controlSize(.small)
+                }
+
+            case .success:
+                Label(t("登录成功。"), systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.green)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+
+            case .idle, .failed:
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        statusMessage = nil
+                        SteamServiceManager.shared.loginWithQR()
+                    } label: {
+                        Label(t("使用 Steam 手机 App 扫码登录"), systemImage: "qrcode")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.regular)
+
+                    HStack {
+                        Spacer()
+                        Button(t("改用账户密码登录")) {
+                            loginMethod = .password
+                            statusMessage = nil
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.link)
+                    }
+                }
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(statusColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var passwordLoginBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(t("steamUsernamePlaceholder"), text: $steamUsername)
+                .textFieldStyle(.roundedBorder)
+
+            HStack(spacing: 6) {
+                Group {
+                    if isSteamPasswordVisible {
+                        TextField(t("steamPasswordPlaceholder"), text: $steamPassword)
+                    } else {
+                        SecureField(t("steamPasswordPlaceholder"), text: $steamPassword)
+                    }
+                }
+                .textFieldStyle(.roundedBorder)
+
+                Button {
+                    isSteamPasswordVisible.toggle()
+                } label: {
+                    Image(systemName: isSteamPasswordVisible ? "eye.slash" : "eye")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField(t("steamGuardCodePlaceholder"), text: $steamGuardCode)
+                .textFieldStyle(.roundedBorder)
+
+            Text(t("只有在邮箱验证码或备用令牌场景下才需要填写验证码；大多数情况下可以留空，按提示去 Steam App 里确认即可。"))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 8) {
+                if isVerifyingSteamLogin {
+                    ProgressView()
+                        .scaleEffect(0.8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isWaitingForSteamGuardCode ? t("Steam 正在等待验证码…") : t("正在验证账号并连接 Steam…"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text(isWaitingForSteamGuardCode
+                             ? t("输入收到的 Steam Guard 验证码后提交。")
+                             : t("steamLoginMobileConfirmHint"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                } else if let statusMessage {
+                    Text(statusMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(statusColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+
+                if isVerifyingSteamLogin {
+                    Button(t("cancel")) {
+                        SteamServiceManager.shared.cancelLogin()
+                    }
+                    .controlSize(.small)
+                }
+
+                Button(isWaitingForSteamGuardCode ? t("提交验证码") : t("验证并保存")) {
+                    submitPasswordLogin()
+                }
+                .controlSize(.small)
+                .disabled(
+                    isWaitingForSteamGuardCode
+                    ? steamGuardCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    : steamUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || steamPassword.isEmpty || isVerifyingSteamLogin
+                )
+            }
+
+            if !isVerifyingSteamLogin {
+                HStack {
+                    Spacer()
+                    Button(t("改用二维码扫码登录")) {
+                        loginMethod = .qr
+                        statusMessage = nil
+                        SteamServiceManager.shared.cancelLogin()
+                        SteamServiceManager.shared.loginWithQR()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private func submitPasswordLogin() {
+        if isWaitingForSteamGuardCode {
+            SteamServiceManager.shared.submitGuardCode(steamGuardCode)
+            steamGuardCode = ""
+            statusMessage = t("验证码已提交，正在等待 Steam 验证。")
+            return
+        }
+
+        let username = steamUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !username.isEmpty, !steamPassword.isEmpty else { return }
+        isVerifyingSteamLogin = true
+        statusMessage = nil
+        let password = steamPassword
+        let guardCode = steamGuardCode
+
+        Task {
+            do {
+                try await WorkshopService.shared.verifySteamLogin(
+                    username: username,
+                    password: password,
+                    guardCode: guardCode
+                )
+                await MainActor.run {
+                    isVerifyingSteamLogin = false
+                    steamPassword = ""
+                    steamGuardCode = ""
+                    finishLogin(username: steamService.accountName.isEmpty ? username : steamService.accountName)
+                }
+            } catch let error as WorkshopError {
+                await MainActor.run {
+                    switch error {
+                    case .guardCodeRequired(let msg):
+                        statusMessage = msg
+                    case .timeout:
+                        statusMessage = t("连接 Steam 服务超时，请稍后重试。")
+                    case .loginTimeout:
+                        statusMessage = t("Steam 登录超时，请检查网络或代理设置后重试。")
+                    case .sessionExpired:
+                        statusMessage = t("Steam 会话需要重新登录。")
+                    case .invalidCredentials:
+                        statusMessage = t("账号、密码或验证码不正确，请检查后重试。")
+                    case .steamLoginFailed(let msg):
+                        statusMessage = msg
+                    case .downloadFailed(let msg):
+                        statusMessage = msg
+                    case .executionFailed(let msg):
+                        statusMessage = String(format: t("steam.serviceFailed"), msg)
+                    default:
+                        statusMessage = error.localizedDescription
+                    }
+                    isVerifyingSteamLogin = false
+                }
+            } catch {
+                await MainActor.run {
+                    statusMessage = error.localizedDescription
+                    isVerifyingSteamLogin = false
+                }
+            }
+        }
+    }
+
+    private func handleLoginStateChange(_ state: SteamServiceLoginState) {
+        switch state {
+        case .success:
+            guard !isVerifyingSteamLogin else { return }
+            let username = steamService.accountName
+            guard !username.isEmpty else { return }
+            finishLogin(username: username)
+        case .failed(let message):
+            guard !isVerifyingSteamLogin else { return }
+            statusMessage = message
+        default:
+            break
+        }
+    }
+
+    private func finishLogin(username: String) {
+        guard !didCompleteLogin else { return }
+        didCompleteLogin = true
+        if !username.isEmpty {
+            sourceManager.setSteamIdentity(username: username)
+        }
+        if !steamService.steamID.isEmpty {
+            sourceManager.steamProfileID = steamService.steamID
+        }
+        PersistentDownloadQueueService.shared.resumeWaitingForSteamLogin()
+        onLoginSuccess?()
+        dismiss()
+    }
+
+    private static func makeQRCodeImage(for value: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(value.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)) else {
+            return nil
+        }
+        let representation = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: representation.size)
+        image.addRepresentation(representation)
+        return image
     }
 }
 

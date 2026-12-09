@@ -28,19 +28,41 @@ struct Wallpaper: Identifiable, Codable, Hashable {
     let uploader: Uploader?
     /// Pixiv 作者 ID。Wallhaven 使用 `uploader.username`，而 Pixiv 的作者作品接口必须使用数字用户 ID。
     var pixivAuthorID: String? = nil
+    /// Pixiv 作品类型：0=插画 / 1=漫画 / 2=动图（Ugoira）。旧记录无此字段时解码为 nil。
+    var pixivIllustType: Int? = nil
 
     var fullURL: URL? { URL(string: url) }
     var thumbURL: URL? { Self.normalizedImageURL(from: thumbs.large) }
     var originalThumbURL: URL? { Self.normalizedImageURL(from: thumbs.original) }
     var smallThumbURL: URL? { Self.normalizedImageURL(from: thumbs.small) }
 
-    /// 探索网格封面候选：缩略图失败时继续尝试原图/路径，避免部分源返回 404 后直接空白。
+    /// 探索/推荐网格封面候选：只使用缩略图（仅本地文件或无缩略图时才回退 path/full），避免列表拉取数 MB 原图。
     var gridPreviewURLs: [URL] {
-        Self.deduplicatedURLs([
-            thumbURL,
+        let pathURL = Self.normalizedImageURL(from: path)
+        if id.hasPrefix("local_") || pathURL?.isFileURL == true {
+            return Self.deduplicatedURLs([
+                thumbURL,
+                smallThumbURL,
+                originalThumbURL,
+                pathURL
+            ])
+        }
+        let sourceLower = source?.lowercased()
+        let isPixiv = sourceLower == "pixiv" || id.hasPrefix("pixiv_")
+        if isPixiv || sourceLower == "konachan" || sourceLower == "4kwallpapers" {
+            let thumbsOnly = Self.deduplicatedURLs([thumbURL, smallThumbURL])
+            if !thumbsOnly.isEmpty {
+                return thumbsOnly
+            }
+        } else {
+            let thumbsOnly = Self.deduplicatedURLs([thumbURL, smallThumbURL, originalThumbURL])
+            if !thumbsOnly.isEmpty {
+                return thumbsOnly
+            }
+        }
+        return Self.deduplicatedURLs([
             originalThumbURL,
-            smallThumbURL,
-            Self.normalizedImageURL(from: path),
+            pathURL,
             fullImageURL
         ])
     }
@@ -172,6 +194,9 @@ struct Wallpaper: Identifiable, Codable, Hashable {
     }
 
     var categoryDisplayName: String {
+        if isPixivUgoira {
+            return t("动图")
+        }
         switch category.lowercased() {
         case "general":
             return t("general")
@@ -189,6 +214,18 @@ struct Wallpaper: Identifiable, Codable, Hashable {
     /// Pixiv 漫画（用于卡片点击分流到 MangaDetailSheet）
     var isPixivManga: Bool {
         source == "pixiv" && category.lowercased() == "manga"
+    }
+
+    /// Pixiv 动图（Ugoira，illustType == 2）。旧记录无 `pixivIllustType` 时按历史映射 `category == "anime"` 或 `_ugoira` URL 兜底识别。
+    var isPixivUgoira: Bool {
+        let isPixiv = source?.caseInsensitiveCompare("pixiv") == .orderedSame || id.hasPrefix("pixiv_")
+        guard isPixiv else { return false }
+        if let pixivIllustType {
+            return pixivIllustType == 2
+        }
+        return category.lowercased() == "anime"
+            || path.contains("_ugoira")
+            || thumbs.original.contains("_ugoira")
     }
 
     var purityDisplayName: String {
@@ -272,7 +309,8 @@ struct Wallpaper: Identifiable, Codable, Hashable {
             thumbs: thumbs,
             tags: tags,
             uploader: resolvedUploader,
-            pixivAuthorID: resolvedPixivAuthorID
+            pixivAuthorID: resolvedPixivAuthorID,
+            pixivIllustType: pixivIllustType
         )
     }
 
@@ -299,6 +337,7 @@ struct Wallpaper: Identifiable, Codable, Hashable {
         case createdAt = "created_at"
         case colors, path, thumbs, tags, uploader
         case pixivAuthorID = "pixiv_author_id"
+        case pixivIllustType = "pixiv_illust_type"
     }
 
     struct Thumbs: Codable, Hashable {

@@ -41,9 +41,16 @@ extension MediaDownloadOption {
         let normalizedResolution = resolutionText.uppercased()
 
         if normalizedLabel.contains("8K") || normalizedResolution.contains("7680") {
+            return 5
+        }
+        if normalizedLabel.contains("5K") || normalizedResolution.contains("5120") {
             return 4
         }
         if normalizedLabel.contains("4K") || normalizedResolution.contains("3840") {
+            return 4
+        }
+        if normalizedLabel.contains("2K") || normalizedLabel.contains("ULTRAWIDE")
+            || normalizedResolution.contains("2560") || normalizedResolution.contains("3440") {
             return 3
         }
         if normalizedLabel.contains("HD") || normalizedResolution.contains("1920") {

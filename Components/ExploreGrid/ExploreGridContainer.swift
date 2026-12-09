@@ -157,6 +157,7 @@ struct ExploreGridContainer: NSViewRepresentable {
         }
 
         let newCount = itemCount()
+        let reloadRequested = reloadToken != coordinator.lastReloadToken
 
         // 注意：reloadData / performBatchUpdates 是延迟到下一个 run loop 执行的。
         // lastItemCount 在延迟块实际执行时才更新，确保后续 updateNSView 调用能正确触发 reload。
@@ -166,20 +167,27 @@ struct ExploreGridContainer: NSViewRepresentable {
             coordinator.reloadData()
         } else if newCount != coordinator.lastItemCount {
             let oldCount = coordinator.lastItemCount
+            let isAppendOnly = cellClassForItem == nil
+                && !reloadRequested
+                && coordinator.isAppendOnlyPrefixPreserved(oldCount: oldCount, newCount: newCount)
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload", interval: 2,
-                "[TabTrace] 6.grid reload | reason=count \(oldCount)->\(newCount)")
+                "[TabTrace] 6.grid reload | reason=count \(oldCount)->\(newCount) append=\(isAppendOnly ? 1 : 0)")
 
-            // 混排网格（cellClassForItem != nil，如我的库「文件夹+项目」）禁用增量插入：
-            // 内容整体替换时旧 index 上的 cell 类可能已失效（文件夹 cell ↔ 项目 cell 互换），
-            // 批量插入会保留错误类型的旧 cell，表现为「返回后列表没变 / 卡片丢图」。
-            if cellClassForItem == nil, newCount > oldCount && oldCount > 0 {
+            // 仅在确认前缀未变（真正分页追加）且非混排网格时走增量插入；
+            // 重置/筛选/搜索导致 13→24 增长时前缀已换，必须整表 reloadData，否则前 13 张旧卡片残留不刷新。
+            if isAppendOnly {
                 coordinator.performBatchUpdates(insertedCount: newCount - oldCount, oldCount: oldCount)
             } else {
                 coordinator.reloadData()
             }
         } else if coordinator.reconcileItemOrderIfNeeded() {
             // 已按 ID 顺序差异安排了移动动画或整屏重配，动画结束会顺带重配可见 cell。
-        } else if reloadToken != coordinator.lastReloadToken {
+        } else if coordinator.hasContentFingerprintChanged(count: newCount) {
+            // 同数量整表替换（如 24→24 重置/切分类/切排序）：必须 reloadData 刷新全表内容与布局。
+            AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload", interval: 2,
+                "[TabTrace] 6.grid reload | reason=fingerprint items=\(newCount)")
+            coordinator.reloadData()
+        } else if reloadRequested {
             coordinator.refreshVisibleItems()
         }
 

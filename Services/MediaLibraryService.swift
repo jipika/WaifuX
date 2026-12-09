@@ -232,15 +232,19 @@ final class MediaLibraryService: ObservableObject {
     }
 
     func isDownloaded(_ item: MediaItem) -> Bool {
+        isDownloaded(id: item.id)
+    }
+
+    func isDownloaded(id: String) -> Bool {
         // ⚡ 先通过 Set 快速判断（O(1)），再通过字典索引 O(1) 获取记录
-        guard downloadIDSet.contains(item.id),
-              let record = downloadRecordIndex[item.id] else {
+        guard downloadIDSet.contains(id),
+              let record = downloadRecordIndex[id] else {
             return false
         }
         // 使用缓存检查文件存在性，避免主线程 FileManager.fileExists(atPath:)
         let fileExists = fileCache.fileExists(atPath: record.localFilePath)
         if !fileExists {
-            print("[MediaLibraryService] File not found for downloaded item: \(item.id) at \(record.localFilePath)")
+            print("[MediaLibraryService] File not found for downloaded item: \(id) at \(record.localFilePath)")
             return false
         }
         // Wallsflow 等热链失败会把 HTML 落成 .mp4；存在≠可播放。
@@ -249,17 +253,18 @@ final class MediaLibraryService: ObservableObject {
         let ext = (path as NSString).pathExtension.lowercased()
         let videoExts: Set<String> = ["mp4", "mov", "webm", "m4v", "mkv"]
         if videoExts.contains(ext), Self.localVideoFileLooksUnplayable(atPath: path) {
-            print("[MediaLibraryService] Corrupt/unplayable media treated as not downloaded: \(item.id) at \(path)")
+            print("[MediaLibraryService] Corrupt/unplayable media treated as not downloaded: \(id) at \(path)")
             return false
         }
         return true
     }
 
     /// 轻量检测：HTML 伪装页 / 无 ftyp 的 mp4 等（任意体积，含 ~200KB 热链失败页）。
+    /// 合法短视频（如像素风 Pixiv 动图 MP4）可小于 64KB，不以体积作损坏判据，只验非空与容器文件头。
     private static func localVideoFileLooksUnplayable(atPath path: String) -> Bool {
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        if size < 64_000 { return true }
+        if size <= 0 { return true }
         guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
             return true
         }
@@ -285,8 +290,12 @@ final class MediaLibraryService: ObservableObject {
 
     /// 已下载媒体在磁盘上的文件 URL（存在且可读时）
     func localFileURLIfAvailable(for item: MediaItem) -> URL? {
-        guard downloadIDSet.contains(item.id),
-              let record = downloadRecordIndex[item.id] else {
+        localFileURLIfAvailable(forID: item.id)
+    }
+
+    func localFileURLIfAvailable(forID id: String) -> URL? {
+        guard downloadIDSet.contains(id),
+              let record = downloadRecordIndex[id] else {
             return nil
         }
         let url = URL(fileURLWithPath: record.localFilePath)

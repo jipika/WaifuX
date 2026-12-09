@@ -16,14 +16,18 @@ class WorkshopSourceManager: ObservableObject {
         case motionBG = "motionbg"
         case wallpaperEngine = "wallpaper_engine"
         case dongtai = "dongtai"
+        case liveWallpapers4Free = "livewallpapers4free"
         case wallsflow = "wallsflow"
+        case vsthemes = "vsthemes"
 
         var displayName: String {
             switch self {
             case .motionBG: return "MotionBG"
             case .wallpaperEngine: return t("wallpaperEngine")
             case .dongtai: return t("dongtai")
+            case .liveWallpapers4Free: return t("livewallpapers4free")
             case .wallsflow: return t("wallsflow")
+            case .vsthemes: return t("vsthemes")
             }
         }
 
@@ -32,7 +36,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return t("在线视频壁纸")
             case .wallpaperEngine: return "Steam Workshop"
             case .dongtai: return t("动态桌面视频壁纸")
+            case .liveWallpapers4Free: return t("livewallpapers4free.subtitle")
             case .wallsflow: return t("Live Wallpaper 动态壁纸")
+            case .vsthemes: return t("vsthemes.subtitle")
             }
         }
 
@@ -42,7 +48,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return "play.rectangle.fill"
             case .wallpaperEngine: return "gearshape.fill"
             case .dongtai: return "sparkles.tv.fill"
+            case .liveWallpapers4Free: return "play.square.stack.fill"
             case .wallsflow: return "water.waves"
+            case .vsthemes: return "paintpalette.fill"
             }
         }
 
@@ -52,7 +60,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return true
             case .wallpaperEngine: return true
             case .dongtai: return true
+            case .liveWallpapers4Free: return true
             case .wallsflow: return true
+            case .vsthemes: return true
             }
         }
 
@@ -62,7 +72,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return false          // 站点内容为英文
             case .wallpaperEngine: return true    // Steam Workshop 支持中文
             case .dongtai: return true            // 中文数据源
+            case .liveWallpapers4Free: return false // 站点内容为英文
             case .wallsflow: return false         // 站点内容为英文/俄文
+            case .vsthemes: return false          // 站点内容为英文/俄文
             }
         }
 
@@ -72,7 +84,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return true
             case .wallpaperEngine: return true
             case .dongtai: return true
+            case .liveWallpapers4Free: return true
             case .wallsflow: return true
+            case .vsthemes: return true
             }
         }
 
@@ -82,7 +96,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return false
             case .wallpaperEngine: return false
             case .dongtai: return false
+            case .liveWallpapers4Free: return false
             case .wallsflow: return false
+            case .vsthemes: return false
             }
         }
 
@@ -92,8 +108,23 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return false
             case .wallpaperEngine: return true
             case .dongtai: return false
+            case .liveWallpapers4Free: return false
             case .wallsflow: return false
+            case .vsthemes: return false
             }
+        }
+
+        /// 是否在数据源选择器中展示（Wallsflow 因站方 403 拒绝授权暂时隐藏，保留枚举兼容历史记录）
+        var isVisibleInPicker: Bool {
+            switch self {
+            case .wallsflow: return false
+            default: return true
+            }
+        }
+
+        /// 当前对外可见的数据源列表
+        static var visibleCases: [SourceType] {
+            allCases.filter(\.isVisibleInPicker)
         }
 
         /// 强调色
@@ -102,7 +133,9 @@ class WorkshopSourceManager: ObservableObject {
             case .motionBG: return "cyan"
             case .wallpaperEngine: return "blue"
             case .dongtai: return "pink"
+            case .liveWallpapers4Free: return "teal"
             case .wallsflow: return "purple"
+            case .vsthemes: return "indigo"
             }
         }
     }
@@ -415,7 +448,13 @@ class WorkshopSourceManager: ObservableObject {
     private func restoreState() {
         if let saved = WaifuXPreferences.shared.string(forKey: selectedSourceKey),
            let source = SourceType(rawValue: saved) {
-            activeSource = source
+            if source.isVisibleInPicker {
+                activeSource = source
+            } else {
+                // 历史选中的源已隐藏（如 Wallsflow），自动迁到平替源 LiveWallpapers4Free
+                activeSource = .liveWallpapers4Free
+                WaifuXPreferences.shared.set(activeSource.rawValue, forKey: selectedSourceKey)
+            }
         }
     }
 
@@ -455,10 +494,14 @@ class WorkshopSourceManager: ObservableObject {
 
     /// 切换到下一个数据源
     func switchToNext() {
-        let allSources = SourceType.allCases
-        guard let currentIndex = allSources.firstIndex(of: activeSource) else { return }
-        let nextIndex = (currentIndex + 1) % allSources.count
-        switchTo(allSources[nextIndex])
+        let visibleSources = SourceType.visibleCases
+        guard !visibleSources.isEmpty else { return }
+        guard let currentIndex = visibleSources.firstIndex(of: activeSource) else {
+            switchTo(visibleSources[0])
+            return
+        }
+        let nextIndex = (currentIndex + 1) % visibleSources.count
+        switchTo(visibleSources[nextIndex])
     }
 
     /// 已恢复的 SteamKit2 会话优先；在启动恢复完成前保留本地账号标识，

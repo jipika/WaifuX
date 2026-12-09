@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "collection": {
+    "seq": 247,
+    "fileName": "list247.json",
+    "etag": "\"9e1c5f7f0fd9523fe8637d53f83e4ff2\"",
+    "lastModified": "Thu, 03 Dec 2026 08:18:16 GMT",
+    "contentLength": 2793906,
+    "itemCount": 8104
+  },
+  "exclusive": {
+    "seq": 112,
+    "fileName": "exclusive112.json",
+    "etag": "\"a0f5d3fef95102f71c8f99969f323b70\"",
+    "lastModified": "Fri, 16 Oct 2026 16:58:51 GMT",
+    "contentLength": 264482,
+    "itemCount": 846
+  }
+}

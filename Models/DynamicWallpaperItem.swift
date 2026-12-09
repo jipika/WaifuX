@@ -25,8 +25,12 @@ struct DynamicWallpaperRawItem: Decodable, Hashable {
     /// 文件编号与 `dongtai_current_version` 都不随内容更新变化，只能比对 `Last-Modified` / 体积判断是否出新；
     /// 数组位置 = 上架顺序；老命名的时间戳在数组顺序中有
     /// ≤8 分钟的相邻抖动、无大回退，位置序与时间序基本一致且更权威。
-    /// 运行时由 DynamicWallpaperService.parseAndAppend 填充，不属于 JSON 字段。
+    /// 运行时由 DynamicWallpaperService.decodeListData 填充，不属于 JSON 字段。
     var listIndex: Int = 0
+    /// 所属列表（collection 或 exclusive 各自独立）的总条目数，用于 `.all` 混排计算相对进度。
+    var listTotalCount: Int = 0
+    /// 所属列表来源（collection / exclusive），由加载阶段注入，不属于 JSON 字段。
+    var sourceListType: DynamicWallpaperListType? = nil
 
     enum CodingKeys: String, CodingKey {
         case hasAudio = "has_audio"
@@ -61,6 +65,8 @@ struct DynamicWallpaperRawItem: Decodable, Hashable {
         self.isAtWork = try container.decode(Int.self, forKey: .isAtWork)
         self.isHidden = try container.decodeIfPresent(Int.self, forKey: .isHidden)
         self.listIndex = 0
+        self.listTotalCount = 0
+        self.sourceListType = nil
     }
 }
 
@@ -163,7 +169,7 @@ struct DynamicWallpaperSearchParams {
     var query: String = ""
     var listType: DynamicWallpaperListType = .all
     var categories: Set<DynamicWallpaperCategory> = []
-    var sortBy: DynamicWallpaperSortOption = .popular
+    var sortBy: DynamicWallpaperSortOption = .newest
     var page: Int = 1
     var pageSize: Int = 20
     var hasAudio: Bool? = nil
@@ -173,8 +179,8 @@ struct DynamicWallpaperSearchParams {
 // MARK: - 排序选项
 
 enum DynamicWallpaperSortOption: String, CaseIterable, Identifiable, SortOptionProtocol {
-    case popular = "popular"
     case newest = "newest"
+    case popular = "popular"
     case audio = "audio"
     case fourK = "fourK"
 
@@ -200,6 +206,19 @@ extension DynamicWallpaperRawItem {
     /// 但官方 10 月起改用英文蛇形命名（alpine_hut_bench.mp4），无时间戳可抠，旧实现对新条目失效。
     var newestSortIndex: Int { listIndex }
 
+    /// 列表内相对进度（0.0 ~ 1.0，1.0 = 本列表最新上架）。
+    /// 用于 `.all` 混排时按比例交错 collection 与 exclusive，避免较短的 exclusive 被原始索引量级压到底部；
+    /// 在单一列表内与 `listIndex` 严格同序。
+    var newestRelativeProgress: Double {
+        guard listTotalCount > 1 else { return 1.0 }
+        return Double(listIndex) / Double(listTotalCount - 1)
+    }
+
+    /// 归一化布尔标记（兼容源数据中的非 0/1 脏值，例如 `is_four_k = 4`）
+    var isPopularFlag: Bool { isPopular > 0 }
+    var hasAudioFlag: Bool { hasAudio > 0 }
+    var isFourKFlag: Bool { isFourK > 0 }
+
     /// 基于 videoName 的稳定唯一标识（不依赖排序位置）
     var stableItemID: String {
         if videoName.contains("_") && !videoName.hasPrefix("168") {
@@ -211,9 +230,26 @@ extension DynamicWallpaperRawItem {
         }
     }
 
-    /// 判断是 Collection 还是 Exclusive
+    /// 判断是 Collection 还是 Exclusive。
+    /// 优先采用加载阶段注入的来源列表标记，其次根据路径目录区分（CollectionVideos vs ExclusiveVideos），
+    /// 最后再回退文件名规则，避免 2026-10 起无下划线英文名 Collection 条目误归入 Exclusive。
     var detectedListType: String {
-        videoName.contains("_") && !videoName.hasPrefix("168") ? "collection" : "exclusive"
+        if let sourceListType {
+            switch sourceListType {
+            case .collection: return "collection"
+            case .exclusive: return "exclusive"
+            case .all: break
+            }
+        }
+        if videoPathHangzhou.localizedCaseInsensitiveContains("ExclusiveVideos")
+            || videoPathHongkong.localizedCaseInsensitiveContains("ExclusiveVideos") {
+            return "exclusive"
+        }
+        if videoPathHangzhou.localizedCaseInsensitiveContains("CollectionVideos")
+            || videoPathHongkong.localizedCaseInsensitiveContains("CollectionVideos") {
+            return "collection"
+        }
+        return videoName.contains("_") && !videoName.hasPrefix("168") ? "collection" : "exclusive"
     }
 
     /// OSS/CDN 基础 URL
@@ -256,18 +292,22 @@ extension DynamicWallpaperRawItem {
     func toMediaItem(index: Int) -> MediaItem {
         let slug = "dongtai_\(stableItemID)"
 
-        // 标签：合并英文和中文标签
+        // 标签：合并英文和中文标签（过滤空串，避免空 china_tag 产生空标题）
         var tags: [String] = []
-        let engTags = engTag.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        let chinaTags = chinaTag.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        tags.append(contentsOf: engTags.filter { !$0.isEmpty })
-        tags.append(contentsOf: chinaTags.filter { !$0.isEmpty })
+        let engTags = engTag.components(separatedBy: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let chinaTags = chinaTag.components(separatedBy: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        tags.append(contentsOf: engTags)
+        tags.append(contentsOf: chinaTags)
 
-        // 标题：优先使用中文标签第一个，否则用英文标签第一个
+        // 标题：优先使用中文标签第一个，否则用英文标签第一个，最后兜底文件名
         let title = chinaTags.first ?? engTags.first ?? videoName
 
-        // 分辨率：默认推断
-        let resolutionLabel = isFourK == 1 ? "4K" : "HD"
+        // 分辨率：兼容非 0/1 脏值（如 is_four_k = 4）
+        let resolutionLabel = isFourKFlag ? "4K" : "HD"
 
         let durationSeconds: Double? = nil // 可根据视频元数据获取
 
@@ -292,7 +332,7 @@ extension DynamicWallpaperRawItem {
             previewVideoFallbackURL: remotePreviewVideoURL == nil ? nil : remoteVideoURL,
             posterURL: remoteThumbnailURL,
             tags: tags,
-            exactResolution: isFourK == 1 ? "3840x2160" : "1920x1080",
+            exactResolution: isFourKFlag ? "3840x2160" : "1920x1080",
             durationSeconds: durationSeconds,
             downloadOptions: [downloadOption],
             sourceName: t("dongtai"),
@@ -300,7 +340,7 @@ extension DynamicWallpaperRawItem {
             subscriptionCount: nil,
             favoriteCount: nil,
             viewCount: nil,
-            ratingScore: isPopular == 1 ? 4.0 : nil,
+            ratingScore: isPopularFlag ? 4.0 : nil,
             authorName: nil,
             authorSteamID: nil,
             authorAvatarURL: nil,
@@ -355,8 +395,8 @@ enum DynamicWallpaperPosterRoute {
 // MARK: - 排序函数
 
 extension DynamicWallpaperRawItem {
-    /// 用于排序的比较权重
-    var sortPopularity: Int { isPopular }
-    var sortAudio: Int { hasAudio }
-    var sortFourK: Int { isFourK }
+    /// 用于排序的归一化比较权重（0 或 1，防止非二值脏数据异常置顶）
+    var sortPopularity: Int { isPopularFlag ? 1 : 0 }
+    var sortAudio: Int { hasAudioFlag ? 1 : 0 }
+    var sortFourK: Int { isFourKFlag ? 1 : 0 }
 }

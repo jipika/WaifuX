@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 // MARK: - Pixiv 壁纸数据源服务
 ///
@@ -20,9 +21,22 @@ actor PixivService {
     /// 基础 URL
     private let baseURL = "https://www.pixiv.net"
 
+    /// 开源 Pixiv 客户端（pixiv-viewer / HibiAPI）常用的 Pixiv App API 公共代理实例（按顺序自动故障切换）。
+    /// 用于未登录时的 R-18 榜单/搜索，以及 Pixiv Web 匿名访问 R-18 分镜（/pages 404）/动图元数据时的兜底。
+    private let hibiAPIBases: [String] = [
+        "https://hibiapi.getloli.com/api/pixiv",
+        "https://api.cocomi.eu.org/api/pixiv"
+    ]
+    private var preferredHibiAPIIndex: Int = 0
+
     /// 请求限速：两次请求之间至少间隔的时间（对齐 KonachanService 模式）
     private let minimumRequestInterval: TimeInterval = 0.5
     private var lastRequestTime: Date = .distantPast
+
+    /// Ugoira 详情页预览帧序列内存缓存（LRU 上限 3 条，避免反复下载同一动图 ZIP）
+    private var ugoiraPreviewCache: [String: PixivUgoiraPreviewSequence] = [:]
+    private var ugoiraPreviewCacheOrder: [String] = []
+    private let maxUgoiraPreviewCacheCount = 3
 
     // MARK: - 公开 API
 
@@ -37,8 +51,20 @@ actor PixivService {
         mode: String = "daily",
         page: Int = 1,
         date: String? = nil,
-        content: String? = "illust"
+        content: String? = "illust",
+        preferAppProxy: Bool = false,
+        hideAI: Bool = false
     ) async throws -> WallpaperSearchResponse {
+        if preferAppProxy {
+            return try await hibiRanking(
+                webMode: mode,
+                page: page,
+                date: date,
+                content: content,
+                hideAI: hideAI
+            )
+        }
+
         guard var components = URLComponents(string: baseURL) else {
             throw NetworkError.invalidResponse
         }
@@ -62,7 +88,7 @@ actor PixivService {
 
         print("📊 [PixivService] ========== Ranking Request ==========")
         print("📊 [PixivService] URL: \(url.absoluteString)")
-        print("📊 [PixivService] Mode: \(mode), Page: \(page), Content: \(content)")
+        print("📊 [PixivService] Mode: \(mode), Page: \(page), Content: \(String(describing: content))")
         await enforceRateLimit()
 
         let response: PixivRankingResponse
@@ -74,10 +100,16 @@ actor PixivService {
             )
             print("✅ [PixivService] Success: \(response.contents.count) items, rankTotal=\(response.rankTotal)")
         } catch {
-            // Pixiv 对 R18 排行榜在未登录时返回 403：明确转译为"需要登录"，便于 UI 引导用户
-            if case NetworkError.httpError(403) = error, mode.lowercased().contains("r18") {
-                print("⚠️ [PixivService] R18 排行榜 403：需要登录 Pixiv 账号")
-                throw NetworkError.loginRequired(message: LocalizationService.shared.t("Pixiv R18 排行榜需要登录后才能查看，请先在设置中登录 Pixiv 账号"))
+            // R18 排行榜直连 403/404（未登录或账号未开启 R-18 显示）时，自动回退到 HibiAPI App API 代理
+            if mode.lowercased().contains("r18") {
+                print("⚠️ [PixivService] R18 排行榜直连失败（\(error.localizedDescription)），回退到 HibiAPI 代理")
+                return try await hibiRanking(
+                    webMode: mode,
+                    page: page,
+                    date: date,
+                    content: content,
+                    hideAI: hideAI
+                )
             }
             print("❌ [PixivService] Error fetching ranking: \(error)")
             throw error
@@ -86,7 +118,7 @@ actor PixivService {
         let wallpapers = response.contents.map { $0.toWallpaper() }
         let hasMore = response.next != nil
         let total = response.rankTotal
-        let lastPage = hasMore ? (total / response.contents.count + 1) : page
+        let lastPage = hasMore ? (response.contents.isEmpty ? page : (total / response.contents.count + 1)) : page
 
         let meta = WallpaperSearchResponse.Meta(
             query: nil,
@@ -119,8 +151,20 @@ actor PixivService {
         sort: String = "date_d",
         mode: String = "all",
         workType: PixivWorkType = .all,
-        aiType: Int? = nil
+        aiType: Int? = nil,
+        preferAppProxy: Bool = false
     ) async throws -> (WallpaperSearchResponse, relatedTags: [String]) {
+        if preferAppProxy {
+            return try await hibiSearch(
+                word: word,
+                page: page,
+                sort: sort,
+                mode: mode,
+                workType: workType,
+                aiType: aiType
+            )
+        }
+
         // Pixiv Web 搜索 API 没有 ugoira 端点（/ajax/search/ugoira/{word} 404），
         // 且 /ajax/search/artworks/{word} 返回数据中不含 illustType==2 的 ugoira 作品。
         // 因此在搜索模式下遇到 ugoira 直接返回空结果，引导用户改用排行榜的 ugoira 分类。
@@ -164,6 +208,7 @@ actor PixivService {
         if let aiType = aiType, aiType == 1 {
             queryItems.append(URLQueryItem(name: "ai_type", value: "1"))
         }
+        components.queryItems = queryItems
 
         guard let url = components.url else {
             throw NetworkError.invalidResponse
@@ -254,17 +299,24 @@ actor PixivService {
 
         await enforceRateLimit()
 
-        let response = try await networkService.fetch(
-            PixivIllustDetailResponse.self,
-            from: url,
-            headers: defaultHeaders
-        )
+        do {
+            let response = try await networkService.fetch(
+                PixivIllustDetailResponse.self,
+                from: url,
+                headers: defaultHeaders
+            )
 
-        guard !response.error else {
-            throw NetworkError.invalidResponse
+            guard !response.error else {
+                throw NetworkError.invalidResponse
+            }
+
+            return response.body
+        } catch {
+            if let fallback = try? await hibiIllust(id: id) {
+                return fallback.toIllustDetailBody()
+            }
+            throw error
         }
-
-        return response.body
     }
 
     /// 漫画分镜页列表（多页漫画专用）
@@ -277,17 +329,28 @@ actor PixivService {
 
         await enforceRateLimit()
 
-        let response = try await networkService.fetch(
-            PixivMangaPagesResponse.self,
-            from: url,
-            headers: defaultHeaders
-        )
+        do {
+            let response = try await networkService.fetch(
+                PixivMangaPagesResponse.self,
+                from: url,
+                headers: defaultHeaders
+            )
 
-        guard !response.error else {
-            throw NetworkError.invalidResponse
+            guard !response.error, !response.body.isEmpty else {
+                throw NetworkError.invalidResponse
+            }
+
+            return response.body
+        } catch {
+            // 未登录访问 R-18 作品的 /ajax/illust/{id}/pages 会返回 404，回退 HibiAPI 的 meta_pages
+            if let fallback = try? await hibiIllust(id: id) {
+                let pages = fallback.toMangaPages()
+                if !pages.isEmpty {
+                    return pages
+                }
+            }
+            throw error
         }
-
-        return response.body
     }
 
     /// 漫画系列章节列表
@@ -411,8 +474,113 @@ actor PixivService {
 
         return try await networkService.fetchData(
             from: imageURL,
-            headers: ["Referer": "https://www.pixiv.net/"]
+            headers: [
+                "Referer": "https://www.pixiv.net/",
+                "User-Agent": defaultHeaders["User-Agent"] ?? "Mozilla/5.0"
+            ]
         )
+    }
+
+    /// 解析 Pixiv 作品的权威原图 / 高清预览 URL。
+    /// 优先级：
+    /// 1. 已知 URL 中已确认的 `i.pximg.net/img-original/...`（零额外请求）
+    /// 2. `/ajax/illust/{id}/pages` 首帧（轻量，且匿名访问 `sl >= 4` 作品时仍返回真实 `urls.original`）
+    /// 3. `/ajax/illust/{id}` 的 `urls.original` / `urls.regular`（兜底）
+    func resolveImageURLs(
+        id: String,
+        knownURLs: [String] = []
+    ) async -> (original: String?, regular: String?) {
+        let confirmedOriginal = knownURLs.first(where: Self.isConfirmedOriginalURL)
+        let confirmedRegular = knownURLs.first(where: {
+            $0.hasPrefix("https://") && !Self.isLowResThumbnailURL($0) && !Self.isConfirmedOriginalURL($0)
+        })
+        if let confirmedOriginal {
+            return (confirmedOriginal, confirmedRegular ?? confirmedOriginal)
+        }
+
+        var regularCandidate = confirmedRegular
+        if let pages = try? await mangaPages(id: id), let first = pages.first {
+            let pageOriginal = Self.validHTTPSURL(first.urls.original)
+            let pageRegular = Self.validHTTPSURL(first.urls.regular)
+            if let pageOriginal {
+                return (pageOriginal, pageRegular ?? regularCandidate ?? pageOriginal)
+            }
+            if let pageRegular {
+                regularCandidate = pageRegular
+            }
+        }
+
+        if let detail = try? await illustDetail(id: id) {
+            let detailOriginal = Self.validHTTPSURL(detail.urls.original)
+            let detailRegular = Self.validHTTPSURL(detail.urls.regular)
+            if let detailOriginal {
+                return (detailOriginal, detailRegular ?? regularCandidate ?? detailOriginal)
+            }
+            if let detailRegular {
+                regularCandidate = detailRegular
+            }
+        }
+
+        return (nil, regularCandidate)
+    }
+
+    /// 下载 Pixiv 作品原图，绝不把缩略图静默伪装成原图落盘。
+    /// - 解析与下载两步严格分离：一旦确认原图 URL，原图下载失败会直接向上抛错供队列重试或提示，
+    ///   不会退回下载 `c/240x480` / `c/480x960` / `c/250x250` 缩略图。
+    /// - 当 `/pages` 与 `illustDetail` 均未给出原图 URL（如 API 临时不可达）时，
+    ///   尝试从已知缩略图推导 `img-original` 候选（`.jpg` / `.png`）并验证下载。
+    func downloadOriginalImage(
+        id: String,
+        knownURLs: [String] = [],
+        fallbackThumbURL: String? = nil
+    ) async throws -> (data: Data, resolvedURL: String) {
+        let resolved = await resolveImageURLs(id: id, knownURLs: knownURLs)
+        if let originalURL = resolved.original {
+            let data = try await downloadImage(url: originalURL)
+            return (data, originalURL)
+        }
+
+        var candidateSeeds = knownURLs
+        if let regular = resolved.regular {
+            candidateSeeds.insert(regular, at: 0)
+        }
+        if let fallbackThumbURL, !fallbackThumbURL.isEmpty {
+            candidateSeeds.append(fallbackThumbURL)
+        }
+
+        var candidates: [String] = []
+        var seen: Set<String> = []
+        for seed in candidateSeeds {
+            for candidate in Self.originalImageCandidates(from: seed) where seen.insert(candidate).inserted {
+                candidates.append(candidate)
+            }
+        }
+
+        var lastError: Error?
+        for candidate in candidates {
+            do {
+                let data = try await downloadImage(url: candidate)
+                return (data, candidate)
+            } catch NetworkError.httpError(404) {
+                lastError = NetworkError.httpError(404)
+                continue
+            } catch {
+                throw error
+            }
+        }
+
+        // 仅当接口明确给出了非缩略图的 master1200 regular，且所有原图推导均 404 时才退回 regular，
+        // 绝不静默退回 c/240x480、c/480x960、c/250x250 等低清缩略图。
+        if let regular = resolved.regular, !Self.isLowResThumbnailURL(regular) {
+            AppLogger.warn(.wallpaper, "Pixiv 原图链接不可用，降级为 master1200 预览图", metadata: [
+                "id": id,
+                "url": regular
+            ])
+            let data = try await downloadImage(url: regular)
+            return (data, regular)
+        }
+
+        throw lastError ?? NetworkError.invalidResponse
     }
 
     // MARK: - 便捷方法
@@ -450,35 +618,94 @@ actor PixivService {
         return try await fetchWeekly(limit: limit)
     }
 
-    /// 首页 hero 高清解析：排行接口只给 c/240x480 小图，hero 整幅拉伸会糊。
-    /// 对候选并发取 master1200 档 URL：优先 /ajax/illust/{id}/pages 首帧 regular（真实 URL），
-    /// 接口失败时从缩略图 URL 推导兜底；两路都失败的项不进入结果，调用方保留小图现状。
-    func homeHighResURLs(for items: [Wallpaper]) async -> [String: String] {
-        await withTaskGroup(of: (String, String)?.self) { group in
-            for item in items {
-                guard item.source == "pixiv", item.id.hasPrefix("pixiv_") else { continue }
-                let illustID = String(item.id.dropFirst("pixiv_".count))
-                let fallback = Self.masterPreviewURL(from: item.path)
-                group.addTask {
-                    if let pages = try? await self.mangaPages(id: illustID),
-                       let regular = pages.first?.urls.regular,
-                       regular.hasPrefix("https://") {
-                        return (item.id, regular)
-                    }
-                    if let fallback {
-                        return (item.id, fallback)
-                    }
-                    return nil
-                }
-            }
-            var result: [String: String] = [:]
-            for await pair in group {
-                if let (id, url) = pair {
-                    result[id] = url
-                }
-            }
-            return result
+    /// 首页 hero 原图解析（单条）：优先解析真实 `img-original` 原图 URL，失败时退回 `regular`（master1200）。
+    /// 供 ViewModel 按轮播展示顺序逐张落地，避免第 1 张要等完 8 张接口才变清晰。
+    func resolveHomeHeroURLs(for item: Wallpaper) async -> (original: String?, regular: String?) {
+        guard item.source == "pixiv" || item.id.hasPrefix("pixiv_") else {
+            return (nil, nil)
         }
+        let illustID = item.id.hasPrefix("pixiv_")
+            ? String(item.id.dropFirst("pixiv_".count))
+            : item.id
+        guard !illustID.isEmpty else {
+            return (nil, nil)
+        }
+        let known = [item.thumbs.original, item.path, item.thumbs.large].filter { !$0.isEmpty }
+        let resolved = await resolveImageURLs(id: illustID, knownURLs: known)
+        let regularFallback = resolved.regular ?? Self.masterPreviewURL(from: item.path)
+        return (resolved.original, regularFallback)
+    }
+
+    /// 首页 hero 高清解析：排行接口只给 c/480x960 小图，hero 整幅拉伸会糊。
+    /// 对候选解析真实原图 URL（优先 `/ajax/illust/{id}/pages` 首帧 `original`，回退 `regular` / master1200 推导）。
+    func homeHighResURLs(for items: [Wallpaper]) async -> [String: String] {
+        var result: [String: String] = [:]
+        for item in items {
+            if Task.isCancelled { break }
+            let resolved = await resolveHomeHeroURLs(for: item)
+            if let best = resolved.original ?? resolved.regular {
+                result[item.id] = best
+            }
+        }
+        return result
+    }
+
+    /// 判断是否为 Pixiv 确认的原图直链（`i.pximg.net/img-original/...`，无 `/c/` 缩放裁切）。
+    static func isConfirmedOriginalURL(_ urlString: String) -> Bool {
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "i.pximg.net" else { return false }
+        return url.path.hasPrefix("/img-original/")
+    }
+
+    /// 判断是否为带 `/c/<size>/` 尺寸裁切前缀的 Pixiv 缩略图 URL。
+    static func isLowResThumbnailURL(_ urlString: String) -> Bool {
+        guard let url = URL(string: urlString),
+              url.host?.lowercased() == "i.pximg.net" else { return false }
+        return url.path.hasPrefix("/c/")
+    }
+
+    /// 从 Pixiv 缩略图或 master1200 URL 推导可能的 `img-original` 原图候选（`.jpg` / `.png`）。
+    /// 仅作为 `/pages` 与 `illustDetail` 均不可用时的原图兜底，不返回任何 `/c/` 缩略图。
+    static func originalImageCandidates(from urlString: String) -> [String] {
+        if isConfirmedOriginalURL(urlString) {
+            return [urlString]
+        }
+        guard let url = URL(string: urlString),
+              url.host?.lowercased() == "i.pximg.net" else { return [] }
+        var path = url.path
+        if path.hasPrefix("/c/") {
+            let rest = path.dropFirst(3)
+            guard let slash = rest.firstIndex(of: "/") else { return [] }
+            path = String(rest[slash...])
+        }
+        path = path.replacingOccurrences(of: "/custom-thumb/", with: "/img-master/")
+        guard path.hasPrefix("/img-master/") else { return [] }
+
+        let origPath = "/img-original/" + path.dropFirst("/img-master/".count)
+        let nsPath = origPath as NSString
+        let dir = nsPath.deletingLastPathComponent
+        let baseName = (nsPath.lastPathComponent as NSString).deletingPathExtension
+        let stem = baseName
+            .replacingOccurrences(of: "_custom1200", with: "")
+            .replacingOccurrences(of: "_square1200", with: "")
+            .replacingOccurrences(of: "_master1200", with: "")
+        guard !stem.isEmpty else { return [] }
+
+        // 标准插画/漫画页：`<illustID>_p<N>`；动图首帧缩略图无 `_p<N>`，原图为 `<illustID>_ugoira0`
+        if stem.range(of: #"_p\d+$"#, options: .regularExpression) != nil {
+            return [
+                "https://i.pximg.net\(dir)/\(stem).jpg",
+                "https://i.pximg.net\(dir)/\(stem).png"
+            ]
+        }
+        if stem.allSatisfy(\.isNumber) {
+            return [
+                "https://i.pximg.net\(dir)/\(stem)_ugoira0.jpg",
+                "https://i.pximg.net\(dir)/\(stem)_ugoira0.png"
+            ]
+        }
+        return []
     }
 
     /// 从 Pixiv 缩略图 URL 推导 master1200 预览 URL。
@@ -502,12 +729,19 @@ actor PixivService {
         let nsPath = path as NSString
         let dir = nsPath.deletingLastPathComponent
         let ext = nsPath.pathExtension
-        let stem = nsPath.lastPathComponent
+        let baseName = (nsPath.lastPathComponent as NSString).deletingPathExtension
+        let stem = baseName
             .replacingOccurrences(of: "_custom1200", with: "")
             .replacingOccurrences(of: "_square1200", with: "")
             .replacingOccurrences(of: "_master1200", with: "")
         let file = ext.isEmpty ? stem + "_master1200" : "\(stem)_master1200.\(ext)"
         return "https://i.pximg.net\(dir)/\(file)"
+    }
+
+    private static func validHTTPSURL(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("https://") else { return nil }
+        return trimmed
     }
 
     /// 获取热门标签（从日榜前 50 名中提取高频标签）
@@ -536,6 +770,399 @@ actor PixivService {
             .map { PixivHotTag(name: $0.key, count: $0.value) }
         
         return Array(sortedTags)
+    }
+
+    // MARK: - Pixiv Ugoira（动图）
+
+    /// 获取 Ugoira 元数据（ZIP 帧包地址与每帧延迟时间表）
+    func ugoiraMeta(id: String) async throws -> PixivUgoiraMetaBody {
+        guard let url = URL(string: "\(baseURL)/ajax/illust/\(id)/ugoira_meta") else {
+            throw NetworkError.invalidResponse
+        }
+
+        await enforceRateLimit()
+        do {
+            let response = try await networkService.fetch(
+                PixivUgoiraMetaResponse.self,
+                from: url,
+                headers: defaultHeaders
+            )
+            guard !response.error, !response.body.frames.isEmpty else {
+                throw PixivUgoiraError.invalidMeta
+            }
+            return response.body
+        } catch {
+            if let fallback = try? await hibiUgoiraMeta(id: id) {
+                return fallback
+            }
+            throw error
+        }
+    }
+
+    /// 加载详情页 Ugoira 预览帧序列（优先 600px `src` ZIP，带 3 条 LRU 内存缓存）
+    func loadUgoiraPreview(id: String, maxPixelEdge: Int = 1200) async throws -> PixivUgoiraPreviewSequence {
+        if let cached = ugoiraPreviewCache[id] {
+            if let idx = ugoiraPreviewCacheOrder.firstIndex(of: id) {
+                ugoiraPreviewCacheOrder.remove(at: idx)
+            }
+            ugoiraPreviewCacheOrder.append(id)
+            return cached
+        }
+
+        let meta = try await ugoiraMeta(id: id)
+        try Task.checkCancellation()
+
+        let zipURL = Self.validHTTPSURL(meta.src) ?? Self.validHTTPSURL(meta.originalSrc)
+        guard let zipURL else {
+            throw PixivUgoiraError.invalidMeta
+        }
+
+        let zipData = try await downloadImage(url: zipURL)
+        try Task.checkCancellation()
+
+        let sequence = try await Task.detached(priority: .userInitiated) {
+            try PixivUgoiraPacker.buildPreviewSequence(
+                illustID: id,
+                zipData: zipData,
+                frames: meta.frames,
+                maxPixelEdge: maxPixelEdge
+            )
+        }.value
+
+        try Task.checkCancellation()
+        storeUgoiraPreviewInCache(sequence)
+        return sequence
+    }
+
+    /// 清空 Ugoira 预览帧内存缓存（内存压力时调用）
+    func clearUgoiraPreviewCache() {
+        ugoiraPreviewCache.removeAll()
+        ugoiraPreviewCacheOrder.removeAll()
+    }
+
+    /// 下载原画 Ugoira ZIP 并用内置 ffmpeg 按每帧 delay 合成高画质循环 MP4。
+    func downloadUgoiraMP4(
+        id: String,
+        outputURL: URL,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> PixivUgoiraMP4Result {
+        progress?(0.05)
+        let meta = try await ugoiraMeta(id: id)
+        try Task.checkCancellation()
+        progress?(0.15)
+
+        let primaryZipURL = Self.validHTTPSURL(meta.originalSrc) ?? Self.validHTTPSURL(meta.src)
+        guard let primaryZipURL else {
+            throw PixivUgoiraError.invalidMeta
+        }
+
+        let zipData: Data
+        do {
+            zipData = try await downloadImage(url: primaryZipURL)
+        } catch {
+            if let fallbackZipURL = Self.validHTTPSURL(meta.src), fallbackZipURL != primaryZipURL {
+                zipData = try await downloadImage(url: fallbackZipURL)
+            } else {
+                throw error
+            }
+        }
+        try Task.checkCancellation()
+        progress?(0.55)
+
+        let totalDuration = meta.frames.reduce(0.0) { $0 + $1.delaySeconds }
+
+        let result = try await Task.detached(priority: .userInitiated) {
+            try PixivUgoiraPacker.synthesizeMP4(
+                illustID: id,
+                zipData: zipData,
+                frames: meta.frames,
+                outputURL: outputURL,
+                progress: progress
+            )
+        }.value
+
+        try Task.checkCancellation()
+        progress?(0.96)
+
+        return PixivUgoiraMP4Result(
+            fileURL: outputURL,
+            durationSeconds: totalDuration,
+            width: result.width,
+            height: result.height,
+            fileSize: result.fileSize
+        )
+    }
+
+    private func storeUgoiraPreviewInCache(_ sequence: PixivUgoiraPreviewSequence) {
+        let key = sequence.illustID
+        ugoiraPreviewCache[key] = sequence
+        ugoiraPreviewCacheOrder.removeAll { $0 == key }
+        ugoiraPreviewCacheOrder.append(key)
+        while ugoiraPreviewCacheOrder.count > maxUgoiraPreviewCacheCount {
+            let evicted = ugoiraPreviewCacheOrder.removeFirst()
+            ugoiraPreviewCache.removeValue(forKey: evicted)
+        }
+    }
+
+    // MARK: - HibiAPI / Pixiv App API 代理（参考 pixiv-viewer 开源架构）
+
+    /// 将 Pixiv Web 排行模式 + 作品类型映射为 Pixiv App API（HibiAPI）的 mode 参数
+    static func hibiRankingMode(from webMode: String, content: String?) -> String {
+        let lower = webMode.lowercased()
+        let isManga = content == "manga"
+        switch lower {
+        case "daily_r18", "day_r18":
+            return isManga ? "day_r18_manga" : "day_r18"
+        case "weekly_r18", "week_r18":
+            return isManga ? "week_r18_manga" : "week_r18"
+        case "male_r18", "day_male_r18":
+            return "day_male_r18"
+        case "female_r18", "day_female_r18":
+            return "day_female_r18"
+        case "r18g", "week_r18g":
+            return "week_r18g"
+        case "daily", "day":
+            return isManga ? "day_manga" : "day"
+        case "weekly", "week":
+            return isManga ? "week_manga" : "week"
+        case "monthly", "month":
+            return isManga ? "month_manga" : "month"
+        case "rookie", "week_rookie":
+            return isManga ? "week_rookie_manga" : "week_rookie"
+        case "original", "week_original":
+            return "week_original"
+        case "male", "day_male":
+            return "day_male"
+        case "female", "day_female":
+            return "day_female"
+        default:
+            return lower.contains("r18") ? "day_r18" : "day"
+        }
+    }
+
+    private func hibiRanking(
+        webMode: String,
+        page: Int,
+        date: String?,
+        content: String?,
+        hideAI: Bool
+    ) async throws -> WallpaperSearchResponse {
+        let appMode = Self.hibiRankingMode(from: webMode, content: content)
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "mode", value: appMode),
+            URLQueryItem(name: "page", value: "\(max(1, page))")
+        ]
+        if let date, !date.isEmpty {
+            queryItems.append(URLQueryItem(name: "date", value: date))
+        }
+
+        let response = try await fetchFromHibiAPI(
+            PixivAppIllustListResponse.self,
+            path: "/rank",
+            queryItems: queryItems
+        )
+
+        var items = response.illusts
+        if hideAI {
+            items = items.filter { $0.illustAiType != 2 }
+        }
+        if let content {
+            switch content {
+            case "illust":
+                items = items.filter { $0.illustTypeInt == 0 }
+            case "manga":
+                items = items.filter { $0.illustTypeInt == 1 }
+            case "ugoira":
+                items = items.filter { $0.illustTypeInt == 2 }
+            default:
+                break
+            }
+        }
+
+        let wallpapers = items.map { $0.toWallpaper() }
+        let hasMore = (response.nextUrl?.isEmpty == false) || response.illusts.count >= 25
+        let meta = WallpaperSearchResponse.Meta(
+            query: nil,
+            currentPage: page,
+            perPage: .int(wallpapers.count),
+            total: hasMore ? (page + 1) * max(wallpapers.count, 30) : page * max(wallpapers.count, 1),
+            lastPage: hasMore ? page + 1 : page,
+            seed: nil
+        )
+        return WallpaperSearchResponse(meta: meta, data: wallpapers)
+    }
+
+    private func hibiSearch(
+        word: String,
+        page: Int,
+        sort: String,
+        mode: String,
+        workType: PixivWorkType,
+        aiType: Int?
+    ) async throws -> (WallpaperSearchResponse, relatedTags: [String]) {
+        let effectiveWord: String = {
+            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard mode == "r18", !trimmed.isEmpty else { return trimmed }
+            let lowered = trimmed.lowercased()
+            if lowered.contains("r-18") || lowered.contains("r18") {
+                return trimmed
+            }
+            return "\(trimmed) R-18"
+        }()
+
+        let orderParam: String = {
+            switch sort {
+            case "popular_d", "popular_male_d", "popular_female_d":
+                return "popular_desc"
+            case "date":
+                return "date_asc"
+            default:
+                return "date_desc"
+            }
+        }()
+
+        let queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "word", value: effectiveWord),
+            URLQueryItem(name: "page", value: "\(max(1, page))"),
+            URLQueryItem(name: "order", value: orderParam),
+            URLQueryItem(name: "mode", value: "partial_match_for_tags")
+        ]
+
+        let response = try await fetchFromHibiAPI(
+            PixivAppIllustListResponse.self,
+            path: "/search",
+            queryItems: queryItems
+        )
+
+        var items = response.illusts
+        if aiType == 1 {
+            items = items.filter { $0.illustAiType != 2 }
+        }
+        switch workType {
+        case .illust:
+            items = items.filter { $0.illustTypeInt == 0 }
+        case .manga:
+            items = items.filter { $0.illustTypeInt == 1 }
+        case .ugoira:
+            items = items.filter { $0.illustTypeInt == 2 }
+        case .all:
+            break
+        }
+        if mode == "r18" {
+            items = items.filter { $0.xRestrict > 0 }
+        } else if mode == "safe" {
+            items = items.filter { $0.xRestrict == 0 }
+        }
+
+        // 从结果中提取高频关联标签，保持与 Web 搜索一致的相关标签体验
+        var tagFreq: [String: Int] = [:]
+        let excluded = Set([word.lowercased(), "r-18", "r18", "r-18g"])
+        for item in items {
+            for tag in item.tags {
+                let name = tag.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, !excluded.contains(name.lowercased()) else { continue }
+                tagFreq[name, default: 0] += 1
+            }
+        }
+        let relatedTags = tagFreq
+            .sorted { $0.value > $1.value }
+            .prefix(12)
+            .map(\.key)
+
+        let wallpapers = items.map { $0.toWallpaper() }
+        let hasMore = (response.nextUrl?.isEmpty == false) || response.illusts.count >= 25
+        let meta = WallpaperSearchResponse.Meta(
+            query: word,
+            currentPage: page,
+            perPage: .int(wallpapers.count),
+            total: hasMore ? (page + 1) * max(wallpapers.count, 30) : page * max(wallpapers.count, 1),
+            lastPage: hasMore ? page + 1 : page,
+            seed: nil
+        )
+        return (WallpaperSearchResponse(meta: meta, data: wallpapers), relatedTags: relatedTags)
+    }
+
+    private func hibiIllust(id: String) async throws -> PixivAppIllust {
+        let response = try await fetchFromHibiAPI(
+            PixivAppIllustResponse.self,
+            path: "/illust",
+            queryItems: [URLQueryItem(name: "id", value: id)]
+        )
+        return response.illust
+    }
+
+    private func hibiUgoiraMeta(id: String) async throws -> PixivUgoiraMetaBody {
+        let response = try await fetchFromHibiAPI(
+            PixivAppUgoiraMetadataResponse.self,
+            path: "/ugoira_metadata",
+            queryItems: [URLQueryItem(name: "id", value: id)]
+        )
+        guard let body = response.ugoiraMetadata.toMetaBody() else {
+            throw PixivUgoiraError.invalidMeta
+        }
+        return body
+    }
+
+    /// 通过 HibiAPI 获取画师作品列表（免登录可返回未遮罩的 R-18 作品，且只含插画/动图）
+    func hibiUserIllusts(userId: String, page: Int = 1) async throws -> (items: [Wallpaper], hasMore: Bool) {
+        let response = try await fetchFromHibiAPI(
+            PixivAppIllustListResponse.self,
+            path: "/member_illust",
+            queryItems: [
+                URLQueryItem(name: "id", value: userId),
+                URLQueryItem(name: "type", value: "illust"),
+                URLQueryItem(name: "page", value: "\(max(1, page))")
+            ]
+        )
+        let items = response.illusts.map { $0.toWallpaper() }
+        let hasMore = (response.nextUrl?.isEmpty == false) || response.illusts.count >= 25
+        return (items, hasMore)
+    }
+
+    private func fetchFromHibiAPI<T: Decodable & Sendable>(
+        _ type: T.Type,
+        path: String,
+        queryItems: [URLQueryItem]
+    ) async throws -> T {
+        guard !hibiAPIBases.isEmpty else {
+            throw NetworkError.invalidResponse
+        }
+
+        let start = preferredHibiAPIIndex % hibiAPIBases.count
+        var lastError: Error?
+
+        for offset in 0..<hibiAPIBases.count {
+            let idx = (start + offset) % hibiAPIBases.count
+            let base = hibiAPIBases[idx]
+            guard var components = URLComponents(string: base + path) else { continue }
+            components.queryItems = queryItems
+            guard let url = components.url else { continue }
+
+            await enforceRateLimit()
+            do {
+                let decoded = try await networkService.fetch(
+                    type,
+                    from: url,
+                    headers: hibiHeaders
+                )
+                preferredHibiAPIIndex = idx
+                return decoded
+            } catch {
+                lastError = error
+                print("⚠️ [PixivService] HibiAPI 实例失败 (\(base)\(path)): \(error.localizedDescription)")
+                continue
+            }
+        }
+
+        throw lastError ?? NetworkError.invalidResponse
+    }
+
+    private var hibiHeaders: [String: String] {
+        [
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7"
+        ]
     }
 
     // MARK: - Private
@@ -569,5 +1196,346 @@ actor PixivService {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         }
         lastRequestTime = Date()
+    }
+}
+
+// MARK: - Pixiv Ugoira 解包与 MP4 合成
+
+enum PixivUgoiraError: Error, LocalizedError {
+    case invalidMeta
+    case zipExtractionFailed(Int32)
+    case unsafeFramePath(String)
+    case missingFrame(String)
+    case decodeFailed
+    case ffmpegNotFound
+    case ffmpegFailed(Int32, String)
+    case invalidOutput
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidMeta:
+            return t("无法获取 Pixiv 动图帧元数据")
+        case .zipExtractionFailed(let code):
+            return String(format: t("Pixiv 动图帧包解压失败（exit %@）"), String(code))
+        case .unsafeFramePath(let name):
+            return String(format: t("Pixiv 动图包含不安全文件路径：%@"), name)
+        case .missingFrame(let name):
+            return String(format: t("Pixiv 动图缺少帧文件：%@"), name)
+        case .decodeFailed:
+            return t("Pixiv 动图帧解码失败")
+        case .ffmpegNotFound:
+            return t("未找到内置 ffmpeg，无法合成动图视频")
+        case .ffmpegFailed(let code, _):
+            return String(format: t("动图视频合成失败（ffmpeg %@）"), String(code))
+        case .invalidOutput:
+            return t("合成的动图视频文件无效")
+        }
+    }
+}
+
+struct PixivUgoiraPreviewFrame: @unchecked Sendable {
+    let image: CGImage
+    let delayMs: Int
+}
+
+struct PixivUgoiraPreviewSequence: Sendable {
+    let illustID: String
+    let frames: [PixivUgoiraPreviewFrame]
+    let totalDurationSeconds: Double
+}
+
+struct PixivUgoiraMP4Result: Sendable {
+    let fileURL: URL
+    let durationSeconds: Double
+    let width: Int
+    let height: Int
+    let fileSize: Int64
+}
+
+/// 纯逻辑解包、帧解码与内置 ffmpeg MP4 合成工具（App 与 Helper 共用，可离线单测）。
+enum PixivUgoiraPacker {
+    private static let allowedFrameExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
+
+    /// 严格校验帧文件名，防止 ZIP 路径穿越或嵌套目录注入。
+    static func isSafeFrameFilename(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              !name.hasPrefix("."),
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains(".."),
+              !name.contains("'") else {
+            return false
+        }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return allowedFrameExtensions.contains(ext)
+    }
+
+    /// 生成 ffmpeg concat demuxer 清单（末尾补写最后一帧 file 行，确保最后一帧 duration 生效）。
+    static func buildFFConcatManifest(frames: [PixivUgoiraFrame]) throws -> String {
+        guard !frames.isEmpty else {
+            throw PixivUgoiraError.invalidMeta
+        }
+        var lines: [String] = ["ffconcat version 1.0"]
+        lines.reserveCapacity(frames.count * 2 + 2)
+        for frame in frames {
+            guard isSafeFrameFilename(frame.file) else {
+                throw PixivUgoiraError.unsafeFramePath(frame.file)
+            }
+            lines.append("file '\(frame.file)'")
+            lines.append(String(format: "duration %.4f", locale: Locale(identifier: "en_US_POSIX"), frame.delaySeconds))
+        }
+        if let last = frames.last {
+            lines.append("file '\(last.file)'")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// 定位内置 ffmpeg（优先宿主 App Resources，再查当前 Bundle 与 Debug 源码目录；不回退系统/Homebrew 网络版）。
+    static func locateBundledFFmpeg() -> URL {
+        let fm = FileManager.default
+        for candidate in WaifuXHostBundle.resourceCandidates(named: "ffmpeg") {
+            if fm.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        if let resourceURL = Bundle.main.resourceURL {
+            for relative in ["Resources/ffmpeg", "ffmpeg"] {
+                let candidate = resourceURL.appendingPathComponent(relative)
+                if fm.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        #if DEBUG
+        let local = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Services
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("Resources/ffmpeg")
+        if fm.isExecutableFile(atPath: local.path) {
+            return local
+        }
+        #endif
+        return URL(fileURLWithPath: "/nonexistent/waifux-bundled-ffmpeg")
+    }
+
+    /// 解压 ZIP 到独立临时目录，并校验每一帧均存在且非符号链接。
+    static func extractFrames(
+        zipData: Data,
+        frames: [PixivUgoiraFrame],
+        in stagingDirectory: URL
+    ) throws -> (framesDirectory: URL, frameURLs: [URL]) {
+        guard !frames.isEmpty else {
+            throw PixivUgoiraError.invalidMeta
+        }
+        for frame in frames {
+            guard isSafeFrameFilename(frame.file) else {
+                throw PixivUgoiraError.unsafeFramePath(frame.file)
+            }
+        }
+
+        let fm = FileManager.default
+        let zipURL = stagingDirectory.appendingPathComponent("ugoira.zip")
+        let framesDir = stagingDirectory.appendingPathComponent("frames", isDirectory: true)
+        try fm.createDirectory(at: framesDir, withIntermediateDirectories: true)
+        try zipData.write(to: zipURL, options: .atomic)
+
+        let unzip = Process()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-o", "-q", zipURL.path, "-d", framesDir.path]
+        unzip.standardOutput = FileHandle.nullDevice
+        unzip.standardError = FileHandle.nullDevice
+        try unzip.run()
+        unzip.waitUntilExit()
+        guard unzip.terminationStatus == 0 else {
+            throw PixivUgoiraError.zipExtractionFailed(unzip.terminationStatus)
+        }
+
+        let resolvedFramesDir = framesDir.resolvingSymlinksInPath()
+        var urls: [URL] = []
+        urls.reserveCapacity(frames.count)
+        for frame in frames {
+            let candidate = framesDir.appendingPathComponent(frame.file).standardizedFileURL
+            guard fm.fileExists(atPath: candidate.path) else {
+                throw PixivUgoiraError.missingFrame(frame.file)
+            }
+            let isSymlink = (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+            guard !isSymlink,
+                  candidate.deletingLastPathComponent().resolvingSymlinksInPath() == resolvedFramesDir else {
+                throw PixivUgoiraError.unsafeFramePath(frame.file)
+            }
+            urls.append(candidate)
+        }
+        return (framesDir, urls)
+    }
+
+    /// 解包并解码降采样后的预览帧序列（供详情页定时循环播放）。
+    static func buildPreviewSequence(
+        illustID: String,
+        zipData: Data,
+        frames: [PixivUgoiraFrame],
+        maxPixelEdge: Int = 1200
+    ) throws -> PixivUgoiraPreviewSequence {
+        let fm = FileManager.default
+        let staging = fm.temporaryDirectory
+            .appendingPathComponent("pixiv_ugoira_preview_\(illustID)_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+
+        let (_, frameURLs) = try extractFrames(zipData: zipData, frames: frames, in: staging)
+        // 超长帧数时收紧单帧解码像素边长，控制内存占用
+        let effectiveMaxEdge = frames.count > 120 ? min(maxPixelEdge, 840) : maxPixelEdge
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: effectiveMaxEdge
+        ]
+
+        var decoded: [PixivUgoiraPreviewFrame] = []
+        decoded.reserveCapacity(frameURLs.count)
+        var totalDuration = 0.0
+
+        for (index, url) in frameURLs.enumerated() {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+                throw PixivUgoiraError.decodeFailed
+            }
+            let frame = frames[index]
+            decoded.append(PixivUgoiraPreviewFrame(image: image, delayMs: frame.clampedDelayMs))
+            totalDuration += frame.delaySeconds
+        }
+
+        return PixivUgoiraPreviewSequence(
+            illustID: illustID,
+            frames: decoded,
+            totalDurationSeconds: totalDuration
+        )
+    }
+
+    /// 解包原画 ZIP 并通过内置 ffmpeg 合成 MP4 写入 `outputURL`。
+    static func synthesizeMP4(
+        illustID: String,
+        zipData: Data,
+        frames: [PixivUgoiraFrame],
+        outputURL: URL,
+        ffmpegURL: URL? = nil,
+        progress: (@Sendable (Double) -> Void)? = nil
+    ) throws -> (width: Int, height: Int, fileSize: Int64) {
+        let resolvedFFmpeg = ffmpegURL ?? locateBundledFFmpeg()
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: resolvedFFmpeg.path) else {
+            throw PixivUgoiraError.ffmpegNotFound
+        }
+
+        let staging = fm.temporaryDirectory
+            .appendingPathComponent("pixiv_ugoira_mp4_\(illustID)_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+
+        let (framesDir, frameURLs) = try extractFrames(zipData: zipData, frames: frames, in: staging)
+        progress?(0.70)
+
+        let manifestText = try buildFFConcatManifest(frames: frames)
+        let manifestURL = framesDir.appendingPathComponent("frames.txt")
+        try manifestText.write(to: manifestURL, atomically: true, encoding: .utf8)
+
+        let rawDims = firstFramePixelDimensions(url: frameURLs[0])
+        let evenWidth = max(2, (rawDims.width / 2) * 2)
+        let evenHeight = max(2, (rawDims.height / 2) * 2)
+
+        let tempMP4 = staging.appendingPathComponent("output.mp4")
+
+        // 优先使用 macOS VideoToolbox 硬件 H.264；若极端尺寸失败再回退软编 mpeg4
+        let attempts: [[String]] = [
+            [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", manifestURL.path,
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v", "h264_videotoolbox", "-q:v", "78",
+                "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
+                "-movflags", "+faststart",
+                tempMP4.path
+            ],
+            [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", manifestURL.path,
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v", "mpeg4", "-q:v", "3",
+                "-pix_fmt", "yuv420p", "-fps_mode", "vfr",
+                "-movflags", "+faststart",
+                tempMP4.path
+            ]
+        ]
+
+        var lastCode: Int32 = -1
+        var lastStderr = ""
+        var encoded = false
+
+        for args in attempts {
+            try? fm.removeItem(at: tempMP4)
+            let (code, stderrText) = try runFFmpeg(executable: resolvedFFmpeg, arguments: args)
+            if code == 0, isValidMP4File(at: tempMP4) {
+                encoded = true
+                break
+            }
+            lastCode = code
+            lastStderr = stderrText
+        }
+
+        guard encoded else {
+            throw PixivUgoiraError.ffmpegFailed(lastCode, lastStderr)
+        }
+        progress?(0.92)
+
+        let destinationDir = outputURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: destinationDir.path) {
+            try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: outputURL.path) {
+            try fm.removeItem(at: outputURL)
+        }
+        try fm.moveItem(at: tempMP4, to: outputURL)
+
+        let attrs = try fm.attributesOfItem(atPath: outputURL.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, isValidMP4File(at: outputURL) else {
+            throw PixivUgoiraError.invalidOutput
+        }
+        return (evenWidth, evenHeight, size)
+    }
+
+    private static func runFFmpeg(executable: URL, arguments: [String]) throws -> (Int32, String) {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        try process.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let stderr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, stderr)
+    }
+
+    private static func firstFramePixelDimensions(url: URL) -> (width: Int, height: Int) {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return (1920, 1080)
+        }
+        return (w, h)
+    }
+
+    static func isValidMP4File(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let head = handle.readData(ofLength: 16)
+        return head.count >= 8 && head[4..<8] == Data("ftyp".utf8)
     }
 }

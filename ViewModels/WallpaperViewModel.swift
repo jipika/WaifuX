@@ -102,6 +102,7 @@ class WallpaperViewModel: ObservableObject {
     @Published var selectedPixivSearchSort: PixivSearchSort = .dateD  // Pixiv 搜索排序
     @Published var pixivHideAI: Bool = false  // Pixiv 屏蔽 AI 作品
     @Published var pixivRelatedTags: [String] = []  // Pixiv 搜索相关标签
+    @Published private(set) var isPixivLoggedIn: Bool = false  // 同步 PixivAuthService 登录态，控制 NSFW 选项显隐
 
     // MARK: - Explore 排序持久化
     // ⚠️ 不在 init 读 UserDefaults（macOS 26+ _CFXPreferences 栈溢出风险），由 restoreExploreSortPreferences() 延迟恢复
@@ -317,6 +318,40 @@ class WallpaperViewModel: ObservableObject {
         }
         .store(in: &cancellables)
 
+        // 监听动态库下载变更（Pixiv Ugoira 合成 MP4 写入 MediaLibraryService，需同步驱动详情页「已下载」状态刷新）
+        MediaLibraryService.shared.$downloadRecords
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.libraryContentRevision &+= 1
+                }
+            }
+            .store(in: &cancellables)
+
+        // 同步 Pixiv 登录态，驱动探索页 NSFW 选项显隐；登出时清掉已选 NSFW 状态，登录成功时自动刷新当前列表
+        isPixivLoggedIn = PixivAuthService.shared.isLoggedIn
+        PixivAuthService.shared.$isLoggedIn
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] loggedIn in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isPixivLoggedIn = loggedIn
+                    if !loggedIn, self.sourceManager.activeSource == .pixiv, self.purityNSFW {
+                        self.purityNSFW = false
+                        if !self.puritySFW && !self.puritySketchy {
+                            self.puritySFW = true
+                        }
+                        self.wallpapers.removeAll { $0.purity == "nsfw" }
+                        await self.search()
+                    } else if loggedIn, self.sourceManager.activeSource == .pixiv, !self.isLoading {
+                        await self.search()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+
         // 初始重建一次缓存
         scheduleLocalWallpaperCacheRebuild(delayNanoseconds: 0)
 
@@ -516,12 +551,18 @@ class WallpaperViewModel: ObservableObject {
     }
 
     func isDownloaded(_ wallpaper: Wallpaper) -> Bool {
-        wallpaperLibrary.isDownloaded(wallpaper)
+        if wallpaper.isPixivUgoira {
+            return MediaLibraryService.shared.isDownloaded(id: wallpaper.id)
+        }
+        return wallpaperLibrary.isDownloaded(wallpaper)
     }
 
     /// 获取已下载壁纸的本地文件 URL（如果存在）
     func localFileURLIfAvailable(for wallpaper: Wallpaper) -> URL? {
-        wallpaperLibrary.localFileURLIfAvailable(for: wallpaper)
+        if wallpaper.isPixivUgoira {
+            return MediaLibraryService.shared.localFileURLIfAvailable(forID: wallpaper.id)
+        }
+        return wallpaperLibrary.localFileURLIfAvailable(for: wallpaper)
     }
 
     func toggleFavorite(_ wallpaper: Wallpaper) {
@@ -551,6 +592,31 @@ class WallpaperViewModel: ObservableObject {
     /// 路径兜底保留给旧版本遗留数据。
     @discardableResult
     func deleteLocalWallpaper(_ wallpaper: Wallpaper) -> Bool {
+        // Pixiv Ugoira 合成 MP4 存放在动态媒体库（MediaLibraryService），走对应删除链路
+        if wallpaper.isPixivUgoira {
+            let mediaLibrary = MediaLibraryService.shared
+            let hasRecord = mediaLibrary.downloadRecord(for: wallpaper.id)?.isActive == true
+            let localPath = mediaLibrary.localFileURLIfAvailable(forID: wallpaper.id)?.path
+            if hasRecord {
+                mediaLibrary.removeDownloadRecords(withIDs: [wallpaper.id])
+            }
+            var deletedFile = false
+            if !hasRecord, let path = localPath, FileManager.default.fileExists(atPath: path) {
+                do {
+                    try FileManager.default.removeItem(atPath: path)
+                    print("[WallpaperViewModel] ✅ Deleted orphan Pixiv ugoira file: \(path)")
+                    deletedFile = true
+                } catch {
+                    print("[WallpaperViewModel] ⚠️ Failed to delete Pixiv ugoira file \(path): \(error)")
+                }
+            }
+            let didSomething = hasRecord || deletedFile
+            if didSomething {
+                libraryContentRevision &+= 1
+            }
+            return didSomething
+        }
+
         var idsToRemove = Set<String>()
         var pathsToDelete = Set<String>()
 
@@ -857,7 +923,10 @@ class WallpaperViewModel: ObservableObject {
     /// 通过 Pixiv 作品 ID 获取壁纸
     private func resolvePixivWallpaperByID(_ id: String) async throws -> Wallpaper {
         let detail = try await PixivService.shared.illustDetail(id: id)
-        return detail.toWallpaper()
+        // 匿名访问 sl >= 4 等作品时 /ajax/illust/{id} 的 urls 全为 null，用 /pages 补齐真实原图链接
+        let needsPages = detail.urls.original.map { !PixivService.isConfirmedOriginalURL($0) } ?? true
+        let pages: [PixivMangaPageEntry]? = needsPages ? (try? await PixivService.shared.mangaPages(id: id)) : nil
+        return detail.toWallpaper(resolvedPages: pages)
     }
 
     /// 对外公开的壁纸详情获取接口（供 WallpaperDetailSheet 调用以补充 uploader 数据）
@@ -1109,8 +1178,23 @@ class WallpaperViewModel: ObservableObject {
         let hasMore = endIndex < orderedIDs.count
 
         let works = try await PixivService.shared.userIllusts(userId: trimmedUserID, illustIDs: pageIDs)
-        let worksByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        let worksByID = Dictionary(
+            works.filter { !$0.isMasked && !$0.url.isEmpty }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let items = pageIDs.compactMap { worksByID[$0]?.toWallpaper() }
+        // 若当前页作品全部被 Pixiv Web 遮罩（常见于 R-18 画师），回退 HibiAPI；未登录时剔除 NSFW 作品
+        if items.isEmpty && !pageIDs.isEmpty {
+            if let fallback = try? await PixivService.shared.hibiUserIllusts(userId: trimmedUserID, page: page),
+               !fallback.items.isEmpty {
+                let visibleItems = PixivAuthService.shared.isLoggedIn
+                    ? fallback.items
+                    : fallback.items.filter { $0.purity != "nsfw" }
+                if !visibleItems.isEmpty {
+                    return AuthorPageResult(items: visibleItems, hasMore: fallback.hasMore)
+                }
+            }
+        }
         return AuthorPageResult(items: items, hasMore: hasMore)
     }
 
@@ -1237,6 +1321,7 @@ class WallpaperViewModel: ObservableObject {
         preloadTask?.cancel()
         preloadedResponse = nil
         ForegroundPrefetchManager.shared.stop(namespace: "wallpaper-view-model")
+        Task { await PixivService.shared.clearUgoiraPreviewCache() }
     }
 
     // MARK: - 取消所有任务
@@ -1422,15 +1507,26 @@ class WallpaperViewModel: ObservableObject {
         
         // 每次请求前检查登录状态（从 WKWebView cookie 恢复到 HTTPCookieStorage）
         await PixivAuthService.shared.checkLoginState()
-        
+        let isLoggedIn = PixivAuthService.shared.isLoggedIn
+        if isPixivLoggedIn != isLoggedIn {
+            isPixivLoggedIn = isLoggedIn
+        }
+        if !isLoggedIn && purityNSFW {
+            purityNSFW = false
+        }
+        let allowNSFW = isLoggedIn && purityNSFW
+        if !puritySFW && !puritySketchy && !allowNSFW {
+            puritySFW = true
+        }
+
         // 将 App 的 3 级纯度筛选映射为 Pixiv API 参数
         // Pixiv API 只有 2 种模式：safe / r18 / all
         // Sketchy 需要通过客户端过滤实现
         let pixivMode: String = {
-            if puritySFW && !puritySketchy && !purityNSFW {
+            if puritySFW && !puritySketchy && !allowNSFW {
                 // 仅 SFW
                 return "safe"
-            } else if purityNSFW && !puritySFW && !puritySketchy {
+            } else if allowNSFW && !puritySFW && !puritySketchy {
                 // 仅 NSFW
                 return "r18"
             } else {
@@ -1447,37 +1543,35 @@ class WallpaperViewModel: ObservableObject {
 
         // 如果有搜索词，使用搜索 API
         if !parameters.query.isEmpty {
-            let (response, relatedTags) = try await PixivService.shared.search(
+            // 搜索动图时 Web 端无入口，走 HibiAPI；NSFW 仅登录后开放，优先直连并在账号未开 R-18 时回退 HibiAPI。
+            let preferProxy = selectedPixivWorkType == .ugoira
+            var (response, relatedTags) = try await PixivService.shared.search(
                 word: parameters.query,
                 page: parameters.page,
                 sort: selectedPixivSearchSort.apiValue,
                 mode: pixivMode,
                 workType: selectedPixivWorkType,
-                aiType: aiTypeParam
+                aiType: aiTypeParam,
+                preferAppProxy: preferProxy
             )
+            // 已登录但账号未开启 R-18 显示时，Web 搜索会返回 0 条 NSFW，自动回退 HibiAPI
+            if allowNSFW, !preferProxy, pixivMode == "r18",
+               !response.data.contains(where: { $0.purity == "nsfw" }) {
+                (response, relatedTags) = try await PixivService.shared.search(
+                    word: parameters.query,
+                    page: parameters.page,
+                    sort: selectedPixivSearchSort.apiValue,
+                    mode: pixivMode,
+                    workType: selectedPixivWorkType,
+                    aiType: aiTypeParam,
+                    preferAppProxy: true
+                )
+            }
             // 存储相关标签供 UI 显示
             pixivRelatedTags = relatedTags
-            
+
             // 客户端过滤：根据纯度筛选结果
             return filterPixivResponseByPurity(response)
-        }
-
-        // 排行榜：根据纯度选择对应的 R18/非R18 模式
-        let rankingMode: String
-        if purityNSFW && !puritySFW && !puritySketchy {
-            // 仅 NSFW：使用 R18 排行榜
-            switch selectedPixivRankingMode {
-            case .daily: rankingMode = "daily_r18"
-            case .weekly: rankingMode = "weekly_r18"
-            case .monthly: rankingMode = "monthly_r18"
-            case .rookie: rankingMode = "rookie_r18"
-            case .original: rankingMode = "original_r18"
-            case .male: rankingMode = "male_r18"
-            case .female: rankingMode = "female_r18"
-            }
-        } else {
-            // 其他组合：使用普通排行榜
-            rankingMode = selectedPixivRankingMode.rawValue
         }
 
         // 作品类型映射为 content 参数（排行榜 API）
@@ -1493,11 +1587,100 @@ class WallpaperViewModel: ObservableObject {
         case .ugoira: contentParam = "ugoira"
         }
 
+        // Pixiv 仅提供 daily_r18 / weekly_r18 / male_r18 / female_r18；
+        // monthly_r18 / rookie_r18 / original_r18 不存在（404），自动映射到可用的 R18 榜单。
+        let r18RankingMode: String = {
+            switch selectedPixivRankingMode {
+            case .daily, .rookie, .original: return "daily_r18"
+            case .weekly, .monthly: return "weekly_r18"
+            case .male: return "male_r18"
+            case .female: return "female_r18"
+            }
+        }()
+
+        // 排行榜：根据纯度选择 R-18 / 普通 / 混合模式（NSFW 仅登录后开放；直连被拒时 PixivService 自动回退 HibiAPI）
+        if allowNSFW && !puritySFW && !puritySketchy {
+            let response = try await PixivService.shared.ranking(
+                mode: r18RankingMode,
+                page: parameters.page,
+                date: nil,
+                content: contentParam,
+                preferAppProxy: false,
+                hideAI: pixivHideAI
+            )
+            return filterPixivResponseByPurity(response)
+        }
+
+        if allowNSFW && (puritySFW || puritySketchy) {
+            async let normalTask: WallpaperSearchResponse? = try? await PixivService.shared.ranking(
+                mode: selectedPixivRankingMode.rawValue,
+                page: parameters.page,
+                date: nil,
+                content: contentParam,
+                preferAppProxy: false,
+                hideAI: pixivHideAI
+            )
+            async let r18Task: WallpaperSearchResponse? = try? await PixivService.shared.ranking(
+                mode: r18RankingMode,
+                page: parameters.page,
+                date: nil,
+                content: contentParam,
+                preferAppProxy: false,
+                hideAI: pixivHideAI
+            )
+            let normalResp = await normalTask
+            let r18Resp = await r18Task
+
+            if normalResp == nil && r18Resp == nil {
+                // 两个请求都失败时再做一次抛错以向 UI 透出真实错误原因
+                let response = try await PixivService.shared.ranking(
+                    mode: r18RankingMode,
+                    page: parameters.page,
+                    date: nil,
+                    content: contentParam,
+                    preferAppProxy: false,
+                    hideAI: pixivHideAI
+                )
+                return filterPixivResponseByPurity(response)
+            }
+
+            let normalData = normalResp?.data ?? []
+            let r18Data = r18Resp?.data ?? []
+            var merged: [Wallpaper] = []
+            merged.reserveCapacity(normalData.count + r18Data.count)
+            var seen = Set<String>()
+            let maxCount = max(normalData.count, r18Data.count)
+            for idx in 0..<maxCount {
+                if idx < normalData.count, seen.insert(normalData[idx].id).inserted {
+                    merged.append(normalData[idx])
+                }
+                if idx < r18Data.count, seen.insert(r18Data[idx].id).inserted {
+                    merged.append(r18Data[idx])
+                }
+            }
+            let lastPage = max(normalResp?.meta.lastPage ?? parameters.page, r18Resp?.meta.lastPage ?? parameters.page)
+            let total = (normalResp?.meta.total ?? 0) + (r18Resp?.meta.total ?? 0)
+            let combined = WallpaperSearchResponse(
+                meta: WallpaperSearchResponse.Meta(
+                    query: nil,
+                    currentPage: parameters.page,
+                    perPage: .int(merged.count),
+                    total: total,
+                    lastPage: lastPage,
+                    seed: nil
+                ),
+                data: merged
+            )
+            return filterPixivResponseByPurity(combined)
+        }
+
         let response = try await PixivService.shared.ranking(
-            mode: rankingMode,
+            mode: selectedPixivRankingMode.rawValue,
             page: parameters.page,
             date: nil,
-            content: contentParam
+            content: contentParam,
+            preferAppProxy: false,
+            hideAI: pixivHideAI
         )
 
         // 客户端过滤：根据纯度筛选结果
@@ -1506,14 +1689,16 @@ class WallpaperViewModel: ObservableObject {
     
     /// 根据纯度设置过滤 Pixiv 响应
     private func filterPixivResponseByPurity(_ response: WallpaperSearchResponse) -> WallpaperSearchResponse {
+        let allowNSFW = isPixivLoggedIn && purityNSFW
+        let effectiveSFW = puritySFW || (!puritySketchy && !allowNSFW)
         let filtered = response.data.filter { wallpaper in
             switch wallpaper.purity {
             case "sfw":
-                return puritySFW
+                return effectiveSFW
             case "sketchy":
                 return puritySketchy
             case "nsfw":
-                return purityNSFW
+                return allowNSFW
             default:
                 return true
             }
@@ -1544,18 +1729,31 @@ class WallpaperViewModel: ObservableObject {
         }
     }
 
-    /// 当前数据源是否支持 NSFW 筛选
+    /// 当前数据源是否支持内容分级筛选（SFW / Sketchy / NSFW）。
+    /// 未登录 Pixiv 时仍展示 SFW / Sketchy，仅隐藏 NSFW 选项（由 `canShowNSFWOptionForCurrentSource` 控制）。
     var currentSourceSupportsNSFW: Bool {
-        // Pixiv 需要登录后才能使用 NSFW 筛选
-        if sourceManager.activeSource == .pixiv {
-            return PixivAuthService.shared.isLoggedIn
-        }
-        return sourceManager.currentSourceSupportsNSFW
+        sourceManager.currentSourceSupportsNSFW
     }
 
     /// 只有 Wallhaven 的 NSFW 开关依赖 Wallhaven API Key。
     var currentSourceRequiresAPIKeyForNSFW: Bool {
         sourceManager.activeSource == .wallhaven
+    }
+
+    /// 当前数据源是否允许展示并勾选 NSFW 选项：
+    /// - Wallhaven：需要配置 API Key
+    /// - Pixiv：需要登录 Pixiv 账号
+    /// - Konachan：默认允许
+    /// - 4KWallpapers：不支持
+    var canShowNSFWOptionForCurrentSource: Bool {
+        guard currentSourceSupportsNSFW else { return false }
+        if currentSourceRequiresAPIKeyForNSFW {
+            return apiKeyConfigured
+        }
+        if sourceManager.activeSource == .pixiv {
+            return isPixivLoggedIn
+        }
+        return true
     }
 
     /// 当前数据源是否支持 WallHaven 风格排序
@@ -1599,7 +1797,7 @@ class WallpaperViewModel: ObservableObject {
         // 第一位=SFW, 第二位=Sketchy, 第三位=NSFW
         let sfw = puritySFW ? 1 : 0
         let sketchy = puritySketchy ? 1 : 0
-        let canIncludeNSFW = !currentSourceRequiresAPIKeyForNSFW || apiKeyConfigured
+        let canIncludeNSFW = canShowNSFWOptionForCurrentSource
         let nsfw = (canIncludeNSFW && purityNSFW) ? 1 : 0
 
         // 确保至少选择一个
@@ -1669,14 +1867,47 @@ class WallpaperViewModel: ObservableObject {
             throw DownloadError.permissionDenied
         }
 
+        // Pixiv Ugoira（动图）：拉取原画帧包并用内置 ffmpeg 合成 MP4，直接入「我的库 → 动态壁纸」。
+        if wallpaper.isPixivUgoira {
+            let rawID = wallpaper.id.hasPrefix("pixiv_")
+                ? String(wallpaper.id.dropFirst("pixiv_".count))
+                : wallpaper.id
+            let fileURL = downloadPathManager.pixivUgoiraFileURL(id: rawID)
+            let result = try await PixivService.shared.downloadUgoiraMP4(
+                id: rawID,
+                outputURL: fileURL
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    self?.updateDownloadProgress(taskID: taskID, progress: min(progress, 0.96))
+                }
+            }
+            try Task.checkCancellation()
+
+            guard await fileURL.fileExistsAsync() else {
+                throw DownloadError.writeFailed(
+                    NSError(
+                        domain: "WaifuX",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "File not found after write"]
+                    )
+                )
+            }
+
+            let mediaItem = Self.makeMediaItem(forPixivUgoira: wallpaper, result: result)
+            MediaLibraryService.shared.recordDownload(item: mediaItem, localFileURL: fileURL, folderID: folderID)
+            updateDownloadProgress(taskID: taskID, progress: 1.0)
+            return
+        }
+
         let imageData = try await downloadWallpaperData(wallpaper, taskID: taskID)
         try Task.checkCancellation()
 
         updateDownloadProgress(taskID: taskID, progress: 0.92)
 
+        let fileExtension = Self.detectedImageFileExtension(for: imageData) ?? wallpaper.fileExtension
         let fileURL = downloadPathManager.wallpaperFileURL(
             id: wallpaper.id,
-            fileExtension: wallpaper.fileExtension
+            fileExtension: fileExtension
         )
         let directory = fileURL.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: directory.path) {
@@ -1699,10 +1930,87 @@ class WallpaperViewModel: ObservableObject {
         wallpaperLibrary.recordDownload(wallpaper, fileURL: fileURL, folderID: folderID)
     }
 
+    /// 按图片文件头魔数识别真实扩展名（Pixiv 列表缩略图总是 `.jpg`，但约三成原图实际为 `.png`）。
+    static func detectedImageFileExtension(for data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 8,
+           bytes[0] == 0x89, bytes[1] == 0x50, bytes[2] == 0x4E, bytes[3] == 0x47,
+           bytes[4] == 0x0D, bytes[5] == 0x0A, bytes[6] == 0x1A, bytes[7] == 0x0A {
+            return "png"
+        }
+        if bytes.count >= 3,
+           bytes[0] == 0xFF, bytes[1] == 0xD8, bytes[2] == 0xFF {
+            return "jpg"
+        }
+        if bytes.count >= 12,
+           bytes[0] == 0x52, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x46,
+           bytes[8] == 0x57, bytes[9] == 0x45, bytes[10] == 0x42, bytes[11] == 0x50 {
+            return "webp"
+        }
+        if bytes.count >= 6,
+           bytes[0] == 0x47, bytes[1] == 0x49, bytes[2] == 0x46, bytes[3] == 0x38,
+           (bytes[4] == 0x37 || bytes[4] == 0x39), bytes[5] == 0x61 {
+            return "gif"
+        }
+        return nil
+    }
+
+    /// 将下载完成的 Pixiv Ugoira 封装为动态壁纸库条目（MediaItem），进入「我的库 → 动态壁纸」。
+    private static func makeMediaItem(forPixivUgoira wallpaper: Wallpaper, result: PixivUgoiraMP4Result) -> MediaItem {
+        let rawID = wallpaper.id.hasPrefix("pixiv_")
+            ? String(wallpaper.id.dropFirst("pixiv_".count))
+            : wallpaper.id
+        let pageURL = URL(string: wallpaper.url)
+            ?? URL(string: "https://www.pixiv.net/artworks/\(rawID)")
+            ?? result.fileURL
+        let thumbURL = wallpaper.thumbURL
+            ?? wallpaper.smallThumbURL
+            ?? wallpaper.fullImageURL
+            ?? result.fileURL
+        let posterURL = wallpaper.originalThumbURL ?? wallpaper.thumbURL ?? wallpaper.fullImageURL
+        let exactResolution = "\(result.width)x\(result.height)"
+        let title = {
+            let trimmed = wallpaper.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "Pixiv Ugoira \(rawID)" : trimmed
+        }()
+        let authorAvatarURL = wallpaper.uploader.flatMap { uploader in
+            URL(string: uploader.avatar.px128) ?? URL(string: uploader.avatar.px200)
+        }
+
+        return MediaItem(
+            slug: wallpaper.id,
+            title: title,
+            pageURL: pageURL,
+            thumbnailURL: thumbURL,
+            resolutionLabel: exactResolution,
+            collectionTitle: t("动图"),
+            summary: nil,
+            previewVideoURL: result.fileURL,
+            previewVideoFallbackURL: nil,
+            posterURL: posterURL,
+            tags: wallpaper.tags?.map(\.name) ?? [],
+            exactResolution: exactResolution,
+            durationSeconds: result.durationSeconds,
+            downloadOptions: [],
+            sourceName: "Pixiv",
+            isAnimatedImage: false,
+            subscriptionCount: nil,
+            favoriteCount: wallpaper.favorites > 0 ? wallpaper.favorites : nil,
+            viewCount: wallpaper.views > 0 ? wallpaper.views : nil,
+            ratingScore: nil,
+            authorName: wallpaper.uploader?.username,
+            authorSteamID: nil,
+            authorAvatarURL: authorAvatarURL,
+            fileSize: result.fileSize,
+            createdAt: nil,
+            updatedAt: Date()
+        )
+    }
+
     /// 为「设为壁纸」准备一个持久化的本地文件。
     /// 直接设置网络壁纸属于明确的用户保存动作，不能只落到临时目录。
     func localWallpaperFileURLForApplication(_ wallpaper: Wallpaper) async throws -> URL {
-        if let localURL = wallpaperLibrary.localFileURLIfAvailable(for: wallpaper) {
+        if let localURL = localFileURLIfAvailable(for: wallpaper) {
             return localURL
         }
 
@@ -1715,32 +2023,44 @@ class WallpaperViewModel: ObservableObject {
         }
 
         try await downloadWallpaper(wallpaper)
-        guard let localURL = wallpaperLibrary.localFileURLIfAvailable(for: wallpaper) else {
-            throw DownloadError.writeFailed(
-                NSError(
-                    domain: "WaifuX",
-                    code: -1,
-                    userInfo: [NSLocalizedDescriptionKey: "Wallpaper was downloaded but not added to the library"]
-                )
-            )
+        if let localURL = localFileURLIfAvailable(for: wallpaper) {
+            return localURL
         }
-        return localURL
+        // RemoteUI 下 Helper 刚落盘 MP4，XPC 库快照可能晚几毫秒送达，直接核验预期落盘路径兜底。
+        if wallpaper.isPixivUgoira {
+            let expectedURL = downloadPathManager.pixivUgoiraFileURL(id: wallpaper.id)
+            if FileManager.default.fileExists(atPath: expectedURL.path),
+               PixivUgoiraPacker.isValidMP4File(at: expectedURL) {
+                return expectedURL
+            }
+        }
+        throw DownloadError.writeFailed(
+            NSError(
+                domain: "WaifuX",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Wallpaper was downloaded but not added to the library"]
+            )
+        )
     }
 
     func downloadWallpaperData(_ wallpaper: Wallpaper, taskID: String? = nil) async throws -> Data {
         var downloadURL: URL?
 
-        // Pixiv 源壁纸：先解析原图 URL，再用 PixivService.downloadImage 下载
-        if wallpaper.source == "pixiv" {
+        // Pixiv 源壁纸：通过 /pages 优先解析权威原图 URL 再下载，绝不把缩略图静默当原图入库
+        if wallpaper.source?.caseInsensitiveCompare("pixiv") == .orderedSame
+            || wallpaper.id.hasPrefix("pixiv_") {
             // 从 wallpaper.id 提取 illust ID: "pixiv_12345" → "12345"
-            let rawID = wallpaper.id.replacingOccurrences(of: "pixiv_", with: "")
-            do {
-                let detail = try await PixivService.shared.illustDetail(id: rawID)
-                return try await PixivService.shared.downloadImage(url: detail.urls.original)
-            } catch {
-                AppLogger.warn(.wallpaper, "Pixiv 原图解析失败，使用预览图降级", metadata: ["id": rawID, "error": "\(error)"])
-                return try await PixivService.shared.downloadImage(url: wallpaper.path)
-            }
+            let rawID = wallpaper.id.hasPrefix("pixiv_")
+                ? String(wallpaper.id.dropFirst("pixiv_".count))
+                : wallpaper.id
+            let knownURLs = [wallpaper.thumbs.original, wallpaper.path, wallpaper.thumbs.large]
+                .filter { !$0.isEmpty }
+            let result = try await PixivService.shared.downloadOriginalImage(
+                id: rawID,
+                knownURLs: knownURLs,
+                fallbackThumbURL: wallpaper.path
+            )
+            return result.data
         }
 
         // 4K 源壁纸：优先使用 thumbs.original（真正的原图 URL）
@@ -1819,11 +2139,22 @@ class WallpaperViewModel: ObservableObject {
     }
 
     // MARK: - 设置壁纸
+    private static let videoFileExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv"]
+
     func setWallpaper(from imageURL: URL, option: WallpaperOption) async throws {
+        if Self.videoFileExtensions.contains(imageURL.pathExtension.lowercased()) {
+            _ = try await LocalWallpaperApplyService.apply(localURL: imageURL, targetScreens: nil)
+            return
+        }
         try await StaticWallpaperApplyService.apply(from: imageURL, option: option)
     }
 
     func setWallpaper(from imageURL: URL, option: WallpaperOption, for targetScreen: NSScreen?) async throws {
+        if Self.videoFileExtensions.contains(imageURL.pathExtension.lowercased()) {
+            let screens = targetScreen.map { [$0] }
+            _ = try await LocalWallpaperApplyService.apply(localURL: imageURL, targetScreens: screens)
+            return
+        }
         try await StaticWallpaperApplyService.apply(from: imageURL, option: option, for: targetScreen)
     }
 
@@ -2023,24 +2354,32 @@ class WallpaperViewModel: ObservableObject {
         }
     }
 
-    /// Pixiv 排行只返回 240px 小图，hero 整幅拉伸会糊。
-    /// featured 到达后后台解析横版前 8（与 hero 取数一致）的 master1200 URL，按 id 合并进 path；
-    /// thumbs 保持小图供打底/氛围采样。解析失败保留小图现状，不劣化。
+    /// Pixiv 排行只返回 480x960 小图，首页 hero 轮播整幅拉伸在 Retina 屏上会糊。
+    /// featured 到达后按轮播展示顺序逐张解析横版前 8 的真实原图 URL（`img-original`，失败回退 `master1200`），
+    /// 按 id 合并进 `path` / `thumbs.original`；`thumbs.large`/`small` 保持缩略图供秒出打底与氛围采样。
     private func schedulePixivHomeHDResolution() {
         guard sourceManager.activeSource == .pixiv else { return }
         pixivHomeHDTask?.cancel()
         let candidates = Array(featuredWallpapers.filter { $0.dimensionX > $0.dimensionY }.prefix(8))
         guard !candidates.isEmpty else { return }
         pixivHomeHDTask = Task { [weak self] in
-            let resolved = await PixivService.shared.homeHighResURLs(for: candidates)
-            guard !Task.isCancelled, let self else { return }
-            guard self.sourceManager.activeSource == .pixiv, !resolved.isEmpty else { return }
-            // 按 id 合并：不整表替换，避免重置轮播位置；源已切走/项已不在表内则丢弃
-            self.featuredWallpapers = self.featuredWallpapers.map { wallpaper in
-                guard let hdURL = resolved[wallpaper.id], hdURL != wallpaper.path else { return wallpaper }
-                var updated = wallpaper
-                updated.path = hdURL
-                return updated
+            for candidate in candidates {
+                guard !Task.isCancelled, let self else { return }
+                let resolved = await PixivService.shared.resolveHomeHeroURLs(for: candidate)
+                guard !Task.isCancelled, self.sourceManager.activeSource == .pixiv else { return }
+                guard let bestURL = resolved.original ?? resolved.regular, !bestURL.isEmpty else { continue }
+                // 按 id 原地更新：不整表替换，保留当前轮播位置；第 1 张解析完立刻升级，不等其余 7 张。
+                guard let index = self.featuredWallpapers.firstIndex(where: { $0.id == candidate.id }) else { continue }
+                var updated = self.featuredWallpapers[index]
+                let nextOriginal = resolved.original ?? updated.thumbs.original
+                guard bestURL != updated.path || nextOriginal != updated.thumbs.original else { continue }
+                updated.path = bestURL
+                updated.thumbs = Wallpaper.Thumbs(
+                    large: updated.thumbs.large,
+                    original: nextOriginal,
+                    small: updated.thumbs.small
+                )
+                self.featuredWallpapers[index] = updated
             }
         }
     }

@@ -375,6 +375,23 @@ final class VideoWallpaperManager: ObservableObject {
     private var volumeByScreenFingerprint: [String: Double] = [:]
 
     private var windows: [String: WallpaperVideoWindow] = [:]
+    /// 沉浸模式激活标记：新建视频窗与过渡快照窗沿用沉浸顶层层级。
+    private var isImmersionModeActive: Bool = false
+
+    func hasActiveVideoWindow(for screenID: String) -> Bool {
+        windows[screenID] != nil
+    }
+
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        let targetLevel: NSWindow.Level = enabled
+            ? ImmersionModeManager.wallpaperWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        for window in windows.values {
+            window.level = targetLevel
+            window.orderFrontRegardless()
+        }
+    }
     /// 窗口创建时的物理屏指纹。screenID（CGDirectDisplayID）睡眠/重插后会重新编号，
     /// 该映射让 existingVideoWindowEntry / 异键窗口收敛能按指纹找回旧键窗口。
     private var windowFingerprintByScreenID: [String: String] = [:]
@@ -10240,7 +10257,9 @@ final class VideoWallpaperManager: ObservableObject {
             defer: false
         )
         window.setFrame(frame, display: true)
-        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        window.level = isImmersionModeActive
+            ? ImmersionModeManager.wallpaperWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         // 不透明窗口：菜单栏采样已在切换前的桌面暴露窗口期完成，不需要半透明合成。
         window.isOpaque = true
@@ -11417,7 +11436,9 @@ final class WallpaperCrossTypeTransitionCoordinator {
             defer: false,
             screen: screen
         )
-        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        window.level = ImmersionModeManager.shared.isActive
+            ? ImmersionModeManager.overlayWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         window.isOpaque = false
         window.backgroundColor = .clear

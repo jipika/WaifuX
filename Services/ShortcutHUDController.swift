@@ -28,6 +28,18 @@ final class ShortcutHUDController {
     private var dismissTask: Task<Void, Never>?
     private var presentationGeneration: UInt64 = 0
     private var isTerminating = false
+    private var isImmersionModeActive = false
+
+    private var preferredWindowLevel: NSWindow.Level {
+        isImmersionModeActive
+            ? .init(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 3)
+            : .statusBar
+    }
+
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        panel?.level = preferredWindowLevel
+    }
 
     private init() {}
 
@@ -190,7 +202,7 @@ final class ShortcutHUDController {
         created.isMovable = false
         created.hidesOnDeactivate = false
         created.isReleasedWhenClosed = false
-        created.level = .statusBar
+        created.level = preferredWindowLevel
         created.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .transient]
         created.animationBehavior = .none
         created.alphaValue = 0

@@ -365,6 +365,16 @@ final class DownloadPathManager {
         return mediaFolderURL.appendingPathComponent(fileName)
     }
 
+    /// Pixiv Ugoira 合成 MP4 落盘路径（放进 Media 目录，与动态壁纸库一致）。
+    func pixivUgoiraFileURL(id: String) -> URL {
+        let raw = id.hasPrefix("pixiv_") ? String(id.dropFirst("pixiv_".count)) : id
+        let safeID = raw
+            .replacingOccurrences(of: #"[^a-zA-Z0-9_\-]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let fileName = "pixiv-ugoira-\(safeID.isEmpty ? "item" : safeID).mp4"
+        return mediaFolderURL.appendingPathComponent(fileName)
+    }
+
     // MARK: - 路径检测
 
     struct FileLocation {

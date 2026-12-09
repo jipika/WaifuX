@@ -94,6 +94,7 @@ final class WallsflowWebFetcher: NSObject, WKNavigationDelegate, WKDownloadDeleg
     }
 
     func fetchMediaData(for request: URLRequest) async throws -> Data {
+        try WallsflowService.throwIfSiteBanned()
         guard let url = request.url, WallsflowMediaPolicy.owns(url), let host = url.host?.lowercased() else {
             throw URLError(.unsupportedURL)
         }
@@ -273,13 +274,19 @@ final class WallsflowWebFetcher: NSObject, WKNavigationDelegate, WKDownloadDeleg
             }
             while true {
                 try checkRequest()
+                // 站方封禁页是 ~195 字的短正文，永远到不了 bodyLength>=400 的成功门槛；
+                // 先取 outerHTML 识别，命中立即抛错，不再 30s 轮询空转。
+                let html = try await evaluateString("document.documentElement.outerHTML", in: view, id: id)
+                if WallsflowService.isSiteBanPage(html) {
+                    WallsflowService.markSiteBanned()
+                    return try WallsflowService.rejectSiteBanPage(html, url: url, via: "webview")
+                }
                 let title = try await evaluateString("document.title", in: view, id: id)
                 let challenged = challengePageMarkers.contains { title.localizedCaseInsensitiveContains($0) }
                 let bodyLength = Int(try await evaluateString(
                     "String(document.body ? document.body.innerText.length : 0)", in: view, id: id
                 )) ?? 0
                 if !challenged, bodyLength >= 400 {
-                    let html = try await evaluateString("document.documentElement.outerHTML", in: view, id: id)
                     guard !html.isEmpty else { throw WallsflowError.parseFailed(LocalizationService.shared.t("WebView 返回了空 HTML")) }
                     currentUserAgent = try await evaluateString("navigator.userAgent", in: view, id: id)
                     try await syncCookies(in: view, id: id)

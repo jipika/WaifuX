@@ -230,6 +230,9 @@ class ExploreGridItem: NSCollectionViewItem {
     private var kfDownloadTask: Kingfisher.DownloadTask?
     /// 当前正在加载（或已加载）的图片 URL，用于 tab 切回时跳过重复的 Kingfisher 请求
     private var currentLoadingURL: URL?
+    private var currentLoadingURLs: [URL] = []
+    /// 是否有图片加载任务正在执行；失败结束后清零，避免失败卡片被 currentLoadingURL 永久锁死在空白态。
+    private var isLoadingImage = false
     /// 上次 loadImage 的目标点尺寸；bounds 变大后需要按新尺寸重解码
     private var currentLoadingTargetSize: CGSize = .zero
     /// 可见重配不经过 prepareForReuse；请求身份不能充当实际上屏图片的身份。
@@ -342,7 +345,9 @@ class ExploreGridItem: NSCollectionViewItem {
         kfDownloadTask = nil
         loadTask?.cancel()
         loadTask = nil
+        isLoadingImage = false
         currentLoadingURL = nil
+        currentLoadingURLs = []
         currentLoadingTargetSize = .zero
         // 先恢复快照再清空封面，避免动画帧残留到下一个 item
         stopGIFOverlayPlayback()
@@ -553,7 +558,9 @@ class ExploreGridItem: NSCollectionViewItem {
                 loadTask = nil
                 kfDownloadTask?.cancel()
                 kfDownloadTask = nil
+                isLoadingImage = false
                 currentLoadingURL = nil
+                currentLoadingURLs = []
                 currentLoadingTargetSize = .zero
                 currentLoadingImageIdentity = imageIdentity
                 displayedImageIdentity = nil
@@ -566,23 +573,70 @@ class ExploreGridItem: NSCollectionViewItem {
             width: max(targetSize.width, 64),
             height: max(targetSize.height, 64)
         )
-        // URL、模型身份相同且目标尺寸没有明显变大时跳过（tab 切回 / 重复 configure）。
+        // 量化到 32pt 档位，确保复用 cell 滚动往返时命中同一 DownsamplingImageProcessor 缓存键。
+        let quantizedSize = CGSize(
+            width: max(64, ceil(pointSize.width / 32) * 32),
+            height: max(64, ceil(pointSize.height / 32) * 32)
+        )
+        // 仅在「正在加载」或「已有图上屏」且 URL/模型身份一致时跳过重复请求；
+        // 若上一轮加载已失败（!isLoadingImage && coverImageView.image == nil），必须允许重试，
+        // 避免网络抖动/超时后卡片永久停在空白骨架。
+        // 仍在加载同一组 URL 时不因初排 bounds 小幅变大而中断在飞下载，减少反复重连。
         let sizeGrew =
-            pointSize.width > currentLoadingTargetSize.width + 24
-            || pointSize.height > currentLoadingTargetSize.height + 24
-        if urls.first == currentLoadingURL, currentLoadingImageIdentity == imageIdentity, !sizeGrew {
-            return
+            quantizedSize.width > currentLoadingTargetSize.width + 32
+            || quantizedSize.height > currentLoadingTargetSize.height + 32
+        let sameRequest = urls == currentLoadingURLs && currentLoadingImageIdentity == imageIdentity
+        if sameRequest {
+            if isLoadingImage {
+                return
+            }
+            if coverImageView.image != nil, !sizeGrew {
+                return
+            }
         }
 
         let scale = view.window?.backingScaleFactor
             ?? NSScreen.main?.backingScaleFactor
             ?? 2
-        // Kingfisher: maxPixelSize = max(size.w, size.h) * scaleFactor
-        // 点尺寸 + scaleFactor 才是正确像素预算；不要预先 * scale。
-        let neededPixelEdge = max(pointSize.width, pointSize.height) * scale
-        // 旧逻辑 0.55 太松：800px 源对 1440px 需求也会被当成“够了”直接停，竖卡必糊。
-        // 0.90 才算够清晰；达不到则继续试下一档（original）。
-        let goodEnoughPixelEdge = neededPixelEdge * 0.90
+        let processor: any ImageProcessor = preferGIFMiddleFrame
+            ? GIFAwareMiddleFrameImageProcessor(targetSize: quantizedSize, scaleFactor: CGFloat(scale))
+            : DownsamplingImageProcessor(size: quantizedSize)
+
+        // 同步命中内存缓存快路径：cell 复用滚回可视区时直接在同一帧上屏，不经过异步 Task 闪灰，也不重下网络。
+        let memoryCacheOptions: KingfisherOptionsInfo = [
+            .processor(processor),
+            .scaleFactor(CGFloat(scale))
+        ]
+        for candidateURL in urls {
+            if let cachedImage = ImageCache.default.retrieveImageInMemoryCache(
+                forKey: candidateURL.cacheKey,
+                options: memoryCacheOptions
+            ) {
+                let pixelWidth = cachedImage.size.width * scale
+                let pixelHeight = cachedImage.size.height * scale
+                let aspectMatched: Bool = {
+                    guard let preferredAspectRatio, pixelHeight > 0 else { return true }
+                    let imageAspect = pixelWidth / pixelHeight
+                    return abs(imageAspect - preferredAspectRatio) <= max(preferredAspectRatio, imageAspect) * 0.2
+                }()
+                if aspectMatched || urls.count == 1 {
+                    imageLoadGeneration &+= 1
+                    kfDownloadTask?.cancel()
+                    kfDownloadTask = nil
+                    loadTask?.cancel()
+                    loadTask = nil
+                    isLoadingImage = false
+                    currentLoadingImageIdentity = imageIdentity
+                    currentLoadingURL = urls.first
+                    currentLoadingURLs = urls
+                    currentLoadingTargetSize = quantizedSize
+                    coverImageView.image = cachedImage
+                    displayedImageIdentity = imageIdentity
+                    displayedIdentityImage = cachedImage
+                    return
+                }
+            }
+        }
 
         imageLoadGeneration &+= 1
         let generation = imageLoadGeneration
@@ -592,7 +646,9 @@ class ExploreGridItem: NSCollectionViewItem {
         }
         currentLoadingImageIdentity = imageIdentity
         currentLoadingURL = urls.first
-        currentLoadingTargetSize = pointSize
+        currentLoadingURLs = urls
+        currentLoadingTargetSize = quantizedSize
+        isLoadingImage = true
         // 取消上一轮的 Swift Task 与 Kingfisher 下载，避免重复下载堆积
         kfDownloadTask?.cancel()
         kfDownloadTask = nil
@@ -600,18 +656,20 @@ class ExploreGridItem: NSCollectionViewItem {
         loadTask = Task { [weak self] in
             guard let self, !Task.isCancelled, self.imageLoadGeneration == generation else { return }
 
+            // 注意：
+            // 1. DownsamplingImageProcessor / GIFAwareMiddleFrameImageProcessor 已通过 ImageIO
+            //    在后台线程完成解码，不再叠加 .backgroundDecode（避免二次 CGContext 解码开销，
+            //    以及部分 16bpc/非 RGB 图像创建 CGContext 失败导致空白）。
+            // 2. 开启 .cacheOriginalImage：即使窗口缩放导致目标档位变化，也直接从本地磁盘原始缓存
+            //    重解码，绝不重复发起网络下载（否则滚动往返 / 窗口缩放时卡片会重新变空等待）。
             let options: KingfisherOptionsInfo = [
-                .processor(
-                    preferGIFMiddleFrame
-                        ? GIFAwareMiddleFrameImageProcessor(targetSize: pointSize, scaleFactor: CGFloat(scale))
-                        : DownsamplingImageProcessor(size: pointSize)
-                ),
+                .processor(processor),
                 .scaleFactor(CGFloat(scale)),
-                .backgroundDecode,
-                .retryStrategy(DelayRetryStrategy(maxRetryCount: 1, retryInterval: .seconds(0.5))),
+                .cacheOriginalImage,
+                .retryStrategy(DelayRetryStrategy(maxRetryCount: 2, retryInterval: .accumulated(1.0))),
                 .requestModifier(AnyModifier { request in
                     var req = request
-                    req.timeoutInterval = 30
+                    req.timeoutInterval = 45
                     if let host = req.url?.host?.lowercased() {
                         if host.contains("steam") || host.contains("akamaihd") {
                             req.setValue("https://steamcommunity.com/", forHTTPHeaderField: "Referer")
@@ -648,11 +706,10 @@ class ExploreGridItem: NSCollectionViewItem {
                 })
             ]
 
-            // 选最清晰的一档：达到 goodEnough 立即停；否则保留边缘最大的结果。
-            // image.size 在 macOS 上多为点，乘 scale 估像素边。
-            // preferredAspectRatio 提供时按「比例匹配 > 像素边」两级评分：
-            // 比例不匹配的候选（如竖卡上的 16:9 横裁 lg）再大也不选，
-            // 否则 fill 会把它裁成中间一条；比例接近的允许 fill 微裁换更高清晰度。
+            // 候选按「首选缩略图 → 兜底缩略图」排序：
+            // - preferredAspectRatio == nil：命中首个成功候选即停，不浪费带宽请求兜底 URL；
+            // - preferredAspectRatio != nil：命中首个比例匹配的缩略图即停；若当前候选比例失配
+            //   （如竖卡命中了横裁 lg），先保底显示，仅当后续仍有候选时再继续找匹配比例的缩略图。
             var bestImage: NSImage?
             var bestEdge: CGFloat = 0
             var bestAspectMatched = preferredAspectRatio == nil
@@ -687,10 +744,7 @@ class ExploreGridItem: NSCollectionViewItem {
                     bestImage = image
                     bestEdge = imageEdge
                     bestAspectMatched = aspectMatched
-                    // 渐进上屏（仅比例优先模式，即壁纸网格）：低清保底候选一到就先显示，
-                    // 高清 full 原图下载完成后由后续迭代原地升级，避免竖卡长时间停在骨架。
-                    // Media/Anime 未传 preferredAspectRatio，保持旧的「循环结束统一上屏」行为。
-                    if preferredAspectRatio != nil, aspectMatched, !Task.isCancelled {
+                    if preferredAspectRatio != nil, !Task.isCancelled {
                         let candidate = image
                         _ = await MainActor.run { [weak self] in
                             guard let self, !Task.isCancelled, self.imageLoadGeneration == generation else { return }
@@ -700,7 +754,7 @@ class ExploreGridItem: NSCollectionViewItem {
                         }
                     }
                 }
-                if aspectMatched, imageEdge >= goodEnoughPixelEdge {
+                if aspectMatched {
                     break
                 }
             }
@@ -714,9 +768,34 @@ class ExploreGridItem: NSCollectionViewItem {
             // Kingfisher 完成的句柄本身是死的，cancel 是 no-op；留着无害，
             // 由下次 loadImage / prepareForReuse / deinit 自然覆盖即可。
 
-            guard let finalImage = bestImage, !Task.isCancelled, self.imageLoadGeneration == generation else { return }
+            guard !Task.isCancelled, self.imageLoadGeneration == generation else { return }
+            guard let finalImage = bestImage else {
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.imageLoadGeneration == generation else { return }
+                    self.isLoadingImage = false
+                    // 所有候选都失败时清空当前加载签名，确保后续布局/重配/返回可见时能自动重试。
+                    self.currentLoadingURL = nil
+                    self.currentLoadingURLs = []
+                    self.currentLoadingTargetSize = .zero
+                    self.currentLoadingImageIdentity = nil
+                }
+                AppLogger.throttled(
+                    .warn,
+                    .grid,
+                    key: "grid-cover-load-failed-\(urls.first?.host ?? "unknown")",
+                    interval: 15,
+                    "网格封面加载失败（全部候选不可用）",
+                    metadata: [
+                        "id": imageIdentity ?? "",
+                        "host": urls.first?.host ?? "",
+                        "candidates": urls.count
+                    ]
+                )
+                return
+            }
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled, self.imageLoadGeneration == generation else { return }
+                self.isLoadingImage = false
                 self.coverImageView.image = finalImage
                 self.displayedImageIdentity = imageIdentity
                 self.displayedIdentityImage = finalImage
@@ -757,7 +836,15 @@ class ExploreGridItem: NSCollectionViewItem {
                 with: .network(url),
                 options: options,
                 progressBlock: nil,
-                downloadTaskUpdated: nil
+                downloadTaskUpdated: { [weak self] newTask in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.imageLoadGeneration == generation else {
+                            newTask?.cancel()
+                            return
+                        }
+                        self.kfDownloadTask = newTask
+                    }
+                }
             ) { result in
                 switch result {
                 case .success(let value):

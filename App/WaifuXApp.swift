@@ -358,8 +358,8 @@ struct WaifuXApp {
         let downloader = KingfisherManager.shared.downloader
         let configuration = downloader.sessionConfiguration
         // 探索页的可见 cell、图片预取和分页请求共享该下载器；限制并发，
-        // 避免快速滚动时大量请求同时占用连接和解码内存。
-        configuration.httpMaximumConnectionsPerHost = 6
+        // 避免快速滚动时大量请求同时占用连接和解码内存；8 并发可覆盖 4 列两整行，减少慢代理排队超时。
+        configuration.httpMaximumConnectionsPerHost = 8
         configuration.waitsForConnectivity = true
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 180

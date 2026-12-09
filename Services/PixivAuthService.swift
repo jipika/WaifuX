@@ -38,6 +38,30 @@ class PixivAuthService: ObservableObject {
 
     private init() {}
 
+    /// 从 Pixiv Cookie 中提取已登录用户的数字 UID。
+    /// Pixiv 会给未登录游客也下发 32 位纯哈希 `PHPSESSID` 和 `device_token`；
+    /// 只有真实登录态的 `PHPSESSID` 为 `{numericUserID}_{hash}` 格式且未过期。
+    nonisolated static func authenticatedUserID(from cookies: [HTTPCookie], now: Date = Date()) -> String? {
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            guard domain == "pixiv.net" || domain.hasSuffix(".pixiv.net") else { continue }
+            guard cookie.name == "PHPSESSID" else { continue }
+            if let expires = cookie.expiresDate, expires <= now { continue }
+
+            let parts = cookie.value.split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  !parts[0].isEmpty,
+                  !parts[1].isEmpty,
+                  parts[0].allSatisfy(\.isASCII),
+                  parts[0].allSatisfy(\.isNumber),
+                  let uid = Int(parts[0]), uid > 0 else {
+                continue
+            }
+            return String(parts[0])
+        }
+        return nil
+    }
+
     // MARK: - Public API
 
     /// 检查当前登录状态（从 HTTPCookieStorage 读取 cookie）
@@ -45,7 +69,7 @@ class PixivAuthService: ObservableObject {
         isCheckingLoginState = true
         defer { isCheckingLoginState = false }
 
-        // 检查 HTTPCookieStorage.shared 中是否有 Pixiv 的 session cookie
+        // 检查 HTTPCookieStorage.shared 中是否有已登录的 Pixiv PHPSESSID
         let cookies = HTTPCookieStorage.shared.cookies ?? []
         let pixivCookies = cookies.filter { cookie in
             cookieDomains.contains(where: { cookie.domain.hasSuffix($0) || cookie.domain == $0 })
@@ -65,30 +89,21 @@ class PixivAuthService: ObservableObject {
         }
         #endif
 
-        // 检查是否有 PHPSESSID 或 device_token 等关键 cookie
-        let hasSessionCookie = pixivCookies.contains { cookie in
-            cookie.name == userIDCookieName || cookie.name == "device_token" || cookie.name == "login_remember"
-        }
-
-        if hasSessionCookie {
-            // 尝试从 cookie 中提取用户 ID
-            if let sessionCookie = pixivCookies.first(where: { $0.name == userIDCookieName }) {
-                // PHPSESSID 格式通常是 {userID}_{hash}
-                let parts = sessionCookie.value.split(separator: "_")
-                if let firstPart = parts.first, let _ = Int(firstPart) {
-                    pixivUserID = String(firstPart)
-                }
+        if let userID = Self.authenticatedUserID(from: pixivCookies) {
+            if pixivUserID != userID {
+                pixivUserID = userID
+                pixivUserName = nil
             }
-            
+
             // 尝试获取用户名（如果还没有）
-            if pixivUserName == nil, let userID = pixivUserID {
+            if pixivUserName == nil {
                 await fetchUserInfo(userID: userID)
             }
-            
+
             isLoggedIn = true
             print("[PixivAuthService] 已登录, userID=\(pixivUserID ?? "unknown"), userName=\(pixivUserName ?? "unknown")")
         } else {
-            // 也检查 WKWebsiteDataStore 中是否有 cookie（尚未桥接的情况）
+            // 也检查 WKWebsiteDataStore 中是否有已登录 cookie（尚未桥接的情况）
             await checkWKWebViewCookies()
         }
     }
@@ -216,17 +231,24 @@ class PixivAuthService: ObservableObject {
         }
         #endif
 
-        let hasSessionCookie = pixivCookies.contains { cookie in
-            cookie.name == userIDCookieName || cookie.name == "device_token"
-        }
-
-        if hasSessionCookie {
+        if let userID = Self.authenticatedUserID(from: pixivCookies) {
             // 桥接到 HTTPCookieStorage
             await WebViewCookieSync.syncWKWebsiteDataStoreToSharedHTTPCookieStorage(
                 matchingDomains: ["pixiv.net", ".pixiv.net"]
             )
+            if pixivUserID != userID {
+                pixivUserID = userID
+                pixivUserName = nil
+            }
+            if pixivUserName == nil {
+                await fetchUserInfo(userID: userID)
+            }
             isLoggedIn = true
-            print("[PixivAuthService] 从 WKWebView cookie 恢复登录状态")
+            print("[PixivAuthService] 从 WKWebView cookie 恢复登录状态, userID=\(userID)")
+        } else {
+            isLoggedIn = false
+            pixivUserID = nil
+            pixivUserName = nil
         }
     }
 }

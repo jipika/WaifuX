@@ -35,8 +35,9 @@ final class MediaGridCell: ExploreGridItem {
         static let heartSymbolSize: CGFloat = 13
     }
 
-    private static let maxDecodeEdge: CGFloat = 1600
-    private static let minDecodeEdge: CGFloat = 640
+    /// 解码目标边长范围（**点**，非像素；ExploreGridItem.loadImage 会再按 `.scaleFactor(scale)` 乘以屏幕缩放）。
+    private static let maxDecodePointEdge: CGFloat = 800
+    private static let minDecodePointEdge: CGFloat = 320
     // 统一预算（与详情 / 库卡片一致）：probe 缓存 key 含这三个参数，
     // 各页错开任何一项都会互不命中，同一 GIF「网格会动、详情不动」。
     private static let maxAnimatedGIFBytes = AnimatedImageProbeCache.defaultMaxAnimatedGIFBytes
@@ -164,14 +165,15 @@ final class MediaGridCell: ExploreGridItem {
         trailingBadge.configure(text: showResolution ? resolutionText : nil)
         trailingBadge.isHidden = !showResolution
 
+        let imageURLs = preferredImageURLs(for: media)
         let targetSize = preferredImageTargetSize(for: media)
         lastImageTargetSize = targetSize
         // preferGIFMiddleFrame：poster 本身是 GIF 时静态封面取中间帧，
-        // 避免「前几帧全黑」的动图在非 hover 态常驻一张黑图。
+        // 避免「前几帧全黑」的动图在非 hover 态常驻一张黑图；已知静态封面跳过 GIF 解析开销。
         loadImage(
-            urls: preferredImageURLs(for: media),
+            urls: imageURLs,
             targetSize: targetSize,
-            preferGIFMiddleFrame: true,
+            preferGIFMiddleFrame: !Self.isKnownNonAnimatedCover(media, candidates: imageURLs),
             imageIdentity: media.id
         )
 
@@ -224,18 +226,19 @@ final class MediaGridCell: ExploreGridItem {
 
         layoutTopBadges(in: bounds)
 
-        // bounds 从占位尺寸变为真实尺寸时按新目标重载，避免一直用 minDecodeEdge 的糊图
+        // bounds 从占位尺寸变为真实尺寸时按新目标重载，避免一直用 minDecodePointEdge 的糊图
         if let media = currentMedia {
             let targetSize = preferredImageTargetSize(for: media)
             let sizeGrew =
                 targetSize.width > lastImageTargetSize.width + 24
                 || targetSize.height > lastImageTargetSize.height + 24
             if sizeGrew {
+                let imageURLs = preferredImageURLs(for: media)
                 lastImageTargetSize = targetSize
                 loadImage(
-                    urls: preferredImageURLs(for: media),
+                    urls: imageURLs,
                     targetSize: targetSize,
-                    preferGIFMiddleFrame: true,
+                    preferGIFMiddleFrame: !Self.isKnownNonAnimatedCover(media, candidates: imageURLs),
                     imageIdentity: media.id
                 )
             }
@@ -291,6 +294,9 @@ final class MediaGridCell: ExploreGridItem {
 
         let candidates = preferredImageURLs(for: media)
         guard let firstCandidate = candidates.first else { return }
+        // 已知静态非 GIF 封面（如 VSThemes / Wallsflow 的 .webp/.jpg）直接跳过预探测；
+        // Steam Workshop 无扩展名 UGC URL（.../ugc/<a>/<b>/）保留 64KB Range 预探测。
+        guard !Self.isKnownNonAnimatedCover(media, candidates: candidates) else { return }
         // 与 hover 路径同一判据：URL 自带 GIF 线索时 hover 本就不探测，无需预热。
         let needsProbe = candidates.allSatisfy { !Self.urlLooksLikeGIF($0) }
             && media.isAnimatedImage != true
@@ -344,6 +350,8 @@ final class MediaGridCell: ExploreGridItem {
         let candidates = hintedCandidates
             + allCandidates.filter { !hintedCandidates.contains($0) }
         guard !candidates.isEmpty else { return }
+        // 已知静态非 GIF 封面不触发 Range 探测，也不走 retrieveAnimatedGIFData 重复下载。
+        guard !Self.isKnownNonAnimatedCover(media, candidates: allCandidates) else { return }
         let needsProbe = hintedCandidates.isEmpty && media.isAnimatedImage != true
 
         hoverGIFFetchTask?.cancel()
@@ -405,6 +413,26 @@ final class MediaGridCell: ExploreGridItem {
             || value.contains("output-format=gif")
     }
 
+    private static func urlHasKnownStaticExtension(_ url: URL) -> Bool {
+        switch url.pathExtension.lowercased() {
+        case "webp", "jpg", "jpeg", "png", "avif", "heic", "heif", "bmp", "tif", "tiff":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 明确标为静态（`isAnimatedImage == false`）且不含 GIF 线索、同时来源确定无 GIF 封面或扩展名为静态图格式。
+    /// 保留 Steam Workshop 无扩展名 UGC URL（`…/ugc/<a>/<b>/`）的 Range 探测能力。
+    private static func isKnownNonAnimatedCover(_ media: MediaItem, candidates: [URL]) -> Bool {
+        guard media.isAnimatedImage == false else { return false }
+        guard !candidates.contains(where: urlLooksLikeGIF) else { return false }
+        if media.sourceName == VSThemesService.sourceName {
+            return true
+        }
+        return !candidates.isEmpty && candidates.allSatisfy(urlHasKnownStaticExtension)
+    }
+
     private func teardownHoverGIFPlayback() {
         hoverGIFFetchTask?.cancel()
         hoverGIFFetchTask = nil
@@ -435,11 +463,11 @@ final class MediaGridCell: ExploreGridItem {
         return urls
     }
 
+    /// 计算降采样目标尺寸（**点**，非像素；ExploreGridItem.loadImage 会再叠 `.scaleFactor(scale)`）。
     private func preferredImageTargetSize(for media: MediaItem) -> CGSize {
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
-        let displayWidth = max(coverImageView.bounds.width, 320) * scale
-        let displayHeight = max(coverImageView.bounds.height, 200) * scale
-        let displayAspect = max(coverImageView.bounds.width, 320) / max(coverImageView.bounds.height, 200)
+        let displayWidth = max(coverImageView.bounds.width, 320)
+        let displayHeight = max(coverImageView.bounds.height, 200)
+        let displayAspect = displayWidth / displayHeight
         let sourceAspect = parsedAspectRatio(for: media) ?? displayAspect
 
         var requiredEdge = max(displayWidth, displayHeight)
@@ -450,7 +478,7 @@ final class MediaGridCell: ExploreGridItem {
             requiredEdge = max(requiredEdge, displayHeight * sourceAspect)
         }
 
-        let clampedEdge = min(max(requiredEdge.rounded(.up), Self.minDecodeEdge), Self.maxDecodeEdge)
+        let clampedEdge = min(max(requiredEdge.rounded(.up), Self.minDecodePointEdge), Self.maxDecodePointEdge)
         return CGSize(width: clampedEdge, height: clampedEdge)
     }
 

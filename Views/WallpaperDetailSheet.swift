@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import Kingfisher
 
 // MARK: - 壁纸详情页 - macOS 26 Liquid Glass 沉浸式全屏风格
@@ -47,8 +48,14 @@ struct WallpaperDetailSheet: View {
     @State private var showDeleteConfirm = false
     /// 竖图模式下全分辨率图加载一次，供模糊延伸层与主图层共用
     @State private var sharedPortraitImage: NSImage?
+    /// 已加载竖图对应的壁纸 ID 与 URL（用于高清原地升级时不闪黑，且避免重复请求）
+    @State private var loadedPortraitItemID: String?
+    @State private var loadedPortraitURL: URL?
     /// 竖图加载任务跟踪，防止快速切换时旧任务覆盖新图片
     @State private var portraitLoadTask: Task<Void, Never>?
+    /// Pixiv Ugoira 预览帧序列与加载任务（未下载时播 ZIP 帧序列，已下载时播本地 MP4）
+    @State private var ugoiraSequence: PixivUgoiraPreviewSequence?
+    @State private var ugoiraLoadTask: Task<Void, Never>?
 
     // MARK: - 键盘快捷键与滑动动画
     @State private var keyboardMonitor: Any?
@@ -344,10 +351,20 @@ struct WallpaperDetailSheet: View {
             if !isLocalFile {
                 fetchDetailAndUpdateUploader()
             }
+            loadUgoiraAnimationIfNeeded()
         }
         .onChange(of: wallpaper.id) { _, id in
             transitionSeed = nil
             onDisplayedWallpaperChange?(id)
+            if !isLocalFile {
+                fetchDetailAndUpdateUploader()
+            }
+            loadUgoiraAnimationIfNeeded()
+        }
+        .onChange(of: wallpaper.isPixivUgoira) { _, isUgoira in
+            if isUgoira {
+                loadUgoiraAnimationIfNeeded()
+            }
         }
         .onChange(of: viewModel.wallpapers) { _, newWallpapers in
             // 本地上下文模式下不跟随线上列表变化
@@ -361,6 +378,9 @@ struct WallpaperDetailSheet: View {
             isVisible = false
             portraitLoadTask?.cancel()
             portraitLoadTask = nil
+            ugoiraLoadTask?.cancel()
+            ugoiraLoadTask = nil
+            ugoiraSequence = nil
             // 清理预加载任务
             preloadTask?.cancel()
             ForegroundPrefetchManager.shared.stop(namespace: prefetchNamespace)
@@ -395,12 +415,90 @@ struct WallpaperDetailSheet: View {
         contextWallpapers ?? viewModel.wallpapers
     }
 
-    /// 主壁纸 URL（本地已下载文件优先，避免已下载壁纸仍从网络加载）
+    /// 主壁纸 URL（本地已下载静图优先；Ugoira 本地文件为 MP4，静图打底仍走网络封面）
     private var heroImageURL: URL? {
-        if let localURL = viewModel.localFileURLIfAvailable(for: wallpaper) {
+        if !wallpaper.isPixivUgoira,
+           let localURL = viewModel.localFileURLIfAvailable(for: wallpaper) {
             return localURL
         }
         return wallpaper.fullImageURL ?? wallpaper.thumbURL
+    }
+
+    private var pixivRawIllustID: String? {
+        guard isPixivWallpaper else { return nil }
+        let raw = wallpaper.id.hasPrefix("pixiv_")
+            ? String(wallpaper.id.dropFirst("pixiv_".count))
+            : wallpaper.id
+        return raw.isEmpty ? nil : raw
+    }
+
+    /// 已下载到动态壁纸库的 Pixiv Ugoira 本地 MP4 URL
+    private var localUgoiraVideoURL: URL? {
+        _ = viewModel.libraryContentRevision
+        guard wallpaper.isPixivUgoira else { return nil }
+        return viewModel.localFileURLIfAvailable(for: wallpaper)
+    }
+
+    private func loadUgoiraAnimationIfNeeded() {
+        ugoiraLoadTask?.cancel()
+        ugoiraLoadTask = nil
+
+        guard wallpaper.isPixivUgoira, let rawID = pixivRawIllustID else {
+            ugoiraSequence = nil
+            return
+        }
+
+        // 已有本地合成 MP4 时直接播硬件解码视频，无需再下预览 ZIP
+        if localUgoiraVideoURL != nil {
+            ugoiraSequence = nil
+            return
+        }
+
+        if ugoiraSequence?.illustID == rawID {
+            return
+        }
+        ugoiraSequence = nil
+
+        let expectedWallpaperID = wallpaper.id
+        ugoiraLoadTask = Task {
+            do {
+                let sequence = try await PixivService.shared.loadUgoiraPreview(id: rawID)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard wallpaper.id == expectedWallpaperID else { return }
+                    ugoiraSequence = sequence
+                    isImageLoaded = true
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                AppLogger.warn(.wallpaper, "Pixiv Ugoira 预览帧加载失败，保留静态首帧",
+                    metadata: ["wallpaperID": expectedWallpaperID, "error": error.localizedDescription])
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ugoiraAnimationOverlay(width: CGFloat, height: CGFloat, fillsBounds: Bool) -> some View {
+        if let localVideoURL = localUgoiraVideoURL {
+            PixivUgoiraLoopingVideoView(
+                url: localVideoURL,
+                fillsBounds: fillsBounds,
+                isActive: isVisible
+            )
+            .frame(width: width, height: height)
+            .clipped()
+            .allowsHitTesting(false)
+        } else if let sequence = ugoiraSequence, sequence.illustID == pixivRawIllustID {
+            PixivUgoiraFramePlayerView(
+                sequence: sequence,
+                fillsBounds: fillsBounds,
+                isActive: isVisible
+            )
+            .frame(width: width, height: height)
+            .clipped()
+            .allowsHitTesting(false)
+        }
     }
 
     private var isPortraitWallpaper: Bool {
@@ -423,38 +521,44 @@ struct WallpaperDetailSheet: View {
                 ? WallpaperTransitionImageLoader.targetPixelSize(viewportSize: CGSize(width: width, height: viewH), displayScale: displayScale)
                 : CGSize(width: width * displayScale, height: viewH * displayScale)
             // 使用 Kingfisher 加载，有可靠的回调
-            KFImage(heroImageURL)
-                .setProcessor(DownsamplingImageProcessor(size: downsampleSize))
-                .scaleFactor(1)
-                .backgroundDecode()
-                // KF removes its placeholder as soon as loading finishes. A second fade would
-                // expose black after the morph's own image handoff, so this entry owns the fade.
-                .fade(duration: usesCardTransition && imageItemID == initialWallpaper.id ? 0 : 0.3)
-                .onSuccess { result in
-                    guard wallpaper.id == imageItemID else { return }
-                    isImageLoaded = true
-                    onTransitionImageReady?(imageItemID, result.image)
-                    transitionSeed = nil
-                }
-                .onFailure { _ in
-                    guard wallpaper.id == imageItemID else { return }
-                    isImageLoaded = true
-                }
-                .placeholder { _ in
-                    if let seed = activeTransitionSeed {
-                        Image(nsImage: seed)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: width, height: viewH)
-                            .clipped()
-                    } else {
-                        Color.clear
+            ZStack {
+                KFImage(heroImageURL)
+                    .setProcessor(DownsamplingImageProcessor(size: downsampleSize))
+                    .scaleFactor(1)
+                    .backgroundDecode()
+                    // KF removes its placeholder as soon as loading finishes. A second fade would
+                    // expose black after the morph's own image handoff, so this entry owns the fade.
+                    .fade(duration: usesCardTransition && imageItemID == initialWallpaper.id ? 0 : 0.3)
+                    .onSuccess { result in
+                        guard wallpaper.id == imageItemID else { return }
+                        isImageLoaded = true
+                        onTransitionImageReady?(imageItemID, result.image)
+                        transitionSeed = nil
                     }
+                    .onFailure { _ in
+                        guard wallpaper.id == imageItemID else { return }
+                        isImageLoaded = true
+                    }
+                    .placeholder { _ in
+                        if let seed = activeTransitionSeed {
+                            Image(nsImage: seed)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: width, height: viewH)
+                                .clipped()
+                        } else {
+                            Color.clear
+                        }
+                    }
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: width, height: viewH)
+                    .clipped()
+
+                if wallpaper.isPixivUgoira {
+                    ugoiraAnimationOverlay(width: width, height: viewH, fillsBounds: true)
                 }
-                .resizable()
-                .scaledToFill()
-                .frame(width: width, height: viewH)
-                .clipped()
+            }
         }
     }
 
@@ -482,6 +586,11 @@ struct WallpaperDetailSheet: View {
                     .frame(width: width, height: height)
                     .shadow(color: Color.black.opacity(0.32), radius: 42, y: 18)
             }
+
+            if wallpaper.isPixivUgoira {
+                ugoiraAnimationOverlay(width: width, height: height, fillsBounds: false)
+                    .shadow(color: Color.black.opacity(0.32), radius: 42, y: 18)
+            }
             // 图片未加载时保持黑色背景（LoadingOverlay 覆盖期间不可见）
 
             LinearGradient(
@@ -502,23 +611,33 @@ struct WallpaperDetailSheet: View {
         .onChange(of: wallpaper.id) { _, _ in
             loadPortraitImage(viewportSize: CGSize(width: width, height: height))
         }
+        .onChange(of: heroImageURL) { _, _ in
+            loadPortraitImage(viewportSize: CGSize(width: width, height: height), preserveExistingOnUpgrade: true)
+        }
         .onAppear {
             loadPortraitImage(viewportSize: CGSize(width: width, height: height))
         }
     }
 
     /// 竖图专用：通过 Kingfisher 下载/缓存一次全分辨率图，供两个图层共用
-    private func loadPortraitImage(viewportSize: CGSize) {
+    private func loadPortraitImage(viewportSize: CGSize, preserveExistingOnUpgrade: Bool = false) {
         guard let url = heroImageURL else {
             isImageLoaded = true
             return
         }
+        let itemID = wallpaper.id
+        if loadedPortraitItemID == itemID, loadedPortraitURL == url, sharedPortraitImage != nil {
+            return
+        }
         // 取消前一次加载任务，避免快速切换时旧结果覆盖新壁纸
         portraitLoadTask?.cancel()
-        // 重置共享图片（触发黑色背景，LoadingOverlay 保持显示）
-        sharedPortraitImage = nil
-        isImageLoaded = activeTransitionSeed != nil
-        let itemID = wallpaper.id
+        let keepExisting = preserveExistingOnUpgrade && loadedPortraitItemID == itemID && sharedPortraitImage != nil
+        if !keepExisting {
+            // 重置共享图片（触发黑色背景，LoadingOverlay 保持显示）
+            sharedPortraitImage = nil
+            loadedPortraitURL = nil
+            isImageLoaded = activeTransitionSeed != nil
+        }
         let downsampleSize = WallpaperTransitionImageLoader.targetPixelSize(viewportSize: viewportSize, displayScale: displayScale)
 
         portraitLoadTask = Task {
@@ -535,6 +654,8 @@ struct WallpaperDetailSheet: View {
                 await MainActor.run {
                     guard !Task.isCancelled, wallpaper.id == itemID else { return }
                     sharedPortraitImage = result.image
+                    loadedPortraitItemID = itemID
+                    loadedPortraitURL = url
                     isImageLoaded = true
                     onTransitionImageReady?(itemID, result.image)
                     transitionSeed = nil
@@ -1286,6 +1407,7 @@ struct WallpaperDetailSheet: View {
 
     private var isPixivWallpaper: Bool {
         wallpaper.source?.caseInsensitiveCompare("pixiv") == .orderedSame
+            || wallpaper.id.hasPrefix("pixiv_")
     }
 
     private var authorIdentifier: String? {
@@ -1323,6 +1445,9 @@ struct WallpaperDetailSheet: View {
     }
 
     private var fileTypeLabel: String {
+        if wallpaper.isPixivUgoira {
+            return localUgoiraVideoURL != nil ? "MP4" : "UGOIRA"
+        }
         guard let fileType = wallpaper.fileType, !fileType.isEmpty else {
             return "JPEG"
         }
@@ -1423,20 +1548,125 @@ struct WallpaperDetailSheet: View {
     /// 调用 Wallhaven 详情 API 获取完整数据（含 uploader），更新当前壁纸
     private func fetchDetailAndUpdateUploader() {
         if isPixivWallpaper {
-            guard wallpaper.uploader == nil || wallpaper.pixivAuthorID == nil else { return }
-            let rawID = wallpaper.id.replacingOccurrences(of: "pixiv_", with: "")
+            let needsAuthor = wallpaper.uploader == nil || wallpaper.pixivAuthorID == nil
+            let needsHigherRes = !PixivService.isConfirmedOriginalURL(wallpaper.thumbs.original)
+                || PixivService.isLowResThumbnailURL(wallpaper.path)
+            guard needsAuthor || needsHigherRes else { return }
+
+            let currentID = wallpaper.id
+            let rawID = currentID.hasPrefix("pixiv_")
+                ? String(currentID.dropFirst("pixiv_".count))
+                : currentID
             guard !rawID.isEmpty else { return }
+            let knownURLs = [wallpaper.thumbs.original, wallpaper.path, wallpaper.thumbs.large]
+                .filter { !$0.isEmpty }
+            let currentPath = wallpaper.path
 
             Task {
-                do {
-                    let detail = try await PixivService.shared.illustDetail(id: rawID)
-                    await MainActor.run {
-                        guard resolvedWallpaper.id == "pixiv_\(rawID)" else { return }
-                        resolvedWallpaper = detail.toWallpaper()
+                if needsAuthor {
+                    do {
+                        let detail = try await PixivService.shared.illustDetail(id: rawID)
+                        let needsPages = detail.urls.original.map { !PixivService.isConfirmedOriginalURL($0) } ?? true
+                        let pages: [PixivMangaPageEntry]? = needsPages
+                            ? (try? await PixivService.shared.mangaPages(id: rawID))
+                            : nil
+                        let fetched = detail.toWallpaper(resolvedPages: pages)
+                        await MainActor.run {
+                            guard resolvedWallpaper.id == currentID else { return }
+                            let mergedUploader = resolvedWallpaper.uploader ?? fetched.uploader
+                            resolvedWallpaper = Wallpaper(
+                                id: fetched.id,
+                                title: fetched.title ?? resolvedWallpaper.title,
+                                url: fetched.url,
+                                shortUrl: fetched.shortUrl,
+                                views: fetched.views,
+                                favorites: fetched.favorites,
+                                downloads: fetched.downloads,
+                                source: fetched.source,
+                                purity: fetched.purity,
+                                category: fetched.category,
+                                dimensionX: fetched.dimensionX > 0 ? fetched.dimensionX : resolvedWallpaper.dimensionX,
+                                dimensionY: fetched.dimensionY > 0 ? fetched.dimensionY : resolvedWallpaper.dimensionY,
+                                resolution: fetched.dimensionX > 0 ? fetched.resolution : resolvedWallpaper.resolution,
+                                ratio: fetched.dimensionX > 0 ? fetched.ratio : resolvedWallpaper.ratio,
+                                fileSize: fetched.fileSize,
+                                fileType: fetched.fileType,
+                                createdAt: fetched.createdAt ?? resolvedWallpaper.createdAt,
+                                colors: resolvedWallpaper.colors.isEmpty ? fetched.colors : resolvedWallpaper.colors,
+                                path: fetched.path.isEmpty ? resolvedWallpaper.path : fetched.path,
+                                thumbs: Wallpaper.Thumbs(
+                                    large: fetched.thumbs.large.isEmpty ? resolvedWallpaper.thumbs.large : fetched.thumbs.large,
+                                    original: fetched.thumbs.original.isEmpty ? resolvedWallpaper.thumbs.original : fetched.thumbs.original,
+                                    small: fetched.thumbs.small.isEmpty ? resolvedWallpaper.thumbs.small : fetched.thumbs.small
+                                ),
+                                tags: fetched.tags ?? resolvedWallpaper.tags,
+                                uploader: mergedUploader,
+                                pixivAuthorID: fetched.pixivAuthorID ?? resolvedWallpaper.pixivAuthorID,
+                                pixivIllustType: fetched.pixivIllustType ?? resolvedWallpaper.pixivIllustType
+                            )
+                        }
+                        return
+                    } catch {
+                        AppLogger.warn(.wallpaper, "获取 Pixiv 作品详情失败，尝试升级高清预览",
+                            metadata: ["wallpaperID": currentID, "error": error.localizedDescription])
                     }
-                } catch {
-                    AppLogger.warn(.wallpaper, "获取 Pixiv 作品详情失败（不影响浏览）",
-                        metadata: ["wallpaperID": wallpaper.id, "error": error.localizedDescription])
+                }
+
+                // 榜单/搜索项自带 uploader，但 path 是 c/480x960 或 c/250x250 缩略图；
+                // 优先走 /pages 轻量接口补齐真实原图/高清链接，失败时退回 master1200 推导。
+                let resolved = await PixivService.shared.resolveImageURLs(id: rawID, knownURLs: knownURLs)
+                let bestOriginal = resolved.original
+                let bestRegular = resolved.regular ?? PixivService.masterPreviewURL(from: currentPath)
+                let bestPath = bestOriginal ?? bestRegular
+                guard let bestPath, !bestPath.isEmpty else { return }
+
+                await MainActor.run {
+                    guard resolvedWallpaper.id == currentID else { return }
+                    let current = resolvedWallpaper
+                    let nextOriginal = bestOriginal ?? current.thumbs.original
+                    let nextLarge = bestRegular ?? current.thumbs.large
+                    guard bestPath != current.path || nextOriginal != current.thumbs.original else { return }
+
+                    let inferredFileType: String? = {
+                        switch ((bestOriginal ?? bestPath) as NSString).pathExtension.lowercased() {
+                        case "png": return "image/png"
+                        case "webp": return "image/webp"
+                        case "gif": return "image/gif"
+                        case "jpg", "jpeg": return "image/jpeg"
+                        default: return current.fileType
+                        }
+                    }()
+
+                    resolvedWallpaper = Wallpaper(
+                        id: current.id,
+                        title: current.title,
+                        url: current.url,
+                        shortUrl: current.shortUrl,
+                        views: current.views,
+                        favorites: current.favorites,
+                        downloads: current.downloads,
+                        source: current.source,
+                        purity: current.purity,
+                        category: current.category,
+                        dimensionX: current.dimensionX,
+                        dimensionY: current.dimensionY,
+                        resolution: current.resolution,
+                        ratio: current.ratio,
+                        fileSize: current.fileSize,
+                        fileType: inferredFileType,
+                        createdAt: current.createdAt,
+                        colors: current.colors,
+                        path: bestPath,
+                        thumbs: Wallpaper.Thumbs(
+                            large: nextLarge,
+                            original: nextOriginal,
+                            small: current.thumbs.small
+                        ),
+                        tags: current.tags,
+                        uploader: current.uploader,
+                        pixivAuthorID: current.pixivAuthorID,
+                        pixivIllustType: current.pixivIllustType
+                    )
                 }
             }
             return
@@ -1477,7 +1707,8 @@ struct WallpaperDetailSheet: View {
                             thumbs: updated.thumbs,
                             tags: updated.tags,
                             uploader: detail.uploader,
-                            pixivAuthorID: updated.pixivAuthorID
+                            pixivAuthorID: updated.pixivAuthorID,
+                            pixivIllustType: updated.pixivIllustType
                         )
                         resolvedWallpaper = newWallpaper
                         AppLogger.info(.wallpaper, "详情 API 返回 uploader",
@@ -1662,9 +1893,22 @@ struct WallpaperDetailSheet: View {
             return downloadedURL
         }
 
+        // 未下载的 Pixiv Ugoira：合成临时 MP4 供预览窗循环播放
+        if wallpaper.isPixivUgoira, let rawID = pixivRawIllustID {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("pixiv_ugoira_preview_\(rawID).mp4")
+            if FileManager.default.fileExists(atPath: tempURL.path),
+               PixivUgoiraPacker.isValidMP4File(at: tempURL) {
+                return tempURL
+            }
+            let result = try await PixivService.shared.downloadUgoiraMP4(id: rawID, outputURL: tempURL)
+            return result.fileURL
+        }
+
         // 未下载的网络壁纸：下载到临时目录
         let imageData = try await viewModel.downloadWallpaperData(wallpaper)
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(wallpaper.id).jpg")
+        let ext = WallpaperViewModel.detectedImageFileExtension(for: imageData) ?? wallpaper.fileExtension
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(wallpaper.id).\(ext)")
         try imageData.write(to: tempURL)
         return tempURL
     }
@@ -2327,5 +2571,218 @@ private struct LoadingOverlayView: View {
             }
         }
         .ignoresSafeArea()
+    }
+}
+
+// MARK: - Pixiv Ugoira 详情页原生播放器（零 SwiftUI 逐帧重绘）
+
+/// 按每帧真实 `delayMs` 定时切换 `layer.contents` 的轻量帧序列播放器。
+private struct PixivUgoiraFramePlayerView: NSViewRepresentable {
+    let sequence: PixivUgoiraPreviewSequence
+    let fillsBounds: Bool
+    let isActive: Bool
+
+    func makeNSView(context: Context) -> UgoiraFrameHostView {
+        let view = UgoiraFrameHostView()
+        view.update(sequence: sequence, fillsBounds: fillsBounds, isActive: isActive)
+        return view
+    }
+
+    func updateNSView(_ nsView: UgoiraFrameHostView, context: Context) {
+        nsView.update(sequence: sequence, fillsBounds: fillsBounds, isActive: isActive)
+    }
+
+    static func dismantleNSView(_ nsView: UgoiraFrameHostView, coordinator: ()) {
+        nsView.stop()
+    }
+
+    final class UgoiraFrameHostView: NSView {
+        private var currentIllustID: String?
+        private var frames: [PixivUgoiraPreviewFrame] = []
+        private var frameIndex: Int = 0
+        private var timer: DispatchSourceTimer?
+        private var isActive = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                pauseTimer()
+            } else if isActive {
+                scheduleNextFrame()
+            }
+        }
+
+        deinit {
+            timer?.cancel()
+            timer = nil
+        }
+
+        func update(sequence: PixivUgoiraPreviewSequence, fillsBounds: Bool, isActive: Bool) {
+            layer?.contentsGravity = fillsBounds ? .resizeAspectFill : .resizeAspect
+            let changed = currentIllustID != sequence.illustID || frames.count != sequence.frames.count
+            self.isActive = isActive
+            if changed {
+                pauseTimer()
+                currentIllustID = sequence.illustID
+                frames = sequence.frames
+                frameIndex = 0
+                renderCurrentFrame()
+            }
+            if isActive && window != nil {
+                if timer == nil {
+                    scheduleNextFrame()
+                }
+            } else {
+                pauseTimer()
+            }
+        }
+
+        func stop() {
+            isActive = false
+            pauseTimer()
+            frames = []
+            currentIllustID = nil
+            layer?.contents = nil
+        }
+
+        private func pauseTimer() {
+            timer?.cancel()
+            timer = nil
+        }
+
+        private func renderCurrentFrame() {
+            guard frames.indices.contains(frameIndex) else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.contents = frames[frameIndex].image
+            CATransaction.commit()
+        }
+
+        private func scheduleNextFrame() {
+            pauseTimer()
+            guard isActive, window != nil, frames.count > 1 else { return }
+            let delayMs = frames.indices.contains(frameIndex) ? frames[frameIndex].delayMs : 60
+            let source = DispatchSource.makeTimerSource(queue: .main)
+            source.schedule(deadline: .now() + .milliseconds(delayMs))
+            source.setEventHandler { [weak self] in
+                guard let self, self.isActive, self.window != nil, !self.frames.isEmpty else { return }
+                self.frameIndex = (self.frameIndex + 1) % self.frames.count
+                self.renderCurrentFrame()
+                self.scheduleNextFrame()
+            }
+            timer = source
+            source.resume()
+        }
+    }
+}
+
+/// 本地已下载 Ugoira MP4 的硬件解码静音循环播放器。
+private struct PixivUgoiraLoopingVideoView: NSViewRepresentable {
+    let url: URL
+    let fillsBounds: Bool
+    let isActive: Bool
+
+    func makeNSView(context: Context) -> UgoiraVideoHostView {
+        let view = UgoiraVideoHostView()
+        view.update(url: url, fillsBounds: fillsBounds, isActive: isActive)
+        return view
+    }
+
+    func updateNSView(_ nsView: UgoiraVideoHostView, context: Context) {
+        nsView.update(url: url, fillsBounds: fillsBounds, isActive: isActive)
+    }
+
+    static func dismantleNSView(_ nsView: UgoiraVideoHostView, coordinator: ()) {
+        nsView.tearDown()
+    }
+
+    final class UgoiraVideoHostView: NSView {
+        private var currentURL: URL?
+        private var queuePlayer: AVQueuePlayer?
+        private var looper: AVPlayerLooper?
+        private let playerLayer = AVPlayerLayer()
+        private var isActive = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.masksToBounds = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+            playerLayer.masksToBounds = true
+            layer?.addSublayer(playerLayer)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
+            CATransaction.commit()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                queuePlayer?.pause()
+            } else if isActive {
+                queuePlayer?.play()
+            }
+        }
+
+        deinit {
+            queuePlayer?.pause()
+            looper?.disableLooping()
+            // `dismantleNSView` 已在 MainActor 清理 `playerLayer.player = nil`；
+            // `AVPlayerLayer` 非 Sendable，Swift 6 下不能在 nonisolated deinit 中访问，
+            // 随视图销毁自动释放。
+        }
+
+        func update(url: URL, fillsBounds: Bool, isActive: Bool) {
+            playerLayer.videoGravity = fillsBounds ? .resizeAspectFill : .resizeAspect
+            self.isActive = isActive
+            if currentURL != url {
+                tearDown()
+                currentURL = url
+                let item = AVPlayerItem(url: url)
+                let player = AVQueuePlayer(playerItem: item)
+                player.isMuted = true
+                player.actionAtItemEnd = .none
+                player.preventsDisplaySleepDuringVideoPlayback = false
+                let looper = AVPlayerLooper(player: player, templateItem: item)
+                self.queuePlayer = player
+                self.looper = looper
+                playerLayer.player = player
+            }
+            if isActive && window != nil {
+                queuePlayer?.play()
+            } else {
+                queuePlayer?.pause()
+            }
+        }
+
+        func tearDown() {
+            queuePlayer?.pause()
+            looper?.disableLooping()
+            looper = nil
+            queuePlayer?.removeAllItems()
+            queuePlayer = nil
+            playerLayer.player = nil
+            currentURL = nil
+        }
     }
 }

@@ -155,6 +155,21 @@ actor WallsflowService {
         return isVideo && data.count < 1_000_000
     }
 
+    /// 站方显式封禁页指纹（2026-12-06 实测：Cloudflare Edge 下发手写 403 双语页，
+    /// 正文仅 ~195 字，直连与代理出口一致命中）。与按出口打分的托管挑战、200 诱饵页
+    /// 都不同：这是内容方的明确拒绝，任何重试 / 换出口 / 过挑战都没有意义。
+    nonisolated static func isSiteBanPage(_ html: String) -> Bool {
+        html.contains("Wallsflow content is not allowed in WaifuX")
+            || html.contains("WaifuX 未经授权使用 Wallsflow 的内容")
+    }
+
+    /// 命中封禁页即抛 `sourceBanned`；所有抓取出口共用，绝不交给解析器或回退链。
+    nonisolated static func rejectSiteBanPage(_ html: String, url: URL, via channel: String) throws -> String {
+        guard isSiteBanPage(html) else { return html }
+        print("[WallsflowService] 命中站方封禁页 | channel=\(channel) url=\(url.absoluteString) len=\(html.count)")
+        throw NetworkError.sourceBanned(message: LocalizationService.shared.t("error.sourceBanned.message"))
+    }
+
     /// ⚠️ 文档请求严禁携带 `Sec-Fetch-*` 与 `Upgrade-Insecure-Requests`（2026-10-15 探针实测）：
     /// URLSession 直连 + 完整头 = 403 挑战页；删掉 Sec-Fetch 组立即 200（108KB 列表页）。
     /// 机制与媒体头 Origin 教训同构：CF 对「自称浏览器导航、TLS 指纹却不是浏览器」
@@ -472,6 +487,8 @@ actor WallsflowService {
     /// ⚠️ 每一级出口都要过 `rejectDecoyPage`：诱饵页是 **200**，只靠状态码的
     /// 回退链会把它当成功直接交给解析器。
     func fetchHTML(from url: URL, referer: URL? = nil) async throws -> String {
+        // 站方已显式封禁：不再发起任何请求（含重试与 WebView 过挑战）。
+        try Self.throwIfSiteBanned()
         let browserUserAgent = await WallsflowWebFetcher.shared.currentUserAgent
         var headers = defaultHeaders
         if let referer { headers["Referer"] = referer.absoluteString }
@@ -484,13 +501,21 @@ actor WallsflowService {
             do {
                 let (data, response) = try await browserSession.data(for: request)
                 try Task.checkCancellation()
+                let body = String(decoding: data, as: UTF8.self)
+                if Self.isSiteBanPage(body) {
+                    Self.markSiteBanned()
+                    return try Self.rejectSiteBanPage(body, url: url, via: "browserSession")
+                }
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                       http.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() != "challenge" else {
                     throw WallsflowMediaPolicy.verificationRequired
                 }
-                return try Self.rejectDecoyPage(String(decoding: data, as: UTF8.self), url: url, via: "browserSession")
+                return try Self.rejectDecoyPage(body, url: url, via: "browserSession")
             } catch is DecoyPageError {
                 throw DecoyPageError(url: url, via: "browserSession")
+            } catch let banned as NetworkError where banned.isSourceBanned {
+                // 站方显式封禁与出口无关：不回退代理、不起 WebView。
+                throw banned
             } catch {
                 try Task.checkCancellation()
                 return try await WallsflowWebFetcher.shared.fetchHTML(from: url)
@@ -502,12 +527,16 @@ actor WallsflowService {
                 headers: headers,
                 bypassSystemProxy: true
             )
-            return try Self.rejectDecoyPage(html, url: url, via: "direct")
+            if Self.isSiteBanPage(html) { Self.markSiteBanned() }
+            return try Self.rejectDecoyPage(
+                Self.rejectSiteBanPage(html, url: url, via: "direct"), url: url, via: "direct")
         } catch is CancellationError {
             throw CancellationError()
         } catch is DecoyPageError {
             // 诱饵页与出口无关，换代理 / 开 WebView 都只会再拿到同一份，直接上报。
             throw DecoyPageError(url: url, via: "direct")
+        } catch let banned as NetworkError where banned.isSourceBanned {
+            throw banned
         } catch {
             print("[WallsflowService] 直连抓取失败，回退系统代理 | url=\(url.absoluteString) error=\(error.localizedDescription)")
             do {
@@ -516,15 +545,20 @@ actor WallsflowService {
                     headers: headers,
                     bypassSystemProxy: false
                 )
-                return try Self.rejectDecoyPage(html, url: url, via: "proxy")
+                if Self.isSiteBanPage(html) { Self.markSiteBanned() }
+                return try Self.rejectDecoyPage(
+                    Self.rejectSiteBanPage(html, url: url, via: "proxy"), url: url, via: "proxy")
             } catch is CancellationError {
                 throw CancellationError()
             } catch is DecoyPageError {
                 throw DecoyPageError(url: url, via: "proxy")
+            } catch let banned as NetworkError where banned.isSourceBanned {
+                throw banned
             } catch {
                 print("[WallsflowService] 系统代理仍失败，走 WebView 过挑战 | url=\(url.absoluteString) error=\(error.localizedDescription)")
                 let html = try await WallsflowWebFetcher.shared.fetchHTML(from: url)
-                return try Self.rejectDecoyPage(html, url: url, via: "webview")
+                return try Self.rejectDecoyPage(
+                    Self.rejectSiteBanPage(html, url: url, via: "webview"), url: url, via: "webview")
             }
         }
     }
@@ -542,12 +576,15 @@ actor WallsflowService {
     /// 所以第三级不是「WebView 直接 POST」，而是「WebView GET 任意页面取票
     /// （把 `cf_clearance` 与 WebView UA 同步进共享 cookie 存储）→ 重试 POST」。
     func fetchHTMLPost(from url: URL, formBody: [String: String]) async throws -> String {
+        try Self.throwIfSiteBanned()
         do {
             return try await postFormAttempt(url: url, formBody: formBody)
         } catch is CancellationError {
             throw CancellationError()
         } catch is DecoyPageError {
             throw DecoyPageError(url: url, via: "post-direct")
+        } catch let banned as NetworkError where banned.isSourceBanned {
+            throw banned
         } catch {
             print("[WallsflowService] 直连 POST 失败，回退系统代理 | url=\(url.absoluteString) error=\(error.localizedDescription)")
             do {
@@ -556,6 +593,8 @@ actor WallsflowService {
                 throw CancellationError()
             } catch is DecoyPageError {
                 throw DecoyPageError(url: url, via: "post-proxy")
+            } catch let banned as NetworkError where banned.isSourceBanned {
+                throw banned
             } catch {
                 print("[WallsflowService] 系统代理 POST 仍失败，WebView 取票后重试 | url=\(url.absoluteString) error=\(error.localizedDescription)")
                 _ = try await WallsflowWebFetcher.shared.fetchHTML(from: URL(string: Self.siteOrigin)!)
@@ -586,7 +625,10 @@ actor WallsflowService {
             headers: headers,
             bypassSystemProxy: bypassSystemProxy
         )
-        return try Self.rejectDecoyPage(html, url: url, via: bypassSystemProxy ? "post-direct" : "post-proxy")
+        if Self.isSiteBanPage(html) { Self.markSiteBanned() }
+        let channel = bypassSystemProxy ? "post-direct" : "post-proxy"
+        return try Self.rejectDecoyPage(
+            Self.rejectSiteBanPage(html, url: url, via: channel), url: url, via: channel)
     }
 
     /// Images and videos share the browser identity and the same bounded WebKit fallback.
@@ -596,6 +638,7 @@ actor WallsflowService {
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Data {
         try Task.checkCancellation()
+        try Self.throwIfSiteBanned()
         guard Self.isProtectedMediaURL(url) else { throw WallsflowError.invalidURL }
         // 诱饵媒体的封面/预览片全在 `/…/waifux/…` 下，且假 mp4 是结构合法的 15KB
         // ftyp（`isMedia` 会放行）。请求前直接拦，别浪费一次下载。
@@ -621,14 +664,26 @@ actor WallsflowService {
 
         if userAgent != nil {
             do {
-                let (file, response) = try await browserSession.download(for: request)
-                defer { try? FileManager.default.removeItem(at: file) }
+                // delegate 驱动下载：`download(for:)` 不报字节进度（同 NetworkService 修复）。
+                let result = try await ProgressDownload.download(
+                    request: request,
+                    configuration: browserSession.configuration.copy() as! URLSessionConfiguration,
+                    loadData: true,
+                    progress: progressHandler
+                )
+                let response = result.response
+                defer { try? FileManager.default.removeItem(at: result.fileURL) }
                 try Task.checkCancellation()
+                let data = result.data ?? Data()
+                // 封禁页先判：站方明确拒绝，重试 / 换出口 / 回退 WebKit 都无意义。
+                if Self.isSiteBanPage(String(decoding: data.prefix(4096), as: UTF8.self)) {
+                    Self.markSiteBanned()
+                    try Self.throwIfSiteBanned()
+                }
                 guard WallsflowMediaPolicy.accepts(response) else {
                     print("[WallsflowService] 媒体 browserSession 响应被拒 | status=\((response as? HTTPURLResponse)?.statusCode ?? -1) cf-mitigated=\((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "cf-mitigated") ?? "-") host=\(url.host ?? "")")
                     throw WallsflowMediaPolicy.verificationRequired
                 }
-                let data = try Data(contentsOf: file, options: [.mappedIfSafe])
                 // 诱饵先判：非媒体要走去下一级回退，诱饵是「再来一次也一样」。
                 guard !Self.isDecoyMedia(data, url: url) else {
                     print("[WallsflowService] 媒体 browserSession 命中诱饵 | len=\(data.count) host=\(url.host ?? "")")
@@ -640,6 +695,8 @@ actor WallsflowService {
                 }
                 progressHandler?(1)
                 return data
+            } catch let banned as NetworkError where banned.isSourceBanned {
+                throw banned
             } catch {
                 try Task.checkCancellation()
             }
@@ -650,9 +707,14 @@ actor WallsflowService {
                 do {
                     let data = try await networkService.fetchData(
                         from: url, headers: request.allHTTPHeaderFields ?? [:],
+                        progressHandler: progressHandler,
                         retryConfig: once, bypassSystemProxy: bypassProxy
                     )
                     try Task.checkCancellation()
+                    if Self.isSiteBanPage(String(decoding: data.prefix(4096), as: UTF8.self)) {
+                        Self.markSiteBanned()
+                        try Self.throwIfSiteBanned()
+                    }
                     guard !Self.isDecoyMedia(data, url: url) else {
                         print("[WallsflowService] 媒体 URLSession 命中诱饵 | bypass=\(bypassProxy) len=\(data.count) host=\(url.host ?? "")")
                         throw DecoyPageError(url: url, via: "media-direct")
@@ -668,6 +730,8 @@ actor WallsflowService {
                 } catch is DecoyPageError {
                     // 诱饵内容与出口无关，换代理只会再拿一份，直接上报。
                     throw DecoyPageError(url: url, via: "media-direct")
+                } catch let banned as NetworkError where banned.isSourceBanned {
+                    throw banned
                 } catch {
                     print("[WallsflowService] 媒体 URLSession 失败 | bypass=\(bypassProxy) host=\(url.host ?? "") error=\(error.localizedDescription)")
                     try Task.checkCancellation()
@@ -687,6 +751,20 @@ actor WallsflowService {
     func clearCache() {
         listCache.removeAll()
         detailCache.removeAll()
+        Self.clearSiteBan()
+    }
+
+    // MARK: - 站方封禁状态
+
+    /// 进程内缓存「站方已显式封禁」：命中后所有 Wallsflow 请求立即失败，
+    /// 不再打网络、不起 WebView；用户点重试（clearCache）时重新探测一次。
+    private nonisolated(unsafe) static var siteBanDetected = false
+
+    nonisolated static func markSiteBanned() { siteBanDetected = true }
+    nonisolated static func clearSiteBan() { siteBanDetected = false }
+    nonisolated static func throwIfSiteBanned() throws {
+        guard siteBanDetected else { return }
+        throw NetworkError.sourceBanned(message: LocalizationService.shared.t("error.sourceBanned.message"))
     }
 }
 
@@ -1464,6 +1542,14 @@ private extension WallsflowService {
 }
 
 // MARK: - 错误类型
+
+extension NetworkError {
+    /// 是否为「内容方显式封禁」错误：各回退链见到它必须直接上报，不得换出口重试。
+    var isSourceBanned: Bool {
+        if case .sourceBanned = self { return true }
+        return false
+    }
+}
 
 enum WallsflowError: LocalizedError, ParseFailureError {
     case parseFailed(String)

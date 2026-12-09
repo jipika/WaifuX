@@ -258,11 +258,11 @@ struct PixivIllustDetailBody: Decodable {
 }
 
 struct PixivIllustURLs: Decodable {
-    let mini: String
-    let thumb: String
-    let small: String
-    let regular: String
-    let original: String
+    let mini: String?
+    let thumb: String?
+    let small: String?
+    let regular: String?
+    let original: String?
 }
 
 struct PixivTagContainer: Decodable {
@@ -300,10 +300,10 @@ struct PixivMangaPageEntry: Decodable {
 }
 
 struct PixivMangaPageURLs: Decodable {
-    let thumbMini: String
-    let small: String
-    let regular: String
-    let original: String
+    let thumbMini: String?
+    let small: String?
+    let regular: String?
+    let original: String?
 
     enum CodingKeys: String, CodingKey {
         case thumbMini = "thumb_mini"
@@ -464,16 +464,16 @@ struct PixivSearchItem: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         
-        id = try container.decode(String.self, forKey: .id)
-        title = try container.decode(String.self, forKey: .title)
-        illustType = try container.decode(Int.self, forKey: .illustType)
+        id = Self.decodeLossyString(container, forKey: .id) ?? ""
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        illustType = try container.decodeIfPresent(Int.self, forKey: .illustType) ?? 0
         xRestrict = try container.decodeIfPresent(Int.self, forKey: .xRestrict) ?? 0
         restrict = try container.decodeIfPresent(Int.self, forKey: .restrict) ?? 0
         sl = try container.decodeIfPresent(Int.self, forKey: .sl) ?? 0
-        url = try container.decode(String.self, forKey: .url)
+        url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
         tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
-        userId = try container.decode(String.self, forKey: .userId)
-        userName = try container.decode(String.self, forKey: .userName)
+        userId = Self.decodeLossyString(container, forKey: .userId) ?? ""
+        userName = try container.decodeIfPresent(String.self, forKey: .userName) ?? ""
         width = try container.decodeIfPresent(Int.self, forKey: .width) ?? 0
         height = try container.decodeIfPresent(Int.self, forKey: .height) ?? 0
         pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1
@@ -484,6 +484,19 @@ struct PixivSearchItem: Decodable {
         createDate = try container.decodeIfPresent(String.self, forKey: .createDate) ?? ""
         isMasked = try container.decodeIfPresent(Bool.self, forKey: .isMasked) ?? false
         alt = try container.decodeIfPresent(String.self, forKey: .alt) ?? ""
+    }
+
+    private static func decodeLossyString(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> String? {
+        if let stringValue = try? container.decodeIfPresent(String.self, forKey: key) {
+            return stringValue
+        }
+        if let intValue = try? container.decodeIfPresent(Int64.self, forKey: key) {
+            return String(intValue)
+        }
+        return nil
     }
 }
 
@@ -511,6 +524,61 @@ struct PixivUserProfileResponse: Decodable {
 struct PixivUserProfileBody: Decodable {
     let illusts: [String: PixivUserIllustMeta?]?
     let manga: [String: PixivUserIllustMeta?]?
+
+    private enum CodingKeys: String, CodingKey {
+        case illusts
+        case manga
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = Int(stringValue)
+        }
+        init?(intValue: Int) {
+            self.stringValue = String(intValue)
+            self.intValue = intValue
+        }
+    }
+
+    /// Pixiv 后端为 PHP：作者没有漫画（或没有插画）时会返回空数组 `[]` 而非空对象 `{}`。
+    /// 直接按 `[String: PixivUserIllustMeta?]` 解码会在 `[]` 处抛 `typeMismatch` 导致整页失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        illusts = Self.decodeIDMap(from: container, forKey: .illusts)
+        manga = Self.decodeIDMap(from: container, forKey: .manga)
+    }
+
+    private static func decodeIDMap(
+        from container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> [String: PixivUserIllustMeta?]? {
+        guard container.contains(key),
+              (try? container.decodeNil(forKey: key)) != true else {
+            return nil
+        }
+        if let keyed = try? container.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: key) {
+            var result: [String: PixivUserIllustMeta?] = [:]
+            result.reserveCapacity(keyed.allKeys.count)
+            for itemKey in keyed.allKeys {
+                let meta = try? keyed.decodeIfPresent(PixivUserIllustMeta.self, forKey: itemKey)
+                result[itemKey.stringValue] = meta
+            }
+            return result
+        }
+        // PHP 空关联数组 `[]` 视为空字典
+        if var unkeyed = try? container.nestedUnkeyedContainer(forKey: key) {
+            while !unkeyed.isAtEnd {
+                _ = try? unkeyed.decode(EmptyDecodable.self)
+            }
+            return [:]
+        }
+        return nil
+    }
+
+    private struct EmptyDecodable: Decodable {}
 }
 
 struct PixivUserIllustMeta: Decodable {
@@ -525,6 +593,432 @@ struct PixivUserIllustsResponse: Decodable {
 
 struct PixivUserIllustsBody: Decodable {
     let works: [String: PixivSearchItem]
+
+    private enum CodingKeys: String, CodingKey {
+        case works
+    }
+
+    private struct DynamicCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = Int(stringValue)
+        }
+        init?(intValue: Int) {
+            self.stringValue = String(intValue)
+            self.intValue = intValue
+        }
+    }
+
+    /// 容错逐条解码：兼容 PHP 空数组 `[]`，且单条 `null` / 被屏蔽（`isMasked`）作品不会拖垮同批次其余作品。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard container.contains(.works),
+              (try? container.decodeNil(forKey: .works)) != true else {
+            works = [:]
+            return
+        }
+        if let keyed = try? container.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: .works) {
+            var decoded: [String: PixivSearchItem] = [:]
+            decoded.reserveCapacity(keyed.allKeys.count)
+            for itemKey in keyed.allKeys {
+                if let item = try? keyed.decodeIfPresent(PixivSearchItem.self, forKey: itemKey),
+                   !item.id.isEmpty {
+                    decoded[itemKey.stringValue] = item
+                }
+            }
+            works = decoded
+            return
+        }
+        works = [:]
+    }
+}
+
+// MARK: - Pixiv Ugoira（动图）元数据响应 (/ajax/illust/{id}/ugoira_meta)
+
+struct PixivUgoiraMetaResponse: Decodable, Sendable {
+    let error: Bool
+    let message: String
+    let body: PixivUgoiraMetaBody
+}
+
+struct PixivUgoiraMetaBody: Decodable, Sendable {
+    /// 600px 预览帧压缩包 URL（适合详情页快速起播）
+    let src: String
+    /// 原画质帧压缩包 URL（最高 1920x1080，适合下载合成 MP4）
+    let originalSrc: String
+    let mimeType: String
+    let frames: [PixivUgoiraFrame]
+
+    enum CodingKeys: String, CodingKey {
+        case src
+        case originalSrc
+        case mimeType = "mime_type"
+        case frames
+    }
+}
+
+struct PixivUgoiraFrame: Decodable, Hashable, Sendable {
+    let file: String
+    /// 帧停留时长（毫秒）
+    let delay: Int
+
+    var clampedDelayMs: Int {
+        max(16, min(delay, 10_000))
+    }
+
+    var delaySeconds: Double {
+        Double(clampedDelayMs) / 1000.0
+    }
+}
+
+// MARK: - Pixiv App API / HibiAPI 响应模型（免登录 R-18 榜单/搜索/详情/分镜/动图兜底）
+
+struct PixivAppIllustListResponse: Decodable, Sendable {
+    let illusts: [PixivAppIllust]
+    let nextUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case illusts
+        case nextUrl = "next_url"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        illusts = (try? c.decode([PixivAppIllust].self, forKey: .illusts)) ?? []
+        nextUrl = try? c.decodeIfPresent(String.self, forKey: .nextUrl)
+    }
+}
+
+struct PixivAppIllustResponse: Decodable, Sendable {
+    let illust: PixivAppIllust
+}
+
+struct PixivAppImageURLs: Decodable, Hashable, Sendable {
+    let squareMedium: String?
+    let medium: String?
+    let large: String?
+    let original: String?
+
+    enum CodingKeys: String, CodingKey {
+        case squareMedium = "square_medium"
+        case medium
+        case large
+        case original
+    }
+}
+
+struct PixivAppUserProfileImageURLs: Decodable, Hashable, Sendable {
+    let medium: String?
+}
+
+struct PixivAppUser: Decodable, Hashable, Sendable {
+    let id: Int
+    let name: String
+    let account: String?
+    let profileImageUrls: PixivAppUserProfileImageURLs?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, account
+        case profileImageUrls = "profile_image_urls"
+    }
+}
+
+struct PixivAppTag: Decodable, Hashable, Sendable {
+    let name: String
+    let translatedName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case translatedName = "translated_name"
+    }
+}
+
+struct PixivAppMetaSinglePage: Decodable, Hashable, Sendable {
+    let originalImageUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case originalImageUrl = "original_image_url"
+    }
+}
+
+struct PixivAppMetaPage: Decodable, Hashable, Sendable {
+    let imageUrls: PixivAppImageURLs
+
+    enum CodingKeys: String, CodingKey {
+        case imageUrls = "image_urls"
+    }
+}
+
+struct PixivAppIllust: Decodable, Hashable, Sendable {
+    let id: Int
+    let title: String
+    let type: String
+    let imageUrls: PixivAppImageURLs
+    let caption: String
+    let restrict: Int
+    let user: PixivAppUser
+    let tags: [PixivAppTag]
+    let createDate: String
+    let pageCount: Int
+    let width: Int
+    let height: Int
+    let sanityLevel: Int
+    let xRestrict: Int
+    let metaSinglePage: PixivAppMetaSinglePage?
+    let metaPages: [PixivAppMetaPage]
+    let totalView: Int
+    let totalBookmarks: Int
+    let totalComments: Int
+    let illustAiType: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, type, caption, restrict, user, tags, width, height
+        case imageUrls = "image_urls"
+        case createDate = "create_date"
+        case pageCount = "page_count"
+        case sanityLevel = "sanity_level"
+        case xRestrict = "x_restrict"
+        case metaSinglePage = "meta_single_page"
+        case metaPages = "meta_pages"
+        case totalView = "total_view"
+        case totalBookmarks = "total_bookmarks"
+        case totalComments = "total_comments"
+        case illustAiType = "illust_ai_type"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        type = (try? c.decode(String.self, forKey: .type)) ?? "illust"
+        imageUrls = (try? c.decode(PixivAppImageURLs.self, forKey: .imageUrls))
+            ?? PixivAppImageURLs(squareMedium: nil, medium: nil, large: nil, original: nil)
+        caption = (try? c.decode(String.self, forKey: .caption)) ?? ""
+        restrict = (try? c.decode(Int.self, forKey: .restrict)) ?? 0
+        user = (try? c.decode(PixivAppUser.self, forKey: .user))
+            ?? PixivAppUser(id: 0, name: "", account: nil, profileImageUrls: nil)
+        tags = (try? c.decode([PixivAppTag].self, forKey: .tags)) ?? []
+        createDate = (try? c.decode(String.self, forKey: .createDate)) ?? ""
+        pageCount = (try? c.decode(Int.self, forKey: .pageCount)) ?? 1
+        width = (try? c.decode(Int.self, forKey: .width)) ?? 0
+        height = (try? c.decode(Int.self, forKey: .height)) ?? 0
+        sanityLevel = (try? c.decode(Int.self, forKey: .sanityLevel)) ?? 2
+        xRestrict = (try? c.decode(Int.self, forKey: .xRestrict)) ?? 0
+        metaSinglePage = try? c.decodeIfPresent(PixivAppMetaSinglePage.self, forKey: .metaSinglePage)
+        metaPages = (try? c.decode([PixivAppMetaPage].self, forKey: .metaPages)) ?? []
+        totalView = (try? c.decode(Int.self, forKey: .totalView)) ?? 0
+        totalBookmarks = (try? c.decode(Int.self, forKey: .totalBookmarks)) ?? 0
+        totalComments = (try? c.decode(Int.self, forKey: .totalComments)) ?? 0
+        illustAiType = (try? c.decode(Int.self, forKey: .illustAiType)) ?? 0
+    }
+
+    var illustTypeInt: Int {
+        switch type.lowercased() {
+        case "manga": return 1
+        case "ugoira": return 2
+        default: return 0
+        }
+    }
+
+    var firstOriginalURL: String? {
+        if let single = Self.nonEmptyURL(metaSinglePage?.originalImageUrl) {
+            return single
+        }
+        if let firstPage = Self.nonEmptyURL(metaPages.first?.imageUrls.original) {
+            return firstPage
+        }
+        return nil
+    }
+
+    func toWallpaper() -> Wallpaper {
+        let resolution = "\(width)x\(height)"
+        let ratio = Self.calculateAspectRatio(width: width, height: height)
+        let purity = xRestrict > 0 ? "nsfw" : (sanityLevel >= 4 ? "sketchy" : "sfw")
+        let illustType = illustTypeInt
+
+        let thumbLarge = Self.nonEmptyURL(imageUrls.large)
+            ?? Self.nonEmptyURL(imageUrls.medium)
+            ?? Self.nonEmptyURL(imageUrls.squareMedium)
+            ?? firstOriginalURL
+            ?? ""
+        let thumbSmall = Self.nonEmptyURL(imageUrls.medium)
+            ?? Self.nonEmptyURL(imageUrls.squareMedium)
+            ?? thumbLarge
+        let originalURL = firstOriginalURL ?? thumbLarge
+        let inferredFileType = Self.inferMIMEType(from: originalURL)
+
+        return Wallpaper(
+            id: "pixiv_\(id)",
+            title: title,
+            url: "https://www.pixiv.net/artworks/\(id)",
+            shortUrl: nil,
+            views: totalView,
+            favorites: totalBookmarks,
+            downloads: nil,
+            source: "pixiv",
+            purity: purity,
+            category: illustType == 1 ? "manga" : (illustType == 2 ? "anime" : "general"),
+            dimensionX: width,
+            dimensionY: height,
+            resolution: resolution,
+            ratio: ratio,
+            fileSize: nil,
+            fileType: inferredFileType,
+            createdAt: createDate.isEmpty ? nil : createDate,
+            colors: [],
+            path: originalURL,
+            thumbs: Wallpaper.Thumbs(
+                large: thumbLarge,
+                original: originalURL,
+                small: thumbSmall
+            ),
+            tags: tags.map { Wallpaper.Tag(id: 0, name: $0.name, alias: $0.translatedName) },
+            uploader: pixivUploader(userName: user.name, profileImageURL: user.profileImageUrls?.medium ?? ""),
+            pixivAuthorID: user.id > 0 ? String(user.id) : nil,
+            pixivIllustType: illustType
+        )
+    }
+
+    func toMangaPages() -> [PixivMangaPageEntry] {
+        if !metaPages.isEmpty {
+            return metaPages.map { page in
+                PixivMangaPageEntry(
+                    urls: PixivMangaPageURLs(
+                        thumbMini: page.imageUrls.squareMedium,
+                        small: page.imageUrls.medium,
+                        regular: page.imageUrls.large,
+                        original: page.imageUrls.original
+                    ),
+                    width: width,
+                    height: height
+                )
+            }
+        }
+        if let original = firstOriginalURL ?? Self.nonEmptyURL(imageUrls.large) {
+            return [
+                PixivMangaPageEntry(
+                    urls: PixivMangaPageURLs(
+                        thumbMini: imageUrls.squareMedium,
+                        small: imageUrls.medium,
+                        regular: imageUrls.large ?? original,
+                        original: original
+                    ),
+                    width: width,
+                    height: height
+                )
+            ]
+        }
+        return []
+    }
+
+    func toIllustDetailBody() -> PixivIllustDetailBody {
+        let original = firstOriginalURL
+        let regular = Self.nonEmptyURL(imageUrls.large) ?? original
+        return PixivIllustDetailBody(
+            illustId: String(id),
+            illustTitle: title,
+            illustComment: caption,
+            description: caption,
+            illustType: illustTypeInt,
+            createDate: createDate,
+            uploadDate: createDate,
+            restrict: restrict,
+            xRestrict: xRestrict,
+            sl: sanityLevel,
+            urls: PixivIllustURLs(
+                mini: imageUrls.squareMedium,
+                thumb: imageUrls.squareMedium ?? imageUrls.medium,
+                small: imageUrls.medium,
+                regular: regular,
+                original: original
+            ),
+            tags: PixivTagContainer(
+                authorId: String(user.id),
+                isLocked: false,
+                tags: tags.map {
+                    PixivTagItem(
+                        tag: $0.name,
+                        locked: false,
+                        deletable: false,
+                        userId: nil,
+                        userName: nil
+                    )
+                }
+            ),
+            userId: String(user.id),
+            userName: user.name,
+            userAccount: user.account ?? "",
+            width: width,
+            height: height,
+            pageCount: pageCount,
+            bookmarkCount: totalBookmarks,
+            likeCount: totalBookmarks,
+            viewCount: totalView,
+            commentCount: totalComments,
+            aiType: illustAiType,
+            seriesNavData: nil
+        )
+    }
+
+    private static func nonEmptyURL(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func inferMIMEType(from urlString: String) -> String {
+        switch (urlString as NSString).pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "webp": return "image/webp"
+        case "gif": return "image/gif"
+        default: return "image/jpeg"
+        }
+    }
+
+    private static func calculateAspectRatio(width: Int, height: Int) -> String {
+        guard width > 0, height > 0 else { return "16:9" }
+        let g = gcd(width, height)
+        return "\(width / g):\(height / g)"
+    }
+
+    private static func gcd(_ a: Int, _ b: Int) -> Int {
+        b == 0 ? a : gcd(b, a % b)
+    }
+}
+
+struct PixivAppUgoiraMetadataResponse: Decodable, Sendable {
+    let ugoiraMetadata: PixivAppUgoiraMetadata
+
+    enum CodingKeys: String, CodingKey {
+        case ugoiraMetadata = "ugoira_metadata"
+    }
+}
+
+struct PixivAppUgoiraMetadata: Decodable, Sendable {
+    let zipUrls: [String: String]
+    let frames: [PixivUgoiraFrame]
+
+    enum CodingKeys: String, CodingKey {
+        case zipUrls = "zip_urls"
+        case frames
+    }
+
+    func toMetaBody() -> PixivUgoiraMetaBody? {
+        guard !frames.isEmpty,
+              let medium = zipUrls["medium"], !medium.isEmpty else {
+            return nil
+        }
+        let original = zipUrls["original"]
+            ?? medium.replacingOccurrences(of: "_ugoira600x600.zip", with: "_ugoira1920x1080.zip")
+        return PixivUgoiraMetaBody(
+            src: medium,
+            originalSrc: original,
+            mimeType: "image/jpeg",
+            frames: frames
+        )
+    }
 }
 
 // MARK: - Pixiv → Wallpaper 转换扩展
@@ -566,7 +1060,8 @@ extension PixivRankingItem {
             ),
             tags: tags.map { Wallpaper.Tag(id: 0, name: $0, alias: nil) },
             uploader: pixivUploader(userName: userName, profileImageURL: profileImg),
-            pixivAuthorID: String(userId)
+            pixivAuthorID: String(userId),
+            pixivIllustType: illustType
         )
     }
 
@@ -621,7 +1116,8 @@ extension PixivSearchItem {
             ),
             tags: tags.map { Wallpaper.Tag(id: 0, name: $0, alias: nil) },
             uploader: pixivUploader(userName: userName, profileImageURL: profileImageUrl),
-            pixivAuthorID: userId
+            pixivAuthorID: userId,
+            pixivIllustType: illustType
         )
     }
 
@@ -637,14 +1133,28 @@ extension PixivSearchItem {
 }
 
 extension PixivIllustDetailBody {
-    /// 转换为标准 Wallpaper 模型
-    func toWallpaper() -> Wallpaper {
+    /// 转换为标准 Wallpaper 模型。
+    /// - Parameter resolvedPages: 可选，`/ajax/illust/{id}/pages` 返回的分镜页列表。
+    ///   匿名访问 `sl >= 4` / 受限作品时，`/ajax/illust/{id}` 的 `urls` 五个字段会全部为 `null`，
+    ///   但 `/pages` 仍可拿到真实的 `original` / `regular` 原图 URL。
+    func toWallpaper(resolvedPages: [PixivMangaPageEntry]? = nil) -> Wallpaper {
         let resolution = "\(width)x\(height)"
         let ratio = Self.calculateAspectRatio(width: width, height: height)
         
         // xRestrict: 0=SFW, 1=R18(NSFW)
         // 注意：详情 API 不返回详细的 sexual 分级，只能区分 SFW/NSFW
         let purity = xRestrict > 0 ? "nsfw" : "sfw"
+
+        let firstPageURLs = resolvedPages?.first?.urls
+        let originalURL = Self.nonEmptyURL(urls.original) ?? Self.nonEmptyURL(firstPageURLs?.original)
+        let regularURL = Self.nonEmptyURL(urls.regular) ?? Self.nonEmptyURL(firstPageURLs?.regular) ?? originalURL
+        let thumbURL = Self.nonEmptyURL(urls.thumb)
+            ?? Self.nonEmptyURL(urls.small)
+            ?? Self.nonEmptyURL(firstPageURLs?.small)
+            ?? Self.nonEmptyURL(firstPageURLs?.thumbMini)
+            ?? regularURL
+        let bestPath = originalURL ?? regularURL ?? thumbURL ?? ""
+        let inferredFileType = Self.inferMIMEType(from: originalURL ?? bestPath)
 
         return Wallpaper(
             id: "pixiv_\(illustId)",
@@ -665,19 +1175,39 @@ extension PixivIllustDetailBody {
             resolution: resolution,
             ratio: ratio,
             fileSize: nil,
-            fileType: "image/jpeg",
+            fileType: inferredFileType,
             createdAt: createDate,
             colors: [],
-            path: urls.regular,
+            path: bestPath,
             thumbs: Wallpaper.Thumbs(
-                large: urls.regular,
-                original: urls.original,
-                small: urls.thumb
+                large: regularURL ?? bestPath,
+                original: originalURL ?? bestPath,
+                small: thumbURL ?? bestPath
             ),
             tags: tags.tags.map { Wallpaper.Tag(id: 0, name: $0.tag, alias: nil) },
             uploader: pixivUploader(userName: userName, profileImageURL: ""),
-            pixivAuthorID: userId
+            pixivAuthorID: userId,
+            pixivIllustType: illustType
         )
+    }
+
+    private static func nonEmptyURL(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func inferMIMEType(from urlString: String) -> String {
+        switch (urlString as NSString).pathExtension.lowercased() {
+        case "png":
+            return "image/png"
+        case "webp":
+            return "image/webp"
+        case "gif":
+            return "image/gif"
+        default:
+            return "image/jpeg"
+        }
     }
 
     private static func calculateAspectRatio(width: Int, height: Int) -> String {

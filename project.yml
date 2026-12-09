@@ -393,6 +393,7 @@ targets:
       - path: Components/LiquidGlassAudioVisualizer.swift
       - path: Components/LiquidGlassClockView.swift
       - path: Components/LiquidGlassShortcutHUDView.swift
+      - path: Components/ImmersionControlBarController.swift
       - path: Components/LoopingVideoBackgroundView.swift
       - path: Metal/FrameInterpolationMetalInterpolator.swift
       - path: Metal/LiquidGlassMetalRenderer.swift
@@ -457,6 +458,7 @@ targets:
       - path: Services/GlobalShortcutSettingsStore.swift
       - path: Services/GlobalWallpaperSyncCoordinator.swift
       - path: Services/HTMLParser.swift
+      - path: Services/ImmersionModeManager.swift
       - path: Services/ImportService.swift
       - path: Services/KonachanAuthService.swift
       - path: Services/KonachanService.swift
@@ -526,6 +528,12 @@ targets:
       - path: Services/WallpaperWebMediaRelay.swift
       - path: Services/WallsflowService.swift
       - path: Services/WallsflowWebFetcher.swift
+      - path: Services/LiveWallpapers4FreeService.swift
+      - path: Services/VSThemesParser.swift
+      - path: Services/VSThemesPackageExtractor.swift
+      - path: Services/VSThemesWebFetcher.swift
+      - path: Services/ProgressDownload.swift
+      - path: Services/VSThemesService.swift
       - path: Services/WebOfflineBakeService.swift
       - path: Services/WebWallpaperDesignService.swift
       - path: Services/WorkshopSubscriptionAutomation.swift

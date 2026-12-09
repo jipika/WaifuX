@@ -36,6 +36,8 @@ final class MediaExploreViewModel: ObservableObject {
     private let workshopSourceManager = WorkshopSourceManager.shared
     private let dynamicWallpaperService = DynamicWallpaperService.shared
     private let wallsflowService = WallsflowService.shared
+    private let vsthemesService = VSThemesService.shared
+    private let liveWallpapers4FreeService = LiveWallpapers4FreeService.shared
 
     private var currentSource: MediaRouteSource = .home
     private var nextPagePath: String?
@@ -54,6 +56,8 @@ final class MediaExploreViewModel: ObservableObject {
         case workshop(page: Int, items: [MediaItem], hasMore: Bool)
         case dongtai(page: Int, items: [MediaItem], hasMore: Bool)
         case wallsflow(page: Int, items: [MediaItem], nextPagePath: String?)
+        case vsthemes(page: Int, items: [MediaItem], nextPage: Int?)
+        case liveWallpapers4Free(page: Int, items: [MediaItem], hasMore: Bool)
     }
 
     private var preloadTask: Task<Void, Never>?
@@ -63,6 +67,14 @@ final class MediaExploreViewModel: ObservableObject {
     /// 详情页导航期间的探索列表快照。用于防止 SwiftUI 视图重建、前台释放或过期加载
     /// 把已滚动出来的分页列表清空/回退到第一页。
     private var preservedExploreFeedSnapshot: ExploreFeedSnapshot?
+
+    /// 「全部 + NSFW」真实分类聚合翻页游标（站点无独立 NSFW 列表参数，按高频真实分类聚合与续页）。
+    private struct VSThemesNSFWCategoryCursor {
+        let slug: String
+        var currentPage: Int = 0
+        var nextPageURL: URL? = nil
+        var hasMore: Bool = true
+    }
 
     private struct ExploreFeedSnapshot {
         let activeSource: WorkshopSourceManager.SourceType
@@ -94,6 +106,23 @@ final class MediaExploreViewModel: ObservableObject {
         let wallsflowHasMore: Bool
         let wallsflowSearchQuery: String
         let wallsflowCurrentCategorySlug: String
+        let vsthemesCurrentPage: Int
+        let vsthemesHasMore: Bool
+        let vsthemesSearchQuery: String
+        let vsthemesCurrentCategorySlug: String?
+        let vsthemesNextPageURL: URL?
+        let vsthemesAllItems: [MediaItem]
+        let vsthemesContentLevel: WorkshopSourceManager.WorkshopContentLevel
+        let vsthemesSort: VSThemesParser.Sort
+        let vsthemesDeviceKind: VSThemesParser.DeviceKind
+        let vsthemesMobileSort: VSThemesParser.MobileSort
+        let vsthemesNSFWFeedActive: Bool
+        let vsthemesNSFWCategoryCursors: [VSThemesNSFWCategoryCursor]
+        let vsthemesNSFWCursorIndex: Int
+        let lw4fCurrentPage: Int
+        let lw4fHasMore: Bool
+        let lw4fSearchQuery: String
+        let lw4fCurrentCategoryID: Int?
     }
 
     /// 本地媒体缓存重建任务（带防抖）
@@ -125,11 +154,13 @@ final class MediaExploreViewModel: ObservableObject {
     private var dongtaiSearchQuery = ""
     private var dongtaiCurrentCategories: Set<DynamicWallpaperCategory> = []
     private var dongtaiCurrentListType: DynamicWallpaperListType = .all
-    private(set) var dongtaiSortBy: DynamicWallpaperSortOption = .popular
+    private(set) var dongtaiSortBy: DynamicWallpaperSortOption = .newest
     private var dongtaiFilterAudio: Bool? = nil
     private var dongtaiFilterFourK: Bool? = nil
     /// 加载世代计数器，用于丢弃旧请求的结果
     private var dongtaiLoadGeneration: UInt = 0
+    /// 动态桌面底层数据热更新后递增，通知 AppKit 网格即使首屏条数不变也要重配 cell
+    @Published private(set) var dongtaiDatasetRevision: Int = 0
 
     // MARK: - Explore 排序持久化
     // ⚠️ 不在 init 读 UserDefaults（macOS 26+ _CFXPreferences 栈溢出风险），由 restoreExploreSortPreferences() 延迟恢复
@@ -142,6 +173,306 @@ final class MediaExploreViewModel: ObservableObject {
     private var wallsflowHasMore = true
     private var wallsflowSearchQuery = ""
     private var wallsflowCurrentCategorySlug: String = "live-wallpapers"
+
+    // MARK: - VSThemes 分页状态
+    private var vsthemesCurrentPage = 1
+    private var vsthemesHasMore = true
+    private var vsthemesSearchQuery = ""
+    private var vsthemesCurrentCategorySlug: String? = nil
+    private var vsthemesNextPageURL: URL? = nil
+    /// 加载世代与任务引用：切换分类/分级/排序/搜索时取消旧请求并防过期写回。
+    private var vsthemesLoadGeneration: UInt = 0
+    private var vsthemesLoadTask: Task<Void, Never>?
+    /// 内容分级筛选（默认 SFW；@Published 驱动筛选 chip 与「当前筛选」栏实时更新）。
+    @Published private(set) var vsthemesContentLevel: WorkshopSourceManager.WorkshopContentLevel = .everyone
+    /// 站点排序（DLE：relevance=score / recent=date）。
+    @Published var vsthemesSort: VSThemesParser.Sort = .relevance
+    /// 设备筛选（PC 端 Wallpaper Engine 镜像 / 移动端竖屏视频壁纸）。
+    @Published var vsthemesDeviceKind: VSThemesParser.DeviceKind = .pc
+    /// 移动端排序（全部 / 最新 / 热门）。
+    @Published var vsthemesMobileSort: VSThemesParser.MobileSort = .all
+
+    func setVSThemesSort(_ sort: VSThemesParser.Sort) {
+        guard sort != vsthemesSort else { return }
+        vsthemesSort = sort
+        scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    func setVSThemesDeviceKind(_ kind: VSThemesParser.DeviceKind) {
+        guard kind != vsthemesDeviceKind else { return }
+        invalidatePreservedExploreFeed()
+        vsthemesDeviceKind = kind
+        if kind == .mobile {
+            vsthemesCurrentCategorySlug = nil
+        }
+        resetVSThemesNSFWFeedState()
+        vsthemesAllItems = []
+        items = []
+        scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    func setVSThemesMobileSort(_ sort: VSThemesParser.MobileSort) {
+        guard sort != vsthemesMobileSort else { return }
+        vsthemesMobileSort = sort
+        guard vsthemesDeviceKind == .mobile else { return }
+        scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: nil)
+    }
+    private var vsthemesAllItems: [MediaItem] = []
+
+    private var vsthemesNSFWFeedActive = false
+    private var vsthemesNSFWCategoryCursors: [VSThemesNSFWCategoryCursor] = []
+    private var vsthemesNSFWCursorIndex = 0
+
+    private func resetVSThemesNSFWFeedState() {
+        vsthemesNSFWFeedActive = false
+        vsthemesNSFWCategoryCursors = []
+        vsthemesNSFWCursorIndex = 0
+    }
+
+    private func cancelPendingVSThemesLoadTask() {
+        vsthemesLoadTask?.cancel()
+        vsthemesLoadTask = nil
+    }
+
+    /// 切换 VSThemes 分级：三档语义对齐壁纸引擎
+    /// - SFW：仅非 NSFW
+    /// - Sketchy：全部（含边界内容）
+    /// - NSFW：严格仅显示 NSFW 条目（绝不混入 SFW 充数），登录后「全部」按高频真实分类聚合、单分类/搜索自动补扫。
+    func setVSThemesContentLevel(_ level: WorkshopSourceManager.WorkshopContentLevel) {
+        guard vsthemesDeviceKind == .pc else { return }
+        if level == .mature && !vsthemesSiteVerified { return }
+        let changed = level != vsthemesContentLevel
+        let wasAggregated = vsthemesNSFWFeedActive
+        vsthemesContentLevel = level
+        VSThemesService.setNSFWSelectionEnabled(level == .mature)
+        Task { @MainActor in
+            await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+        }
+        resetVSThemesNSFWFeedState()
+        // 从「全部 + NSFW」多分类聚合态切回 SFW/Sketchy 时必须清空混合缓存并重载全站，避免串数据。
+        if wasAggregated && level != .mature {
+            vsthemesAllItems = []
+            items = []
+            scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+            if changed {
+                AppLogger.info(.media, "VSThemes 分级切换", metadata: ["level": level.rawValue])
+            }
+            return
+        }
+        // 立即按新分级过滤已加载项（即时反馈）。
+        applyVSThemesContentFilter()
+        if changed {
+            AppLogger.info(.media, "VSThemes 分级切换", metadata: ["level": level.rawValue])
+        }
+        // NSFW 且已登录：重载并按真实分类聚合/补扫；
+        // NSFW 且未登录：已直接滤空，同时关闭 hasMorePages 避免残留分页状态。
+        if level == .mature && vsthemesLoggedIn {
+            scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+        } else if level == .mature {
+            vsthemesHasMore = false
+            hasMorePages = false
+        } else if vsthemesAllItems.isEmpty {
+            scheduleVSThemesReload(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+        } else {
+            let canContinue = vsthemesNextPageURL != nil || (vsthemesDeviceKind == .mobile && !vsthemesAllItems.isEmpty)
+            vsthemesHasMore = canContinue
+            hasMorePages = canContinue
+        }
+    }
+
+    /// 一次性清空 VSThemes 分类、设备与内容级别筛选并重载（供「当前筛选」清除按钮使用，避免双请求）。
+    func clearVSThemesFilters() async {
+        cancelPendingVSThemesLoadTask()
+        vsthemesCurrentCategorySlug = nil
+        vsthemesNextPageURL = nil
+        vsthemesAllItems = []
+        vsthemesDeviceKind = .pc
+        vsthemesMobileSort = .all
+        vsthemesContentLevel = .everyone
+        resetVSThemesNSFWFeedState()
+        VSThemesService.setNSFWSelectionEnabled(false)
+        Task { @MainActor in
+            await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+        }
+        await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: nil)
+    }
+
+    /// 打开可见站点个人设置（`#nsfw`），让用户配置账户与 NSFW 选项；关窗后自动重新拉取。
+    func openVSThemesAdultSettings() async {
+        guard !vsthemesLoginInProgress, !vsthemesSettingsInProgress else { return }
+        cancelPendingVSThemesLoadTask()
+        vsthemesSettingsInProgress = true
+        defer { vsthemesSettingsInProgress = false }
+        await VSThemesWebFetcher.shared.presentSiteAdultSettings()
+        vsthemesLoggedIn = VSThemesWebFetcher.shared.siteLoggedIn
+        await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded(replaceExisting: true)
+        await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    /// 通过粘贴的 VSThemes 详情 URL 直接解析为壁纸条目。
+    func resolveVSThemesItemByURL(_ urlString: String) async throws -> MediaItem {
+        guard let url = URL(string: urlString), VSThemesParser.isWallpaperDetailURL(url) else {
+            throw VSThemesService.ServiceError.missingWorkshopID
+        }
+        let item = try await vsthemesService.resolveItem(from: url)
+        mediaLibrary.upsert(item)
+        return item
+    }
+
+    var currentVSThemesContentLevel: WorkshopSourceManager.WorkshopContentLevel { vsthemesContentLevel }
+
+    private func applyVSThemesContentFilter() {
+        if vsthemesDeviceKind == .mobile {
+            if items != vsthemesAllItems {
+                items = vsthemesAllItems
+            }
+            return
+        }
+        let filtered = VSThemesService.filter(vsthemesAllItems, level: vsthemesContentLevel)
+        if items != filtered {
+            items = filtered
+        }
+    }
+
+    private static func canonicalVSThemesURLKey(_ url: URL) -> String {
+        url.absoluteString
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    @discardableResult
+    private func appendUniqueVSThemesItems(_ incoming: [MediaItem], to target: inout [MediaItem]) -> [MediaItem] {
+        var existingIDs = Set(target.map(\.id))
+        var existingURLs = Set(target.map { Self.canonicalVSThemesURLKey($0.pageURL) })
+        var fresh: [MediaItem] = []
+        for item in incoming {
+            let urlKey = Self.canonicalVSThemesURLKey(item.pageURL)
+            guard !existingIDs.contains(item.id), !existingURLs.contains(urlKey) else { continue }
+            existingIDs.insert(item.id)
+            existingURLs.insert(urlKey)
+            target.append(item)
+            fresh.append(item)
+        }
+        return fresh
+    }
+
+    /// 详情补全后同步回写 `vsthemesAllItems` 与快照，并按当前内容级别重筛：
+    /// 避免详情修正 `isNSFW`/`adult` 后旧标签残留导致 SFW/NSFW 混入，也避免 `vsthemes_` 升 `workshop_` 后分页重复。
+    private func syncEnrichedVSThemesItem(_ resolvedItem: MediaItem, originalID: String) {
+        let targetURLKey = Self.canonicalVSThemesURLKey(resolvedItem.pageURL)
+        func matches(_ candidate: MediaItem) -> Bool {
+            candidate.id == originalID
+                || candidate.id == resolvedItem.id
+                || Self.canonicalVSThemesURLKey(candidate.pageURL) == targetURLKey
+        }
+        if let rawIndex = vsthemesAllItems.firstIndex(where: matches) {
+            vsthemesAllItems[rawIndex] = resolvedItem
+            if workshopSourceManager.activeSource == .vsthemes {
+                applyVSThemesContentFilter()
+            }
+        } else if let idx = items.firstIndex(where: matches) {
+            if workshopSourceManager.activeSource == .vsthemes && vsthemesDeviceKind == .pc {
+                let allowed = !VSThemesService.filter([resolvedItem], level: vsthemesContentLevel).isEmpty
+                if allowed {
+                    items[idx] = resolvedItem
+                } else {
+                    items.remove(at: idx)
+                }
+            } else {
+                items[idx] = resolvedItem
+            }
+        }
+        if let snapshot = preservedExploreFeedSnapshot, snapshot.activeSource == .vsthemes {
+            var updatedAll = snapshot.vsthemesAllItems
+            var changed = false
+            if let snapAllIdx = updatedAll.firstIndex(where: matches) {
+                updatedAll[snapAllIdx] = resolvedItem
+                changed = true
+            }
+            let updatedItems: [MediaItem]
+            if changed {
+                updatedItems = snapshot.vsthemesDeviceKind == .mobile
+                    ? updatedAll
+                    : VSThemesService.filter(updatedAll, level: snapshot.vsthemesContentLevel)
+            } else if let snapIdx = snapshot.items.firstIndex(where: matches) {
+                var copy = snapshot.items
+                if snapshot.vsthemesDeviceKind == .mobile
+                    || !VSThemesService.filter([resolvedItem], level: snapshot.vsthemesContentLevel).isEmpty {
+                    copy[snapIdx] = resolvedItem
+                } else {
+                    copy.remove(at: snapIdx)
+                }
+                updatedItems = copy
+                changed = true
+            } else {
+                updatedItems = snapshot.items
+            }
+            if changed {
+                preservedExploreFeedSnapshot = ExploreFeedSnapshot(
+                    activeSource: snapshot.activeSource,
+                    items: updatedItems,
+                    currentTitle: snapshot.currentTitle,
+                    currentQuery: snapshot.currentQuery,
+                    currentSource: snapshot.currentSource,
+                    nextPagePath: snapshot.nextPagePath,
+                    hasMorePages: snapshot.hasMorePages,
+                    preloadedPage: snapshot.preloadedPage,
+                    workshopCurrentPage: snapshot.workshopCurrentPage,
+                    workshopHasMore: snapshot.workshopHasMore,
+                    workshopSearchQuery: snapshot.workshopSearchQuery,
+                    workshopCurrentTags: snapshot.workshopCurrentTags,
+                    workshopCurrentType: snapshot.workshopCurrentType,
+                    workshopCurrentContentLevel: snapshot.workshopCurrentContentLevel,
+                    workshopCurrentResolution: snapshot.workshopCurrentResolution,
+                    workshopSortBy: snapshot.workshopSortBy,
+                    workshopDays: snapshot.workshopDays,
+                    dongtaiCurrentPage: snapshot.dongtaiCurrentPage,
+                    dongtaiHasMore: snapshot.dongtaiHasMore,
+                    dongtaiSearchQuery: snapshot.dongtaiSearchQuery,
+                    dongtaiCurrentCategories: snapshot.dongtaiCurrentCategories,
+                    dongtaiCurrentListType: snapshot.dongtaiCurrentListType,
+                    dongtaiSortBy: snapshot.dongtaiSortBy,
+                    dongtaiFilterAudio: snapshot.dongtaiFilterAudio,
+                    dongtaiFilterFourK: snapshot.dongtaiFilterFourK,
+                    wallsflowCurrentPage: snapshot.wallsflowCurrentPage,
+                    wallsflowHasMore: snapshot.wallsflowHasMore,
+                    wallsflowSearchQuery: snapshot.wallsflowSearchQuery,
+                    wallsflowCurrentCategorySlug: snapshot.wallsflowCurrentCategorySlug,
+                    vsthemesCurrentPage: snapshot.vsthemesCurrentPage,
+                    vsthemesHasMore: snapshot.vsthemesHasMore,
+                    vsthemesSearchQuery: snapshot.vsthemesSearchQuery,
+                    vsthemesCurrentCategorySlug: snapshot.vsthemesCurrentCategorySlug,
+                    vsthemesNextPageURL: snapshot.vsthemesNextPageURL,
+                    vsthemesAllItems: updatedAll,
+                    vsthemesContentLevel: snapshot.vsthemesContentLevel,
+                    vsthemesSort: snapshot.vsthemesSort,
+                    vsthemesDeviceKind: snapshot.vsthemesDeviceKind,
+                    vsthemesMobileSort: snapshot.vsthemesMobileSort,
+                    vsthemesNSFWFeedActive: snapshot.vsthemesNSFWFeedActive,
+                    vsthemesNSFWCategoryCursors: snapshot.vsthemesNSFWCategoryCursors,
+                    vsthemesNSFWCursorIndex: snapshot.vsthemesNSFWCursorIndex,
+                    lw4fCurrentPage: snapshot.lw4fCurrentPage,
+                    lw4fHasMore: snapshot.lw4fHasMore,
+                    lw4fSearchQuery: snapshot.lw4fSearchQuery,
+                    lw4fCurrentCategoryID: snapshot.lw4fCurrentCategoryID
+                )
+            }
+        }
+    }
+
+    private func scheduleVSThemesReload(query: String, categorySlug: String?) {
+        vsthemesLoadTask?.cancel()
+        vsthemesLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadVSThemesFeedInternal(query: query, categorySlug: categorySlug)
+        }
+    }
+
+    // MARK: - LiveWallpapers4Free 分页状态
+    private var lw4fCurrentPage = 1
+    private var lw4fHasMore = true
+    private var lw4fSearchQuery = ""
+    private var lw4fCurrentCategoryID: Int? = nil
 
     /// 与 WallpaperViewModel.libraryContentRevision 相同用途：保证列表上的收藏/下载状态随库更新而刷新。
     @Published private(set) var libraryContentRevision: UInt = 0
@@ -234,6 +565,10 @@ final class MediaExploreViewModel: ObservableObject {
                             await self.loadWorkshopFeed()
                         case .dongtai:
                             await self.loadDongTaiFeed()
+                        case .liveWallpapers4Free:
+                            await self.loadLiveWallpapers4FreeFeed()
+                        case .vsthemes:
+                            await self.loadVSThemesFeed()
                         default:
                             await self.loadHomeFeed()
                         }
@@ -251,6 +586,9 @@ final class MediaExploreViewModel: ObservableObject {
                 // 1. 取消所有进行中的异步任务，防止旧任务完成后写回 items
                 self.sourceSwitchTask?.cancel()
                 self.sourceSwitchTask = nil
+                self.vsthemesLoadTask?.cancel()
+                self.vsthemesLoadTask = nil
+                self.vsthemesLoadGeneration &+= 1
                 self.cancelPreload()
                 self.networkRecoveryTask?.cancel()
                 self.networkRecoveryTask = nil
@@ -279,11 +617,37 @@ final class MediaExploreViewModel: ObservableObject {
                         await self.loadDongTaiFeed()
                         await self.refreshHomeItems()
                     }
+                case .liveWallpapers4Free:
+                    // 切换到 LiveWallpapers4Free 数据源
+                    self.sourceSwitchTask = Task { [weak self] in
+                        guard let self else { return }
+                        await self.loadLiveWallpapers4FreeFeed()
+                        await self.refreshHomeItems()
+                    }
                 case .wallsflow:
                     // 切换到 Wallsflow 数据源
                     self.sourceSwitchTask = Task { [weak self] in
                         guard let self else { return }
                         await self.loadWallsflowFeed()
+                        await self.refreshHomeItems()
+                    }
+                case .vsthemes:
+                    // 切换到 VSThemes 数据源：重置残留筛选态，避免带入上一次会话的分类/NSFW
+                    self.vsthemesCurrentPage = 1
+                    self.vsthemesHasMore = true
+                    self.vsthemesSearchQuery = ""
+                    self.vsthemesCurrentCategorySlug = nil
+                    self.vsthemesNextPageURL = nil
+                    self.vsthemesAllItems = []
+                    self.vsthemesContentLevel = .everyone
+                    self.vsthemesDeviceKind = .pc
+                    self.vsthemesMobileSort = .all
+                    self.cancelPendingVSThemesLoadTask()
+                    self.resetVSThemesNSFWFeedState()
+                    VSThemesService.setNSFWSelectionEnabled(false)
+                    self.sourceSwitchTask = Task { [weak self] in
+                        guard let self else { return }
+                        await self.loadVSThemesFeed()
                         await self.refreshHomeItems()
                     }
                 default:
@@ -297,11 +661,40 @@ final class MediaExploreViewModel: ObservableObject {
                     self.wallsflowCurrentPage = 1
                     self.wallsflowHasMore = true
                     self.wallsflowSearchQuery = ""
+                    self.vsthemesCurrentPage = 1
+                    self.vsthemesHasMore = true
+                    self.vsthemesSearchQuery = ""
+                    self.vsthemesCurrentCategorySlug = nil
+                    self.vsthemesNextPageURL = nil
+                    self.vsthemesAllItems = []
+                    self.vsthemesContentLevel = .everyone
+                    self.vsthemesDeviceKind = .pc
+                    self.vsthemesMobileSort = .all
+                    self.cancelPendingVSThemesLoadTask()
+                    self.resetVSThemesNSFWFeedState()
+                    VSThemesService.setNSFWSelectionEnabled(false)
+                    self.lw4fCurrentPage = 1
+                    self.lw4fHasMore = true
+                    self.lw4fSearchQuery = ""
                     self.sourceSwitchTask = Task { [weak self] in
                         guard let self else { return }
                         await self.loadHomeFeed()
                         await self.refreshHomeItems()
                     }
+                }
+            }
+            .store(in: &cancellables)
+
+        // 监听动态桌面远端热更新：新数据落盘并热替换后，若当前在动态桌面源则无缝刷新当前列表
+        dynamicWallpaperService.$dataRevision
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                guard self.workshopSourceManager.activeSource == .dongtai else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.reloadDongTaiAfterRemoteSync()
                 }
             }
             .store(in: &cancellables)
@@ -456,8 +849,12 @@ final class MediaExploreViewModel: ObservableObject {
             await loadWorkshopFeed()
         case .dongtai:
             await loadDongTaiFeed()
+        case .liveWallpapers4Free:
+            await loadLiveWallpapers4FreeFeed()
         case .wallsflow:
             await loadWallsflowFeed()
+        case .vsthemes:
+            await loadVSThemesFeed()
         default:
             await load(source: .home)
         }
@@ -495,7 +892,24 @@ final class MediaExploreViewModel: ObservableObject {
             wallsflowCurrentPage: wallsflowCurrentPage,
             wallsflowHasMore: wallsflowHasMore,
             wallsflowSearchQuery: wallsflowSearchQuery,
-            wallsflowCurrentCategorySlug: wallsflowCurrentCategorySlug
+            wallsflowCurrentCategorySlug: wallsflowCurrentCategorySlug,
+            vsthemesCurrentPage: vsthemesCurrentPage,
+            vsthemesHasMore: vsthemesHasMore,
+            vsthemesSearchQuery: vsthemesSearchQuery,
+            vsthemesCurrentCategorySlug: vsthemesCurrentCategorySlug,
+            vsthemesNextPageURL: vsthemesNextPageURL,
+            vsthemesAllItems: vsthemesAllItems,
+            vsthemesContentLevel: vsthemesContentLevel,
+            vsthemesSort: vsthemesSort,
+            vsthemesDeviceKind: vsthemesDeviceKind,
+            vsthemesMobileSort: vsthemesMobileSort,
+            vsthemesNSFWFeedActive: vsthemesNSFWFeedActive,
+            vsthemesNSFWCategoryCursors: vsthemesNSFWCategoryCursors,
+            vsthemesNSFWCursorIndex: vsthemesNSFWCursorIndex,
+            lw4fCurrentPage: lw4fCurrentPage,
+            lw4fHasMore: lw4fHasMore,
+            lw4fSearchQuery: lw4fSearchQuery,
+            lw4fCurrentCategoryID: lw4fCurrentCategoryID
         )
     }
 
@@ -544,6 +958,24 @@ final class MediaExploreViewModel: ObservableObject {
         wallsflowHasMore = snapshot.wallsflowHasMore
         wallsflowSearchQuery = snapshot.wallsflowSearchQuery
         wallsflowCurrentCategorySlug = snapshot.wallsflowCurrentCategorySlug
+        vsthemesCurrentPage = snapshot.vsthemesCurrentPage
+        vsthemesHasMore = snapshot.vsthemesHasMore
+        vsthemesSearchQuery = snapshot.vsthemesSearchQuery
+        vsthemesCurrentCategorySlug = snapshot.vsthemesCurrentCategorySlug
+        vsthemesNextPageURL = snapshot.vsthemesNextPageURL
+        vsthemesAllItems = snapshot.vsthemesAllItems
+        vsthemesContentLevel = snapshot.vsthemesContentLevel
+        vsthemesSort = snapshot.vsthemesSort
+        vsthemesDeviceKind = snapshot.vsthemesDeviceKind
+        vsthemesMobileSort = snapshot.vsthemesMobileSort
+        vsthemesNSFWFeedActive = snapshot.vsthemesNSFWFeedActive
+        vsthemesNSFWCategoryCursors = snapshot.vsthemesNSFWCategoryCursors
+        vsthemesNSFWCursorIndex = snapshot.vsthemesNSFWCursorIndex
+        VSThemesService.setNSFWSelectionEnabled(snapshot.vsthemesContentLevel == .mature)
+        lw4fCurrentPage = snapshot.lw4fCurrentPage
+        lw4fHasMore = snapshot.lw4fHasMore
+        lw4fSearchQuery = snapshot.lw4fSearchQuery
+        lw4fCurrentCategoryID = snapshot.lw4fCurrentCategoryID
         errorMessage = nil
         isLoading = false
         isLoadingMore = false
@@ -743,7 +1175,8 @@ final class MediaExploreViewModel: ObservableObject {
     ) {
         guard workshopSourceManager.activeSource != .wallpaperEngine,
               workshopSourceManager.activeSource != .dongtai,
-              workshopSourceManager.activeSource != .wallsflow else { return }
+              workshopSourceManager.activeSource != .wallsflow,
+              workshopSourceManager.activeSource != .vsthemes else { return }
 
         let candidates = items.filter(shouldPrefetchDetail(for:))
 
@@ -903,15 +1336,30 @@ final class MediaExploreViewModel: ObservableObject {
                 let params = DynamicWallpaperSearchParams(
                     query: "",
                     listType: .all,
-                    sortBy: .popular,
+                    sortBy: .newest,
                     page: 1,
                     pageSize: 10
                 )
                 let result = dynamicWallpaperService.queryItems(params: params)
                 homeItems = result.items
+            case .liveWallpapers4Free:
+                let page = try await liveWallpapers4FreeService.fetchCategory(
+                    categoryID: lw4fCurrentCategoryID,
+                    page: 1,
+                    perPage: 12
+                )
+                homeItems = Array(page.items.prefix(10))
             case .wallsflow:
                 let page = try await wallsflowService.fetchCategory(slug: wallsflowCurrentCategorySlug, page: 1)
                 homeItems = Array(page.items.prefix(10))
+            case .vsthemes:
+                if !items.isEmpty {
+                    // 刚拉完首屏时直接复用，避免切源瞬间连发两次相同 WKWebView 请求触发风控。
+                    homeItems = Array(items.prefix(10))
+                } else {
+                    let page = try await vsthemesService.fetchCategory(slug: vsthemesCurrentCategorySlug, page: 1, sort: vsthemesSort)
+                    homeItems = Array(VSThemesService.filter(page.items, level: vsthemesContentLevel).prefix(10))
+                }
             default:
                 let page = try await mediaService.fetchPage(source: .home)
                 page.items.forEach { mediaLibrary.upsert($0) }
@@ -1058,6 +1506,61 @@ final class MediaExploreViewModel: ObservableObject {
             return resolvedItem
         }
 
+        // LiveWallpapers4Free：列表响应已包含完整多档下载项与封面，绝不能跌落到 MotionBG 的 fetchDetail。
+        if LiveWallpapers4FreeService.isLiveWallpapers4FreeItem(item) {
+            if !item.downloadOptions.isEmpty && item.posterURL != nil {
+                mediaLibrary.upsert(item)
+                return item
+            }
+
+            let task = Task<MediaItem, Error> {
+                let detail = try await self.liveWallpapers4FreeService.fetchDetail(for: item)
+                return detail.preservingPersistedMetadata(from: item)
+            }
+            detailTasks[item.id] = task
+            defer { detailTasks[item.id] = nil }
+
+            let resolvedItem = try await task.value
+            replaceItem(with: resolvedItem)
+            mediaLibrary.upsert(resolvedItem)
+            return resolvedItem
+        }
+
+        // VSThemes 移动端竖屏视频壁纸：解析 verticalFullJSON 补齐分辨率、时长与原画直链。
+        if VSThemesService.isVSThemesMobileItem(item) {
+            if item.exactResolution != nil && !item.downloadOptions.isEmpty {
+                mediaLibrary.upsert(item)
+                return item
+            }
+            let task = Task<MediaItem, Error> {
+                let detail = try await self.vsthemesService.enrichMobileItem(item)
+                return detail.preservingPersistedMetadata(from: item)
+            }
+            detailTasks[item.id] = task
+            defer { detailTasks[item.id] = nil }
+            let resolvedItem = try await task.value
+            syncEnrichedVSThemesItem(resolvedItem, originalID: item.id)
+            mediaLibrary.upsert(resolvedItem)
+            return resolvedItem
+        }
+
+        // VSThemes PC：列表占位项（vsthemes_{newsID}）需详情 meta 升级成 workshop_{id}。
+        if VSThemesService.isVSThemesItem(item) {
+            // 列表占位项带预览视频，hasDetailPayload 短路会跳过 enrich；
+            // 这里必须强制升级成 workshop_{id}，否则下载/设壁纸路由错通道。
+            let task = Task<MediaItem, Error> {
+                let detail = try await self.vsthemesService.enrichListItem(item)
+                return detail.preservingPersistedMetadata(from: item)
+            }
+            detailTasks[item.id] = task
+            defer { detailTasks[item.id] = nil }
+            let resolvedItem = try await task.value
+            // id 前缀变化（vsthemes_ → workshop_）且详情修正 isNSFW：同步更新全量缓存并重筛。
+            syncEnrichedVSThemesItem(resolvedItem, originalID: item.id)
+            mediaLibrary.upsert(resolvedItem)
+            return resolvedItem
+        }
+
         // Wallsflow：列表页已有 video/download 时仍可能缺 poster/标签，
         // 且绝不能走 MotionBG 的 mediaService.fetchDetail(slug:)。
         if WallsflowService.isWallsflowItem(item) {
@@ -1109,6 +1612,8 @@ final class MediaExploreViewModel: ObservableObject {
 
     private func shouldHydrateWorkshopMetadata(for item: MediaItem) -> Bool {
         guard item.id.hasPrefix("workshop_") else { return false }
+        let workshopID = String(item.id.dropFirst("workshop_".count))
+        guard !workshopID.isEmpty, workshopID.allSatisfy(\.isNumber) else { return false }
 
         let lacksAuthorIdentity = item.authorSteamID?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1160,12 +1665,24 @@ final class MediaExploreViewModel: ObservableObject {
     /// - Parameter item: 媒体项
     /// - Returns: 包含详细数据的媒体项
     func ensureDetail(for item: MediaItem) async -> MediaItem {
+        // VSThemes 移动端竖屏项：补齐 verticalFullJSON 分辨率与直链选项。
+        if VSThemesService.isVSThemesMobileItem(item), item.exactResolution == nil {
+            return await loadDetailOrFallback(for: item)
+        }
+        // VSThemes PC 列表占位项虽有预览视频，但缺 workshop id，必须走 loadDetail 升级。
+        if VSThemesService.isVSThemesWorkshopItem(item), !item.id.hasPrefix(VSThemesService.itemPrefix) {
+            return await loadDetailOrFallback(for: item)
+        }
         // 如果已经有详细数据，直接返回
         if item.hasDetailPayload {
             return item
         }
 
         // 否则加载详情
+        return await loadDetailOrFallback(for: item)
+    }
+
+    private func loadDetailOrFallback(for item: MediaItem) async -> MediaItem {
         do {
             return try await loadDetail(for: item)
         } catch {
@@ -1222,6 +1739,22 @@ final class MediaExploreViewModel: ObservableObject {
         }
 
         let workshopID = String(item.id.dropFirst("workshop_".count))
+        // VSThemes / 本地优先：已有完整本地包直接复用，不打 Steam。
+        let localRoot = DownloadPathManager.shared.mediaFolderURL
+            .appendingPathComponent("workshop_\(workshopID)", isDirectory: true)
+        if FileManager.default.fileExists(atPath: localRoot.appendingPathComponent("project.json").path) {
+            mediaLibrary.recordDownload(item: item, localFileURL: localRoot, folderID: folderID)
+            return localRoot
+        }
+        if VSThemesService.isVSThemesItem(item) {
+            let localURL = try await vsthemesService.downloadPackage(item: item) { progress in
+                Task { @MainActor in
+                    DownloadTaskService.shared.updateProgress(id: taskID, progress: progress)
+                }
+            }
+            mediaLibrary.recordDownload(item: item, localFileURL: localURL, folderID: folderID)
+            return localURL
+        }
         try await WorkshopSubscriptionAutomation.subscribeBeforeDownload(workshopID: workshopID)
         let localURL = try await workshopService.downloadWorkshopItem(
             workshopID: workshopID,
@@ -1534,7 +2067,24 @@ final class MediaExploreViewModel: ObservableObject {
             wallsflowCurrentPage: snapshot.wallsflowCurrentPage,
             wallsflowHasMore: snapshot.wallsflowHasMore,
             wallsflowSearchQuery: snapshot.wallsflowSearchQuery,
-            wallsflowCurrentCategorySlug: snapshot.wallsflowCurrentCategorySlug
+            wallsflowCurrentCategorySlug: snapshot.wallsflowCurrentCategorySlug,
+            vsthemesCurrentPage: snapshot.vsthemesCurrentPage,
+            vsthemesHasMore: snapshot.vsthemesHasMore,
+            vsthemesSearchQuery: snapshot.vsthemesSearchQuery,
+            vsthemesCurrentCategorySlug: snapshot.vsthemesCurrentCategorySlug,
+            vsthemesNextPageURL: snapshot.vsthemesNextPageURL,
+            vsthemesAllItems: snapshot.vsthemesAllItems,
+            vsthemesContentLevel: snapshot.vsthemesContentLevel,
+            vsthemesSort: snapshot.vsthemesSort,
+            vsthemesDeviceKind: snapshot.vsthemesDeviceKind,
+            vsthemesMobileSort: snapshot.vsthemesMobileSort,
+            vsthemesNSFWFeedActive: snapshot.vsthemesNSFWFeedActive,
+            vsthemesNSFWCategoryCursors: snapshot.vsthemesNSFWCategoryCursors,
+            vsthemesNSFWCursorIndex: snapshot.vsthemesNSFWCursorIndex,
+            lw4fCurrentPage: snapshot.lw4fCurrentPage,
+            lw4fHasMore: snapshot.lw4fHasMore,
+            lw4fSearchQuery: snapshot.lw4fSearchQuery,
+            lw4fCurrentCategoryID: snapshot.lw4fCurrentCategoryID
         )
     }
 
@@ -1927,6 +2477,8 @@ final class MediaExploreViewModel: ObservableObject {
         dongtaiCurrentPage = 1
         wallsflowHasMore = true
         wallsflowCurrentPage = 1
+        lw4fHasMore = true
+        lw4fCurrentPage = 1
     }
 
     // MARK: - 统一调度（不感知具体源类型）
@@ -1934,21 +2486,30 @@ final class MediaExploreViewModel: ObservableObject {
     /// 重置并加载当前源的默认 Feed。新增数据源只需在 `switch` 中添加分支。
     @MainActor
     func resetAndLoadDefaultFeed() async {
+        // 先取消换源与断网恢复的在飞任务，防止旧任务晚于重置返回并把旧数据写回 items。
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        networkRecoveryTask?.cancel()
+        networkRecoveryTask = nil
         switch workshopSourceManager.activeSource {
-        case .wallpaperEngine: await resetAndLoadDefaultWorkshopFeed()
-        case .dongtai:         await resetAndLoadDefaultDongTaiFeed()
-        case .wallsflow:       await resetAndLoadDefaultWallsflowFeed()
-        default:               await resetAndLoadDefaultHomeFeed()
+        case .wallpaperEngine:     await resetAndLoadDefaultWorkshopFeed()
+        case .dongtai:             await resetAndLoadDefaultDongTaiFeed()
+        case .liveWallpapers4Free: await resetAndLoadDefaultLiveWallpapers4FreeFeed()
+        case .wallsflow:           await resetAndLoadDefaultWallsflowFeed()
+        case .vsthemes:            await resetAndLoadDefaultVSThemesFeed()
+        default:                   await resetAndLoadDefaultHomeFeed()
         }
     }
 
     /// 加载更多当前源的数据。新增数据源只需在 `switch` 中添加分支。
     func loadMoreFeed() async {
         switch workshopSourceManager.activeSource {
-        case .wallpaperEngine: await loadMoreWorkshop()
-        case .dongtai:         await loadMoreDongTai()
-        case .wallsflow:       await loadMoreWallsflow()
-        default:               await loadMore()
+        case .wallpaperEngine:     await loadMoreWorkshop()
+        case .dongtai:             await loadMoreDongTai()
+        case .liveWallpapers4Free: await loadMoreLiveWallpapers4Free()
+        case .wallsflow:           await loadMoreWallsflow()
+        case .vsthemes:            await loadMoreVSThemes()
+        default:                   await loadMore()
         }
     }
 
@@ -1973,10 +2534,12 @@ final class MediaExploreViewModel: ObservableObject {
             return
         }
         switch workshopSourceManager.activeSource {
-        case .wallpaperEngine: await searchWorkshop(query: query)
-        case .dongtai:         await searchDongTai(query: query)
-        case .wallsflow:       await searchWallsflow(query: query)
-        default:               await search(query: query)
+        case .wallpaperEngine:     await searchWorkshop(query: query)
+        case .dongtai:             await searchDongTai(query: query)
+        case .liveWallpapers4Free: await searchLiveWallpapers4Free(query: query)
+        case .wallsflow:           await searchWallsflow(query: query)
+        case .vsthemes:            await searchVSThemes(query: query)
+        default:                   await search(query: query)
         }
     }
 
@@ -2516,7 +3079,7 @@ final class MediaExploreViewModel: ObservableObject {
         query: String,
         categories: Set<DynamicWallpaperCategory>,
         listType: DynamicWallpaperListType = .all,
-        sortBy: DynamicWallpaperSortOption = .popular,
+        sortBy: DynamicWallpaperSortOption = .newest,
         hasAudio: Bool? = nil,
         isFourK: Bool? = nil
     ) async {
@@ -2572,11 +3135,73 @@ final class MediaExploreViewModel: ObservableObject {
         items = result.items
         dongtaiHasMore = result.hasMore
         hasMorePages = result.hasMore
+        // 切排序/筛选后首屏条数可能仍为 20→20 不变；数据落地后递增修订号确保 AppKit 网格重配可见 cell。
+        dongtaiDatasetRevision &+= 1
         currentTitle = query.isEmpty ? t("dongtai") : String(format: t("搜索: %@"), String(describing: query))
         if dongtaiHasMore {
             triggerDongTaiPreload()
         }
+        // 本地数据展示后按冷却间隔后台静默检查远端是否有新数据（不阻塞当前首屏）
+        dynamicWallpaperService.scheduleBackgroundSyncIfNeeded()
         print("[MediaExploreViewModel] loadDongTaiFeedInternal completed: \(items.count) items, total=\(result.totalCount)")
+    }
+
+    /// 手动检查并同步动态桌面远端最新数据源
+    @MainActor
+    @discardableResult
+    func syncDongTaiRemoteData(force: Bool = true) async -> DynamicWallpaperSyncResult {
+        await dynamicWallpaperService.checkAndSyncRemoteUpdates(force: force)
+    }
+
+    /// 远端热更新完成后，保持用户当前筛选/排序条件无缝刷新动态桌面列表与首页推荐
+    @MainActor
+    private func reloadDongTaiAfterRemoteSync() async {
+        guard workshopSourceManager.activeSource == .dongtai,
+              dynamicWallpaperService.isDataReady else { return }
+
+        cancelPreload()
+        invalidatePreservedExploreFeed()
+
+        let generation = dongtaiLoadGeneration &+ 1
+        dongtaiLoadGeneration = generation
+
+        // 保留用户当前已加载的页数窗口（至少第一页），防止刷新把用户正在浏览的内容截短
+        let loadedPageCount = max(1, dongtaiCurrentPage)
+        let pageSize = 20
+        var refreshedItems: [MediaItem] = []
+        var latestHasMore = false
+
+        for page in 1...loadedPageCount {
+            let params = DynamicWallpaperSearchParams(
+                query: dongtaiSearchQuery,
+                listType: dongtaiCurrentListType,
+                categories: dongtaiCurrentCategories,
+                sortBy: dongtaiSortBy,
+                page: page,
+                pageSize: pageSize,
+                hasAudio: dongtaiFilterAudio,
+                isFourK: dongtaiFilterFourK
+            )
+            let result = dynamicWallpaperService.queryItems(params: params)
+            refreshedItems.append(contentsOf: result.items)
+            latestHasMore = result.hasMore
+            if !result.hasMore {
+                dongtaiCurrentPage = page
+                break
+            }
+        }
+
+        guard dongtaiLoadGeneration == generation,
+              workshopSourceManager.activeSource == .dongtai else { return }
+
+        items = refreshedItems
+        dongtaiHasMore = latestHasMore
+        hasMorePages = latestHasMore
+        dongtaiDatasetRevision &+= 1
+        if dongtaiHasMore {
+            triggerDongTaiPreload()
+        }
+        await refreshHomeItems()
     }
 
     /// DongTai 加载更多
@@ -2842,6 +3467,187 @@ final class MediaExploreViewModel: ObservableObject {
         }
     }
 
+    // MARK: - LiveWallpapers4Free 数据加载
+
+    /// 检查当前是否使用 LiveWallpapers4Free 数据源
+    var isUsingLiveWallpapers4Free: Bool {
+        workshopSourceManager.activeSource == .liveWallpapers4Free
+    }
+
+    /// 加载 LiveWallpapers4Free 首页/分类内容
+    func loadLiveWallpapers4FreeFeed() async {
+        await loadLiveWallpapers4FreeFeedInternal(
+            query: lw4fSearchQuery,
+            categoryID: lw4fCurrentCategoryID
+        )
+    }
+
+    /// 重置 LiveWallpapers4Free 浏览状态并强制加载默认首页
+    @MainActor
+    func resetAndLoadDefaultLiveWallpapers4FreeFeed() async {
+        invalidatePreservedExploreFeed()
+        lw4fSearchQuery = ""
+        currentQuery = ""
+        lw4fCurrentCategoryID = nil
+        lw4fCurrentPage = 1
+        lw4fHasMore = true
+        hasMorePages = true
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        await loadLiveWallpapers4FreeFeedInternal(query: "", categoryID: nil)
+    }
+
+    /// LiveWallpapers4Free 搜索
+    func searchLiveWallpapers4Free(query: String) async {
+        invalidatePreservedExploreFeed()
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        lw4fSearchQuery = trimmedQuery
+        currentQuery = trimmedQuery
+        lw4fCurrentCategoryID = nil
+
+        await loadLiveWallpapers4FreeFeedInternal(query: trimmedQuery, categoryID: nil)
+    }
+
+    /// 按分类浏览 LiveWallpapers4Free
+    func loadLiveWallpapers4FreeCategory(categoryID: Int?) async {
+        invalidatePreservedExploreFeed()
+        lw4fSearchQuery = ""
+        currentQuery = ""
+        lw4fCurrentCategoryID = categoryID
+        await loadLiveWallpapers4FreeFeedInternal(query: "", categoryID: categoryID)
+    }
+
+    private func fetchLiveWallpapers4FreePage(_ page: Int) async throws -> LiveWallpapers4FreeListPage {
+        if !lw4fSearchQuery.isEmpty {
+            return try await liveWallpapers4FreeService.search(query: lw4fSearchQuery, page: page)
+        }
+        return try await liveWallpapers4FreeService.fetchCategory(categoryID: lw4fCurrentCategoryID, page: page)
+    }
+
+    private func loadLiveWallpapers4FreeFeedInternal(query: String?, categoryID: Int?) async {
+        guard !isLoading else { return }
+
+        cancelPreload()
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        lw4fCurrentPage = 1
+        lw4fHasMore = true
+
+        do {
+            let page: LiveWallpapers4FreeListPage
+            if let query = query, !query.isEmpty {
+                page = try await liveWallpapers4FreeService.search(query: query, page: 1)
+                currentTitle = String(format: t("搜索: %@"), String(describing: query))
+            } else if let categoryID {
+                page = try await liveWallpapers4FreeService.fetchCategory(categoryID: categoryID, page: 1)
+                let categoryName = LiveWallpapers4FreeCategory.allCategories.first(where: { $0.id == categoryID })?.name ?? t("livewallpapers4free")
+                currentTitle = categoryName
+            } else {
+                page = try await liveWallpapers4FreeService.fetchHome(page: 1)
+                currentTitle = t("livewallpapers4free")
+            }
+
+            guard workshopSourceManager.activeSource == .liveWallpapers4Free else { return }
+            items = page.items
+            if let q = query {
+                applyEmptyResultHintIfCJK(query: q)
+            }
+            lw4fHasMore = page.hasMore
+            hasMorePages = page.hasMore
+            if lw4fHasMore {
+                triggerLiveWallpapers4FreePreload()
+            }
+            print("[MediaExploreViewModel] loadLiveWallpapers4FreeFeedInternal completed: \(items.count) items")
+        } catch {
+            errorKind = ExploreErrorClassifier.kind(for: error)
+            errorMessage = error.localizedDescription
+            print("[MediaExploreViewModel] loadLiveWallpapers4FreeFeedInternal failed: \(error)")
+        }
+    }
+
+    /// LiveWallpapers4Free 加载更多
+    func loadMoreLiveWallpapers4Free() async {
+        guard !isLoading, !isLoadingMore, lw4fHasMore else { return }
+
+        isLoadingMore = true
+        errorMessage = nil
+        defer { isLoadingMore = false }
+
+        let nextPage = lw4fCurrentPage + 1
+
+        do {
+            if let preloadTask {
+                await preloadTask.value
+            }
+
+            let pageItems: [MediaItem]
+            let pageHasMore: Bool
+            if case let .liveWallpapers4Free(page, cachedItems, cachedHasMore) = preloadedPage,
+               page == nextPage {
+                pageItems = cachedItems
+                pageHasMore = cachedHasMore
+                preloadedPage = nil
+                print("[MediaExploreViewModel] Using preloaded LiveWallpapers4Free page \(nextPage)")
+            } else {
+                let page = try await fetchLiveWallpapers4FreePage(nextPage)
+                pageItems = page.items
+                pageHasMore = page.hasMore
+            }
+
+            guard workshopSourceManager.activeSource == .liveWallpapers4Free else { return }
+
+            let existingIDs = Set(items.map(\.id))
+            let newItems = pageItems.filter { !existingIDs.contains($0.id) }
+            items.append(contentsOf: newItems)
+
+            lw4fCurrentPage = nextPage
+            lw4fHasMore = pageHasMore
+            hasMorePages = pageHasMore
+            if lw4fHasMore {
+                triggerLiveWallpapers4FreePreload()
+            }
+            print("[MediaExploreViewModel] loadMoreLiveWallpapers4Free completed: +\(newItems.count) items, total: \(items.count)")
+        } catch {
+            errorKind = ExploreErrorClassifier.kind(for: error)
+            errorMessage = error.localizedDescription
+            print("[MediaExploreViewModel] loadMoreLiveWallpapers4Free failed: \(error)")
+        }
+    }
+
+    private func triggerLiveWallpapers4FreePreload() {
+        guard lw4fHasMore else {
+            cancelPreload()
+            return
+        }
+
+        let nextPage = lw4fCurrentPage + 1
+        let generation = beginPreload()
+
+        preloadTask = Task(priority: .low) { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+
+            do {
+                let page = try await self.fetchLiveWallpapers4FreePage(nextPage)
+                guard !Task.isCancelled,
+                      self.preloadGeneration == generation,
+                      self.workshopSourceManager.activeSource == .liveWallpapers4Free,
+                      self.lw4fCurrentPage + 1 == nextPage else { return }
+                self.preloadedPage = .liveWallpapers4Free(
+                    page: nextPage,
+                    items: page.items,
+                    hasMore: page.hasMore
+                )
+                print("[MediaExploreViewModel] Preloaded LiveWallpapers4Free page \(nextPage)")
+            } catch {
+                print("[MediaExploreViewModel] LiveWallpapers4Free preload failed: \(error)")
+            }
+        }
+    }
+
     // MARK: - 按作者获取 Workshop 物品
 
     /// 作者媒体分页结果。hasMore 不依赖固定 30 条假设（Steam 可能忽略 numperpage）。
@@ -2916,6 +3722,9 @@ final class MediaExploreViewModel: ObservableObject {
         }
 
         let workshopID = String(item.id.dropFirst("workshop_".count))
+        guard !workshopID.isEmpty, workshopID.allSatisfy(\.isNumber) else {
+            return (false, nil)
+        }
         do {
             guard let remote = try await workshopService.fetchWorkshopRemoteUpdateInfo(workshopID: workshopID) else {
                 return (false, nil)
@@ -2956,7 +3765,8 @@ final class MediaExploreViewModel: ObservableObject {
         // 先拉远端元数据，下载成功后写入最新 updatedAt
         var itemToDownload = item
         let workshopID = String(item.id.dropFirst("workshop_".count))
-        if let remote = try? await workshopService.fetchWorkshopRemoteUpdateInfo(workshopID: workshopID) {
+        if !workshopID.isEmpty, workshopID.allSatisfy(\.isNumber),
+           let remote = try? await workshopService.fetchWorkshopRemoteUpdateInfo(workshopID: workshopID) {
             itemToDownload = mediaItemByUpdatingRemoteMetadata(
                 item,
                 updatedAt: remote.updatedAt,
@@ -3013,8 +3823,12 @@ final class MediaExploreViewModel: ObservableObject {
     ) async throws -> (
         checked: Int, toUpdate: Int, updated: Int, failed: Int, upToDate: Int, unavailable: Int
     ) {
-        // 快照：避免遍历中库数组变化打乱顺序；只处理有效下载记录里的 Workshop 项
-        let records = mediaLibrary.downloadRecords.filter { $0.isActive && $0.item.id.hasPrefix("workshop_") }
+        // 快照：避免遍历中库数组变化打乱顺序；只处理带真实纯数字 Steam ID 的有效 Workshop 记录
+        let records = mediaLibrary.downloadRecords.filter { record in
+            guard record.isActive, record.item.id.hasPrefix("workshop_") else { return false }
+            let wid = String(record.item.id.dropFirst("workshop_".count))
+            return !wid.isEmpty && wid.allSatisfy(\.isNumber)
+        }
         let checked = records.count
         guard checked > 0 else {
             return (0, 0, 0, 0, 0, 0)
@@ -3180,6 +3994,18 @@ final class MediaExploreViewModel: ObservableObject {
         }
         let item = try await wallsflowService.fetchDetail(url: url)
         print("[MediaExploreViewModel] resolveWallsflowItemByURL success: \(item.id) - \(item.title)")
+        return item
+    }
+
+    /// 解析 LiveWallpapers4Free 详情页链接并返回 MediaItem
+    func resolveLiveWallpapers4FreeItemByURL(_ urlString: String) async throws -> MediaItem {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              LiveWallpapers4FreeService.isLiveWallpapers4FreeURL(trimmed) else {
+            throw WorkshopError.invalidURL
+        }
+        let item = try await liveWallpapers4FreeService.fetchDetail(url: url)
+        print("[MediaExploreViewModel] resolveLiveWallpapers4FreeItemByURL success: \(item.id) - \(item.title)")
         return item
     }
 
@@ -3444,6 +4270,463 @@ final class MediaExploreViewModel: ObservableObject {
             
             AppLogger.info(.media, "syncSubscribedWorkshopItems completed: \(newCount) new downloads")
             return (newCount, totalSubscribed)
+        }
+    }
+    // MARK: - VSThemes 数据加载
+
+    /// 检查当前是否使用 VSThemes 数据源
+    var isUsingVSThemes: Bool {
+        workshopSourceManager.activeSource == .vsthemes
+    }
+
+    /// 站点过验后才显示 NSFW 开关（默认隐藏）。
+    @Published var vsthemesSiteVerified = false
+    /// 站点登录态（游客看不到成人条目，需用户在可见窗自行 OAuth）。
+    @Published var vsthemesLoggedIn = false
+    @Published var vsthemesLoginInProgress = false
+    @Published var vsthemesSettingsInProgress = false
+
+    /// 打开可见登录窗；完成后刷新登录态与当前列表。
+    func loginVSThemes() async {
+        guard !vsthemesLoginInProgress, !vsthemesSettingsInProgress else { return }
+        vsthemesLoginInProgress = true
+        defer { vsthemesLoginInProgress = false }
+        let ok = await VSThemesWebFetcher.shared.presentSiteLogin()
+        vsthemesLoggedIn = ok
+        if ok {
+            await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded(replaceExisting: true)
+            await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+        }
+    }
+
+    /// 登出：清本站会话后回游客态并重载。
+    func logoutVSThemes() async {
+        await VSThemesWebFetcher.shared.clearSiteSession()
+        vsthemesLoggedIn = false
+        vsthemesContentLevel = .everyone
+        resetVSThemesNSFWFeedState()
+        VSThemesService.setNSFWSelectionEnabled(false)
+        await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    /// 加载 VSThemes 首页/分类内容
+    func loadVSThemesFeed() async {
+        await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    /// 重置 VSThemes 浏览状态并强制加载默认首页
+    @MainActor
+    func resetAndLoadDefaultVSThemesFeed() async {
+        cancelPendingVSThemesLoadTask()
+        invalidatePreservedExploreFeed()
+        vsthemesSearchQuery = ""
+        currentQuery = ""
+        vsthemesCurrentCategorySlug = nil
+        vsthemesNextPageURL = nil
+        vsthemesAllItems = []
+        vsthemesContentLevel = .everyone
+        vsthemesDeviceKind = .pc
+        vsthemesMobileSort = .all
+        resetVSThemesNSFWFeedState()
+        VSThemesService.setNSFWSelectionEnabled(false)
+        Task { @MainActor in
+            await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+        }
+        vsthemesCurrentPage = 1
+        vsthemesHasMore = true
+        hasMorePages = true
+        isLoading = false
+        isLoadingMore = false
+        errorMessage = nil
+        await loadVSThemesFeedInternal(query: "", categorySlug: nil)
+    }
+
+    /// VSThemes 搜索（保留当前分类/设备筛选；清空搜索词时回到当前列表）
+    func searchVSThemes(query: String) async {
+        cancelPendingVSThemesLoadTask()
+        invalidatePreservedExploreFeed()
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        vsthemesSearchQuery = trimmedQuery
+        currentQuery = trimmedQuery
+        await loadVSThemesFeedInternal(query: trimmedQuery, categorySlug: vsthemesCurrentCategorySlug)
+    }
+
+    /// 按分类浏览 VSThemes（若当前有搜索词则在目标分类下重新搜索）
+    func loadVSThemesCategory(slug: String?) async {
+        cancelPendingVSThemesLoadTask()
+        invalidatePreservedExploreFeed()
+        vsthemesCurrentCategorySlug = slug
+        await loadVSThemesFeedInternal(query: vsthemesSearchQuery, categorySlug: slug)
+    }
+
+    private func fetchVSThemesPage(_ page: Int, pageURL: URL? = nil) async throws -> VSThemesService.ListPage {
+        if vsthemesDeviceKind == .mobile {
+            return try await vsthemesService.fetchMobileList(
+                sort: vsthemesMobileSort,
+                page: page,
+                query: vsthemesSearchQuery
+            )
+        }
+        if !vsthemesSearchQuery.isEmpty {
+            return try await vsthemesService.search(
+                query: vsthemesSearchQuery,
+                page: page,
+                categorySlug: vsthemesCurrentCategorySlug,
+                pageURL: pageURL
+            )
+        }
+        return try await vsthemesService.fetchCategory(
+            slug: vsthemesCurrentCategorySlug,
+            page: page,
+            sort: vsthemesSort,
+            pageURL: pageURL
+        )
+    }
+
+    private func loadVSThemesFeedInternal(query: String?, categorySlug: String?) async {
+        vsthemesLoadGeneration &+= 1
+        let generation = vsthemesLoadGeneration
+        cancelPreload()
+        isLoading = true
+        errorMessage = nil
+        defer {
+            if vsthemesLoadGeneration == generation {
+                isLoading = false
+            }
+        }
+        vsthemesCurrentPage = 1
+        vsthemesHasMore = true
+        vsthemesNextPageURL = nil
+        resetVSThemesNSFWFeedState()
+        do {
+            let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var page: VSThemesService.ListPage
+            if vsthemesDeviceKind == .mobile {
+                page = try await vsthemesService.fetchMobileList(
+                    sort: vsthemesMobileSort,
+                    page: 1,
+                    query: trimmedQuery
+                )
+                currentTitle = trimmedQuery.isEmpty
+                    ? "\(t("vsthemes")) · \(t("vsthemes.device.mobile"))"
+                    : String(format: t("搜索: %@"), String(describing: trimmedQuery))
+            } else if !trimmedQuery.isEmpty {
+                page = try await vsthemesService.search(query: trimmedQuery, page: 1, categorySlug: categorySlug)
+                currentTitle = String(format: t("搜索: %@"), String(describing: trimmedQuery))
+            } else if let slug = categorySlug {
+                page = try await vsthemesService.fetchCategory(slug: slug, page: 1, sort: vsthemesSort)
+                currentTitle = t("vsthemes.category.\(slug)")
+            } else {
+                page = try await vsthemesService.fetchCategory(slug: nil, page: 1, sort: vsthemesSort)
+                currentTitle = t("vsthemes")
+            }
+            guard !Task.isCancelled,
+                  vsthemesLoadGeneration == generation,
+                  workshopSourceManager.activeSource == .vsthemes else { return }
+
+            vsthemesSiteVerified = VSThemesWebFetcher.shared.siteVerified
+            vsthemesLoggedIn = VSThemesWebFetcher.shared.siteLoggedIn
+
+            var accumulated: [MediaItem] = []
+            _ = appendUniqueVSThemesItems(page.items, to: &accumulated)
+            var currentPageNum = 1
+            var nextURL = page.nextPageURL
+            var hasMore = page.nextPage != nil
+
+            // 首屏如有立即可见项，先写回 UI，避免后续补扫期间长时间空屏。
+            vsthemesAllItems = accumulated
+            applyVSThemesContentFilter()
+
+            // NSFW 严格筛选（仅 PC 端支持；移动端 `/en/mobile` 站方无分级筛选且列表 JSON 不含 adult 字段）：
+            // 1) PC 端「全部（未选分类）+ 无搜索词 + NSFW」：全站首页多为全年龄热门图，
+            //    首屏不足 12 条时按高频真实服务端分类（girl/anime/games/fantasy）轮转拉取最多 6 页，
+            //    每拿到新 NSFW 立即刷上网格，后续滚动加载沿这些真实分类无缝续页；
+            // 2) PC 端指定分类/搜索：在当前列表内向后补扫最多 3 页，凑满 12 条即止。
+            if vsthemesDeviceKind == .pc && vsthemesContentLevel == .mature && vsthemesLoggedIn {
+                if categorySlug == nil && trimmedQuery.isEmpty {
+                    if VSThemesService.filter(accumulated, level: .mature).count < 12 {
+                        vsthemesNSFWFeedActive = true
+                        vsthemesNSFWCategoryCursors = VSThemesParser.nsfwAggregateCategorySlugs.map {
+                            VSThemesNSFWCategoryCursor(slug: $0)
+                        }
+                        vsthemesNSFWCursorIndex = 0
+                        let count = vsthemesNSFWCategoryCursors.count
+                        var scans = 0
+                        while VSThemesService.filter(accumulated, level: .mature).count < 12,
+                              scans < 6,
+                              vsthemesNSFWCategoryCursors.contains(where: \.hasMore) {
+                            var pickedIndex: Int?
+                            for offset in 0..<count {
+                                let idx = (vsthemesNSFWCursorIndex + offset) % count
+                                if vsthemesNSFWCategoryCursors[idx].hasMore {
+                                    pickedIndex = idx
+                                    break
+                                }
+                            }
+                            guard let idx = pickedIndex else { break }
+                            scans += 1
+                            let cursor = vsthemesNSFWCategoryCursors[idx]
+                            let targetPage = cursor.currentPage + 1
+                            vsthemesNSFWCursorIndex = (idx + 1) % count
+                            do {
+                                let catPage = try await vsthemesService.fetchCategory(
+                                    slug: cursor.slug,
+                                    page: targetPage,
+                                    sort: vsthemesSort,
+                                    pageURL: cursor.nextPageURL
+                                )
+                                guard !Task.isCancelled,
+                                      vsthemesLoadGeneration == generation,
+                                      workshopSourceManager.activeSource == .vsthemes else { return }
+                                let fresh = appendUniqueVSThemesItems(catPage.items, to: &accumulated)
+                                let urlAdvanced = catPage.nextPageURL == nil || catPage.nextPageURL != cursor.nextPageURL
+                                vsthemesNSFWCategoryCursors[idx].currentPage = targetPage
+                                vsthemesNSFWCategoryCursors[idx].nextPageURL = catPage.nextPageURL
+                                vsthemesNSFWCategoryCursors[idx].hasMore = (catPage.nextPage != nil) && !fresh.isEmpty && urlAdvanced
+
+                                if !fresh.isEmpty, items.isEmpty,
+                                   !VSThemesService.filter(fresh, level: vsthemesContentLevel).isEmpty {
+                                    // 仅在首屏尚为空时提前上屏一次，避免补扫期间连刷多次网格；其余攒齐后统一写回。
+                                    vsthemesAllItems = accumulated
+                                    applyVSThemesContentFilter()
+                                }
+                            } catch is CancellationError {
+                                return
+                            } catch {
+                                print("[MediaExploreViewModel] NSFW 分类聚合拉取失败(\(cursor.slug) p\(targetPage)): \(error)")
+                                vsthemesNSFWCategoryCursors[idx].hasMore = false
+                            }
+                        }
+                        hasMore = vsthemesNSFWCategoryCursors.contains(where: \.hasMore)
+                    }
+                } else {
+                    var extraScans = 0
+                    while VSThemesService.filter(accumulated, level: .mature).count < 12,
+                          hasMore,
+                          extraScans < 3 {
+                        extraScans += 1
+                        let scanPageNum = currentPageNum + 1
+                        do {
+                            let nextPageResult: VSThemesService.ListPage
+                            if !trimmedQuery.isEmpty {
+                                nextPageResult = try await vsthemesService.search(
+                                    query: trimmedQuery,
+                                    page: scanPageNum,
+                                    categorySlug: categorySlug,
+                                    pageURL: nextURL
+                                )
+                            } else {
+                                nextPageResult = try await vsthemesService.fetchCategory(
+                                    slug: categorySlug,
+                                    page: scanPageNum,
+                                    sort: vsthemesSort,
+                                    pageURL: nextURL
+                                )
+                            }
+                            guard !Task.isCancelled,
+                                  vsthemesLoadGeneration == generation,
+                                  workshopSourceManager.activeSource == .vsthemes else { return }
+                            let fresh = appendUniqueVSThemesItems(nextPageResult.items, to: &accumulated)
+                            let urlStuck = nextPageResult.nextPageURL != nil && nextPageResult.nextPageURL == nextURL
+                            if fresh.isEmpty || urlStuck {
+                                hasMore = false
+                                break
+                            }
+                            currentPageNum = scanPageNum
+                            nextURL = nextPageResult.nextPageURL
+                            hasMore = nextPageResult.nextPage != nil
+                            if items.isEmpty,
+                               !VSThemesService.filter(fresh, level: vsthemesContentLevel).isEmpty {
+                                vsthemesAllItems = accumulated
+                                applyVSThemesContentFilter()
+                            }
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            print("[MediaExploreViewModel] NSFW 补扫第 \(scanPageNum) 页失败: \(error)")
+                            break
+                        }
+                    }
+                }
+            } else if vsthemesDeviceKind == .pc && vsthemesContentLevel == .mature {
+                // 未登录状态下无法获取站点 NSFW 条目，明确收尾避免残留 hasMore。
+                hasMore = false
+            }
+
+            if accumulated.isEmpty && trimmedQuery.isEmpty {
+                throw VSThemesService.ServiceError.emptyList
+            }
+
+            vsthemesAllItems = accumulated
+            vsthemesCurrentPage = currentPageNum
+            vsthemesNextPageURL = nextURL
+            vsthemesHasMore = hasMore
+            hasMorePages = hasMore
+            applyVSThemesContentFilter()
+            if !trimmedQuery.isEmpty {
+                applyEmptyResultHintIfCJK(query: trimmedQuery)
+                if items.isEmpty && errorMessage == nil {
+                    errorKind = .noResults
+                }
+            }
+            AppLogger.info(.media, "VSThemes 首屏加载完成", metadata: [
+                "items": "\(items.count)",
+                "raw": "\(accumulated.count)",
+                "page": "\(currentPageNum)",
+                "level": vsthemesContentLevel.rawValue,
+                "category": categorySlug ?? "all",
+                "hasMore": "\(hasMore)",
+                "agg": "\(vsthemesNSFWFeedActive)"
+            ])
+            print("[MediaExploreViewModel] loadVSThemesFeedInternal completed: \(items.count) items (raw=\(accumulated.count), level=\(vsthemesContentLevel.rawValue), agg=\(vsthemesNSFWFeedActive))")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard vsthemesLoadGeneration == generation else { return }
+            errorKind = ExploreErrorClassifier.kind(for: error)
+            errorMessage = error.localizedDescription
+            print("[MediaExploreViewModel] loadVSThemesFeedInternal failed: \(error)")
+        }
+    }
+
+    /// VSThemes 加载更多（支持全站 NSFW 高频分类轮转续页，以及单分类 `/page/` 与搜索 `&cstart=`）
+    func loadMoreVSThemes() async {
+        guard !isLoading, !isLoadingMore, vsthemesHasMore else { return }
+        let generation = vsthemesLoadGeneration
+        isLoadingMore = true
+        errorMessage = nil
+        defer {
+            if vsthemesLoadGeneration == generation {
+                isLoadingMore = false
+            }
+        }
+        do {
+            if vsthemesNSFWFeedActive,
+               vsthemesDeviceKind == .pc,
+               vsthemesContentLevel == .mature,
+               vsthemesLoggedIn,
+               vsthemesCurrentCategorySlug == nil,
+               vsthemesSearchQuery.isEmpty,
+               !vsthemesNSFWCategoryCursors.isEmpty {
+                var addedVisible = 0
+                var attempts = 0
+                let count = vsthemesNSFWCategoryCursors.count
+                var pendingRawItems = vsthemesAllItems
+                var roundRawAdded = false
+                while attempts < 5, addedVisible < 6, vsthemesNSFWCategoryCursors.contains(where: \.hasMore) {
+                    // 找下一个仍有剩余页的真实分类
+                    var pickedIndex: Int?
+                    for offset in 0..<count {
+                        let idx = (vsthemesNSFWCursorIndex + offset) % count
+                        if vsthemesNSFWCategoryCursors[idx].hasMore {
+                            pickedIndex = idx
+                            break
+                        }
+                    }
+                    guard let idx = pickedIndex else { break }
+                    attempts += 1
+                    let cursor = vsthemesNSFWCategoryCursors[idx]
+                    let nextPage = cursor.currentPage + 1
+                    vsthemesNSFWCursorIndex = (idx + 1) % count
+                    let page = try await vsthemesService.fetchCategory(
+                        slug: cursor.slug,
+                        page: nextPage,
+                        sort: vsthemesSort,
+                        pageURL: cursor.nextPageURL
+                    )
+                    guard !Task.isCancelled,
+                          vsthemesLoadGeneration == generation,
+                          workshopSourceManager.activeSource == .vsthemes else { return }
+                    let newItems = appendUniqueVSThemesItems(page.items, to: &pendingRawItems)
+                    let urlAdvanced = page.nextPageURL == nil || page.nextPageURL != cursor.nextPageURL
+                    vsthemesNSFWCategoryCursors[idx].currentPage = nextPage
+                    vsthemesNSFWCategoryCursors[idx].nextPageURL = page.nextPageURL
+                    vsthemesNSFWCategoryCursors[idx].hasMore = (page.nextPage != nil) && !newItems.isEmpty && urlAdvanced
+
+                    if !newItems.isEmpty {
+                        roundRawAdded = true
+                        addedVisible += VSThemesService.filter(newItems, level: vsthemesContentLevel).count
+                    }
+                }
+                // 本轮聚合攒齐后合并写回一次 items，避免单次触底触发多次网格 diff 与重排。
+                if roundRawAdded {
+                    vsthemesAllItems = pendingRawItems
+                    if addedVisible > 0 {
+                        applyVSThemesContentFilter()
+                    }
+                }
+                // 连续扫完一轮分类页仍无新增可见图时收尾 hasMore，防止仅 1~3 张图撑不满屏时 1.5s 无限重刷。
+                let moreAvailable = vsthemesNSFWCategoryCursors.contains(where: \.hasMore) && addedVisible > 0
+                vsthemesHasMore = moreAvailable
+                hasMorePages = moreAvailable
+                vsthemesSiteVerified = VSThemesWebFetcher.shared.siteVerified
+                vsthemesLoggedIn = VSThemesWebFetcher.shared.siteLoggedIn
+                AppLogger.info(.media, "VSThemes 分页加载完成", metadata: [
+                    "mode": "nsfw-aggregate",
+                    "added": "\(addedVisible)",
+                    "total": "\(items.count)",
+                    "hasMore": "\(moreAvailable)"
+                ])
+                print("[MediaExploreViewModel] loadMoreVSThemes (NSFW aggregate) completed: +\(addedVisible) visible items, hasMore=\(moreAvailable)")
+                return
+            }
+
+            var attempts = 0
+            let maxAttempts = (vsthemesDeviceKind == .pc && vsthemesContentLevel == .mature) ? 4 : 1
+            var addedVisible = 0
+            var pendingRawItems = vsthemesAllItems
+            var roundRawAdded = false
+            while attempts < maxAttempts && vsthemesHasMore {
+                attempts += 1
+                let nextPage = vsthemesCurrentPage + 1
+                let page = try await fetchVSThemesPage(nextPage, pageURL: vsthemesNextPageURL)
+                guard !Task.isCancelled,
+                      vsthemesLoadGeneration == generation,
+                      workshopSourceManager.activeSource == .vsthemes else { return }
+                let newItems = appendUniqueVSThemesItems(page.items, to: &pendingRawItems)
+                let urlStuck = page.nextPageURL != nil && page.nextPageURL == vsthemesNextPageURL
+                vsthemesSiteVerified = VSThemesWebFetcher.shared.siteVerified
+                vsthemesLoggedIn = VSThemesWebFetcher.shared.siteLoggedIn
+                if newItems.isEmpty || urlStuck {
+                    vsthemesHasMore = false
+                    hasMorePages = false
+                    break
+                }
+                roundRawAdded = true
+                addedVisible += VSThemesService.filter(newItems, level: vsthemesContentLevel).count
+                vsthemesCurrentPage = nextPage
+                vsthemesNextPageURL = page.nextPageURL
+                let hasNext = page.nextPage != nil
+                vsthemesHasMore = hasNext
+                hasMorePages = hasNext
+                if addedVisible > 0 { break }
+            }
+            if roundRawAdded {
+                vsthemesAllItems = pendingRawItems
+                if addedVisible > 0 {
+                    applyVSThemesContentFilter()
+                }
+            }
+            if addedVisible == 0 {
+                // 连扫多页仍 0 新增可见图：收尾分页避免视图触底无限循环。
+                vsthemesHasMore = false
+                hasMorePages = false
+            }
+            AppLogger.info(.media, "VSThemes 分页加载完成", metadata: [
+                "mode": "standard",
+                "page": "\(vsthemesCurrentPage)",
+                "added": "\(addedVisible)",
+                "total": "\(items.count)",
+                "hasMore": "\(vsthemesHasMore)"
+            ])
+            print("[MediaExploreViewModel] loadMoreVSThemes completed: +\(addedVisible) visible items, hasMore=\(vsthemesHasMore)")
+        } catch is CancellationError {
+            return
+        } catch {
+            guard vsthemesLoadGeneration == generation else { return }
+            errorKind = ExploreErrorClassifier.kind(for: error)
+            errorMessage = error.localizedDescription
+            print("[MediaExploreViewModel] loadMoreVSThemes failed: \(error)")
         }
     }
 }

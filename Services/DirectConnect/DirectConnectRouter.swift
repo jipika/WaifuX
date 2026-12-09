@@ -16,11 +16,16 @@ actor DirectConnectRouter {
         cookieStorage: .shared
     )
 
+    private static let maxConcurrent = 8
+
     private let allowsDirect: @Sendable () -> Bool
     private let resolve: Resolve
     private let get: Get
     private let cookieStorage: HTTPCookieStorage?
     private var running = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var cancelledWaiters: Set<UUID> = []
+    private var pixivAddressCursor = 0
 
     init(allowsDirect: @escaping @Sendable () -> Bool, resolve: @escaping Resolve,
          get: @escaping Get, cookieStorage: HTTPCookieStorage? = nil) {
@@ -30,21 +35,67 @@ actor DirectConnectRouter {
         self.cookieStorage = cookieStorage
     }
 
+    private func acquireSlot() async throws {
+        try Task.checkCancellation()
+        if running < Self.maxConcurrent {
+            running += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled || self.cancelledWaiters.remove(waiterID) != nil {
+                    continuation.resume(throwing: CancellationError())
+                } else if self.running < Self.maxConcurrent {
+                    self.running += 1
+                    continuation.resume()
+                } else {
+                    self.waiters.append((waiterID, continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID) }
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let entry = waiters.remove(at: index)
+            entry.continuation.resume(throwing: CancellationError())
+        } else {
+            cancelledWaiters.insert(id)
+        }
+    }
+
+    private func releaseSlot() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            if cancelledWaiters.remove(next.id) != nil {
+                next.continuation.resume(throwing: CancellationError())
+                continue
+            }
+            // Keep running unchanged: slot transfers directly to the resumed waiter.
+            next.continuation.resume()
+            return
+        }
+        running = max(0, running - 1)
+    }
+
     /// nil means the request should use its existing URLSession path, without any proxy override.
     func attempt(request: URLRequest) async throws -> DirectTransport.Response? {
         let strategy = DirectConnectPolicy.strategy(for: request)
         // The experimental HTTP/3 implementation did not pass the end-to-end gate.
         // Keep Pixiv AJAX on its original stack instead of starting a doomed DoH lookup.
         guard strategy == .konachanSNI || strategy == .pixivImageNoSNI,
-              let url = request.url, let host = url.host, allowsDirect(), running < 4 else { return nil }
-        try Task.checkCancellation()
-        running += 1
-        defer { running -= 1 }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+              let url = request.url, let host = url.host, allowsDirect() else { return nil }
+        try await acquireSlot()
+        defer { releaseSlot() }
+        guard allowsDirect() else { return nil }
+        let sni = strategy == .konachanSNI
+        let deadline = ContinuousClock.now.advanced(by: .seconds(sni ? 20 : 30))
         let addresses = await resolve(host)
         try Task.checkCancellation()
         guard !addresses.isEmpty else { return nil }
-        let sni = strategy == .konachanSNI
         let route = sni ? "konachan-tls" : "pixiv-image-tls"
         var headers = request.allHTTPHeaderFields ?? [:]
         if !sni {
@@ -56,18 +107,29 @@ actor DirectConnectRouter {
             headers.merge(HTTPCookie.requestHeaderFields(with: cookies)) { current, _ in current }
         }
 
+        let startOffset: Int
+        if sni {
+            startOffset = 0
+        } else {
+            startOffset = pixivAddressCursor % addresses.count
+            pixivAddressCursor &+= 1
+        }
+        let maxAttempts = sni ? 3 : min(3, addresses.count)
+        let perAttemptCap: Double = sni ? 6 : 12
+
         var last: Error = URLError(.timedOut)
-        for index in 0..<(sni ? 3 : min(2, addresses.count)) {
+        for index in 0..<maxAttempts {
             try Task.checkCancellation()
             guard allowsDirect() else { return nil }
             let remaining = ContinuousClock.now.duration(to: deadline).components
-            let seconds = min(6, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
+            let seconds = min(perAttemptCap, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
             guard seconds > 0 else { break }
             AppLogger.throttled(.info, .directConnect, key: "direct-\(route)-attempt", interval: 30,
                                 "route=\(route) attempt=\(index + 1)")
             let response: DirectTransport.Response
             do {
-                response = try await get(url, addresses[index % addresses.count], sni, headers, seconds)
+                let targetIP = addresses[(startOffset + index) % addresses.count]
+                response = try await get(url, targetIP, sni, headers, seconds)
             } catch is CancellationError {
                 throw CancellationError()
             } catch DirectTransport.TransportError.tooLarge {

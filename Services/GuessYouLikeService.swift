@@ -381,12 +381,13 @@ final class GuessYouLikeService {
         case workshop
         case motionBG
         case dongtai
+        case liveWallpapers4Free
         case wallsflow
 
         var isStatic: Bool {
             switch self {
             case .wallhaven, .fourK, .konachan, .pixiv: return true
-            case .workshop, .motionBG, .dongtai, .wallsflow: return false
+            case .workshop, .motionBG, .dongtai, .liveWallpapers4Free, .wallsflow: return false
             }
         }
 
@@ -399,6 +400,7 @@ final class GuessYouLikeService {
             case .workshop: return "Wallpaper Engine"
             case .motionBG: return "MotionBG"
             case .dongtai: return "DongTai"
+            case .liveWallpapers4Free: return "LiveWallpapers4Free"
             case .wallsflow: return "Wallsflow"
             }
         }
@@ -439,7 +441,7 @@ final class GuessYouLikeService {
                 coldQuotas = [(.wallhaven, 5), (.fourK, 3), (.pixiv, 2), (.konachan, 2)]
                     .filter { enabled.contains($0.0) }
             } else {
-                coldQuotas = [(.workshop, 4), (.dongtai, 4), (.motionBG, 2), (.wallsflow, 2)]
+                coldQuotas = [(.workshop, 4), (.dongtai, 4), (.motionBG, 2), (.liveWallpapers4Free, 2)]
                     .filter { enabled.contains($0.0) }
             }
             return coldQuotas
@@ -489,7 +491,7 @@ final class GuessYouLikeService {
                 totalSlots: videoSlots,
                 candidates: enabledVideo,
                 preferences: preferences,
-                defaultFallbackOrder: [.workshop, .dongtai, .motionBG, .wallsflow]
+                defaultFallbackOrder: [.workshop, .dongtai, .motionBG, .liveWallpapers4Free]
             ))
         }
         return result
@@ -575,7 +577,7 @@ final class GuessYouLikeService {
                 ? [.pixiv, .wallhaven, .konachan, .fourK]
                 : [.wallhaven, .fourK, .pixiv, .konachan]
         } else {
-            order = [.workshop, .dongtai, .motionBG, .wallsflow]
+            order = [.workshop, .dongtai, .motionBG, .liveWallpapers4Free]
         }
         return order.first { candidates.contains($0) && !used.contains($0) }
     }
@@ -777,7 +779,7 @@ final class GuessYouLikeService {
             enabledSources.append(contentsOf: [.wallhaven, .fourK, .konachan, .pixiv])
         }
         if mediaEnabled {
-            enabledSources.append(contentsOf: [.workshop, .motionBG, .dongtai, .wallsflow])
+            enabledSources.append(contentsOf: [.workshop, .motionBG, .dongtai, .liveWallpapers4Free])
         }
 
         let downloadedWallpapers = WallpaperLibraryService.shared.downloadedWallpapers
@@ -1097,7 +1099,7 @@ final class GuessYouLikeService {
             "sfw", "nsfw", "sketchy", "general", "everyone", "questionable", "mature",
             "approved", "unspecified", "other", "none", "unknown", "hd", "fhd", "uhd",
             "2k", "4k", "8k", "60fps", "30fps", "1440p", "1080p", "2160p",
-            "motionbg", "motionbgs", "wallsflow", "dongtai", "wallhaven", "pixelvault",
+            "motionbg", "motionbgs", "wallsflow", "livewallpapers4free", "dongtai", "wallhaven", "pixelvault",
             "wallpaper engine", "steam", "desktop", "background", "audio responsive",
             "customizable", "clock", "music", "original", "illustration", "digital art", "art"
         ]
@@ -1242,6 +1244,7 @@ final class GuessYouLikeService {
         let idLower = item.id.lowercased()
         if idLower.hasPrefix("local_") { return nil }
         let source = "\(item.sourceName) \(item.id) \(item.pageURL.host ?? "")".lowercased()
+        if source.contains("livewallpapers4free") || idLower.hasPrefix("lw4f_") { return .liveWallpapers4Free }
         if source.contains("wallsflow") || source.contains("wf_") { return .wallsflow }
         if source.contains("dongtai") || idLower.hasPrefix("col_") || idLower.hasPrefix("exc_") { return .dongtai }
         if source.contains("wallpaper engine") || source.contains("workshop") || source.contains("steamcommunity") {
@@ -1272,6 +1275,8 @@ final class GuessYouLikeService {
             return await fetchMotionBG(count: count, preferences: preferences)
         case .dongtai:
             return await fetchDongTai(count: count, preferences: preferences)
+        case .liveWallpapers4Free:
+            return await fetchLiveWallpapers4Free(count: count, preferences: preferences)
         case .wallsflow:
             return await fetchWallsflow(count: count, preferences: preferences)
         }
@@ -1743,6 +1748,72 @@ final class GuessYouLikeService {
             ("minimal", "minimalist"), ("minimalist", "minimalist"),
             ("winter", "winter"), ("pixel art", "pixel-art"), ("pixel", "pixel-art"),
         ])
+    }
+
+    // MARK: - 9. LiveWallpapers4Free
+
+    private func fetchLiveWallpapers4Free(count: Int, preferences: PreferenceSnapshot) async -> [GuessYouLikeItem] {
+        guard count > 0 else { return [] }
+        do {
+            let page: LiveWallpapers4FreeListPage
+            let reason: String?
+            if let matched = liveWallpapers4FreeCategory(for: preferences) {
+                page = try await LiveWallpapers4FreeService.shared.fetchCategory(
+                    categoryID: matched.id,
+                    page: Int.random(in: 1...2),
+                    perPage: 12
+                )
+                reason = "偏好分类 · \(matched.label)"
+            } else if let query = preferences.asciiTags.first(where: { isUsefulWallhavenTag($0) }) {
+                let searched = try await LiveWallpapers4FreeService.shared.search(query: query, page: 1, perPage: 12)
+                if !searched.items.isEmpty {
+                    page = searched
+                    reason = "常下 · \(Self.displayTagLabel(query))"
+                } else {
+                    page = try await LiveWallpapers4FreeService.shared.fetchHome(page: 1, perPage: 12)
+                    reason = "LiveWallpapers4Free 精选"
+                }
+            } else {
+                page = try await LiveWallpapers4FreeService.shared.fetchHome(page: Int.random(in: 1...2), perPage: 12)
+                reason = "LiveWallpapers4Free 精选"
+            }
+
+            let filtered = page.items.filter { !preferences.excludedIDs.contains($0.id.lowercased()) }
+            return filtered.shuffled().prefix(count).map { makeMediaCard($0, source: .liveWallpapers4Free, reason: reason) }
+        } catch {
+            AppLogger.warn(.media, "[GYL] LiveWallpapers4Free fetch failed", metadata: ["error": error.localizedDescription])
+            return []
+        }
+    }
+
+    private func liveWallpapers4FreeCategory(for preferences: PreferenceSnapshot) -> (id: Int, label: String)? {
+        let slug = mappedValue(for: preferences.videoTags + preferences.allTags, candidates: [
+            ("anime", "anime"), ("二次元", "anime"), ("动漫", "anime"),
+            ("fantasy", "fantasy"), ("奇幻", "fantasy"),
+            ("game", "games"), ("games", "games"), ("游戏", "games"),
+            ("car", "cars"), ("cars", "cars"), ("汽车", "cars"),
+            ("nature", "nature"), ("自然", "nature"), ("风景", "nature"),
+            ("sci-fi", "sci-fi"), ("cyberpunk", "sci-fi"), ("space", "sci-fi"), ("科幻", "sci-fi"),
+            ("abstract", "abstract"), ("抽象", "abstract"),
+            ("3d", "3d"),
+            ("movie", "movies"), ("movies", "movies"), ("电影", "movies"),
+            ("animal", "animals"), ("animals", "animals"), ("动物", "animals"),
+            ("tech", "tech"), ("technology", "tech"), ("科技", "tech"),
+        ])
+        switch slug {
+        case "anime":    return (4, "动漫")
+        case "fantasy":  return (9, "奇幻")
+        case "games":    return (1, "游戏")
+        case "cars":     return (14, "汽车")
+        case "nature":   return (5, "自然")
+        case "sci-fi":   return (8, "科幻")
+        case "abstract": return (3, "抽象")
+        case "3d":       return (7, "3D")
+        case "movies":   return (15, "影视")
+        case "animals":  return (11, "动物")
+        case "tech":     return (10, "科技")
+        default:         return nil
+        }
     }
 
     // MARK: - 卡片构造器（完整保留 Wallpaper / MediaItem 载荷）

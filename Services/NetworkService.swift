@@ -250,30 +250,28 @@ actor NetworkService {
         if let progressHandler {
             // 大文件（Wallsflow ~几十 MB）绝不能 `for try await byte` 逐字节挂起，
             // 否则极慢且易触发资源超时，最终落盘失败或只拿到热链 HTML。
-            // 使用 download 任务写临时文件，再读入 Data；进度用字节计数近似。
-            progressHandler(0.02)
-            let (tempURL, response) = try await session.download(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
+            //
+            // ⚠️ 必须走 delegate 驱动的下载：`session.download(for:)` 不触发
+            // `didWriteData`，此前只能硬编码 0.02 / 0.92 / 1.0 三个里程碑，
+            // UI 表现为「卡在 2% 然后直接完成」（2026-12-08 用户实测）。
+            let configuration = session.configuration.copy() as! URLSessionConfiguration
+            let result = try await ProgressDownload.download(
+                request: request,
+                configuration: configuration,
+                loadData: true,
+                progress: progressHandler
+            )
+            defer { try? FileManager.default.removeItem(at: result.fileURL) }
+            guard let httpResponse = result.httpResponse else {
                 throw NetworkError.invalidResponse
             }
-
+            let data = result.data ?? Data()
             guard (200...299).contains(httpResponse.statusCode) else {
-                try? FileManager.default.removeItem(at: tempURL)
-                let cfMitigated = httpResponse.value(forHTTPHeaderField: "cf-mitigated")?.lowercased()
-                if cfMitigated == "challenge" || httpResponse.statusCode == 503 {
-                    let server = httpResponse.value(forHTTPHeaderField: "server")?.lowercased() ?? ""
-                    if server.contains("cloudflare") || cfMitigated == "challenge" {
-                        throw NetworkError.loginRequired(
-                            message: LocalizationService.shared.t("请求被 Cloudflare 反爬拦截。请在「设置 → 代理」启用 VPN/代理后重试。")
-                        )
-                    }
+                if Self.isCloudflareChallengeResponse(httpResponse, bodyPrefix: data.prefix(2048)) {
+                    throw NetworkError.loginRequired(message: NetworkError.cloudflareBlockedMessage)
                 }
                 throw NetworkError.httpError(httpResponse.statusCode)
             }
-
-            progressHandler(0.92)
-            let data = try Data(contentsOf: tempURL, options: [.mappedIfSafe])
-            try? FileManager.default.removeItem(at: tempURL)
             progressHandler(1.0)
             return data
         }
@@ -286,19 +284,34 @@ actor NetworkService {
 
         guard (200...299).contains(httpResponse.statusCode) else {
             let status = httpResponse.statusCode
-            if status == 403 || status == 503 {
-                let mitigation = httpResponse.value(forHTTPHeaderField: "cf-mitigated")?.lowercased()
-                let server = httpResponse.value(forHTTPHeaderField: "server")?.lowercased() ?? ""
-                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
-                if mitigation == "challenge" || server.contains("cloudflare") ||
-                    body.contains("Just a moment") || body.contains("challenges.cloudflare") {
-                    throw NetworkError.loginRequired(message: NetworkError.cloudflareBlockedMessage)
-                }
+            if Self.isCloudflareChallengeResponse(httpResponse, bodyPrefix: data.prefix(2048)) {
+                throw NetworkError.loginRequired(message: NetworkError.cloudflareBlockedMessage)
             }
             throw NetworkError.httpError(status)
         }
 
         return data
+    }
+
+    /// 区分真正的 Cloudflare 反爬/质询页与普通源站 403（例如 Pixiv 托管在 Cloudflare 后，
+    /// 其未登录访问 R18 榜单时源站返回 403 且带 `Server: cloudflare`，不能误报为反爬拦截）。
+    static func isCloudflareChallengeResponse(_ response: HTTPURLResponse, bodyPrefix: Data) -> Bool {
+        let status = response.statusCode
+        guard status == 403 || status == 503 else { return false }
+        let mitigation = response.value(forHTTPHeaderField: "cf-mitigated")?.lowercased()
+        if mitigation == "challenge" {
+            return true
+        }
+        let server = response.value(forHTTPHeaderField: "server")?.lowercased() ?? ""
+        if status == 503 && server.contains("cloudflare") {
+            return true
+        }
+        let body = String(decoding: bodyPrefix, as: UTF8.self).lowercased()
+        return body.contains("just a moment")
+            || body.contains("challenges.cloudflare")
+            || body.contains("cf-browser-verification")
+            || body.contains("attention required! | cloudflare")
+            || body.contains("enable javascript and cookies to continue")
     }
 
     func fetchString(from url: URL, headers: [String: String] = [:], bypassSystemProxy: Bool = false) async throws -> String {

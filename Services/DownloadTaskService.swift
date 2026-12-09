@@ -689,6 +689,9 @@ final class PersistentDownloadQueueService {
         using viewModel: MediaExploreViewModel
     ) async throws -> URL {
         if BackgroundRuntimeRole.isRemoteUI {
+            if VSThemesService.isVSThemesItem(item) {
+                await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+            }
             let result = try await BackgroundRuntimeBridge.request("download.submitMedia", ["item": try JSONEncoder().encode(item), "option": try option.map { try JSONEncoder().encode($0) }, "save": saveToLibrary, "folderID": folderID])
             let completion = try await BackgroundRuntimeBridge.request("download.wait", ["id": result["id"]])
             guard let string = completion["url"] as? String, let url = URL(string: string) else { throw QueueError.missingResult }
@@ -717,6 +720,9 @@ final class PersistentDownloadQueueService {
         using viewModel: MediaExploreViewModel
     ) async throws {
         if BackgroundRuntimeRole.isRemoteUI {
+            if VSThemesService.isVSThemesItem(item) {
+                await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+            }
             let result = try await BackgroundRuntimeBridge.request("download.submitMedia", ["item": try JSONEncoder().encode(item), "save": true, "folderID": folderID])
             _ = try await BackgroundRuntimeBridge.request("download.wait", ["id": result["id"]])
             return
@@ -737,6 +743,9 @@ final class PersistentDownloadQueueService {
     @discardableResult
     func stage(_ items: [MediaItem], folderID: String?) async -> Bool {
         if BackgroundRuntimeRole.isRemoteUI {
+            if items.contains(where: VSThemesService.isVSThemesItem) {
+                await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+            }
             return (try? await BackgroundRuntimeBridge.request("download.stage", ["items": try JSONEncoder().encode(items), "folderID": folderID])["success"] as? Bool) ?? false
         }
 
@@ -800,7 +809,20 @@ final class PersistentDownloadQueueService {
     }
 
     func resume(jobID: String) {
-        if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("download.resume", ["id": jobID]); return }
+        if BackgroundRuntimeRole.isRemoteUI {
+            let isVSThemes = DownloadTaskService.shared.tasks.first(where: { $0.id == jobID }).map { task in
+                (task.workshopItem ?? task.mediaItem).map(VSThemesService.isVSThemesItem) ?? false
+            } ?? false
+            if isVSThemes {
+                Task { @MainActor in
+                    await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+                    BackgroundRuntimeBridge.send("download.resume", ["id": jobID])
+                }
+            } else {
+                BackgroundRuntimeBridge.send("download.resume", ["id": jobID])
+            }
+            return
+        }
 
         guard let index = jobs.firstIndex(where: { $0.id == jobID }),
               jobs[index].state == .paused
@@ -857,7 +879,19 @@ final class PersistentDownloadQueueService {
     }
 
     func retry(_ task: DownloadTask) {
-        if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("download.retry", ["task": try? JSONEncoder().encode(task)]); return }
+        if BackgroundRuntimeRole.isRemoteUI {
+            let isVSThemes = (task.workshopItem ?? task.mediaItem).map(VSThemesService.isVSThemesItem) ?? false
+            let encodedTask = try? JSONEncoder().encode(task)
+            if isVSThemes {
+                Task { @MainActor in
+                    await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+                    BackgroundRuntimeBridge.send("download.retry", ["task": encodedTask])
+                }
+            } else {
+                BackgroundRuntimeBridge.send("download.retry", ["task": encodedTask])
+            }
+            return
+        }
 
         if jobs.contains(where: { $0.id == task.id }) {
             resume(jobID: task.id)
@@ -890,6 +924,10 @@ final class PersistentDownloadQueueService {
 
     func retryAndWait(_ task: DownloadTask) async throws {
         if BackgroundRuntimeRole.isRemoteUI {
+            let isVSThemes = (task.workshopItem ?? task.mediaItem).map(VSThemesService.isVSThemesItem) ?? false
+            if isVSThemes {
+                await VSThemesWebFetcher.shared.syncSessionToBackgroundHelperIfNeeded()
+            }
             _ = try await BackgroundRuntimeBridge.request("download.retry", ["task": try JSONEncoder().encode(task)])
             _ = try await BackgroundRuntimeBridge.request("download.wait", ["id": task.id])
             return

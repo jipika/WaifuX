@@ -46,6 +46,9 @@ private final class ExploreGridScrollView: NSScrollView {
 
         gridCoordinator?.scrollingWillBeginOrContinue()
         super.scrollWheel(with: event)
+        // 短列表（内容未超出视口）或已在最底时继续用滚轮下滚，AppKit 可能不发 didLiveScrollNotification；
+        // 统一补一次防抖检查，避免触底加载和 hover 恢复被静默吞掉。
+        gridCoordinator?.scheduleHoverRestoreAfterScrollWheel()
     }
 
     override func layout() {
@@ -231,6 +234,11 @@ final class ExploreGridCoordinator: NSObject {
     private var dropValidationCache: DropValidationCache?
     /// 网格当前实际展示的 ID 顺序（提供 itemIdentifier 的网格才记录），用于把「同数量换序」做成移动动画。
     private var displayedItemIDs: [String]?
+    /// 轻量 O(1) 展示指纹（首部最多 8 项 + 中位 + 尾项 ID），用于在不启用 O(N) 换序动画的探索页
+    /// 准确区分「真正分页追加」与「重置/筛选/排序导致的整表替换」（含同数量 24→24 与增长 13→24）。
+    private var displayedHeadSampleIDs: [String] = []
+    private var displayedMidSampleID: String?
+    private var displayedTailSampleID: String?
     private var pendingReorderAnimation: DispatchWorkItem?
     private var isHoverInteractionEnabled = true
     /// 仅当可见 item 索引范围变化时再回调，减轻 SwiftUI 侧与预取链路的无效触发
@@ -596,22 +604,23 @@ final class ExploreGridCoordinator: NSObject {
         pendingBatchUpdate?.cancel()
         pendingReorderAnimation?.cancel()
         pendingReorderAnimation = nil
-        let itemCount = parent.itemCount()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingReload = nil
-            self.lastItemCount = itemCount
+            let currentCount = self.parent.itemCount()
+            self.lastItemCount = currentCount
             self.lastReportedVisibleItemRange = nil
             self.lastReportedScrollOffset = nil
             self.layout.hoverExpansionAllowance = self.parent.hoverExpansionAllowance
             self.layout.preferredColumnCount = self.parent.gridColumnCount
             // reloadData 会完全重建布局，不需要手动 invalidateLayout
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload.exec", interval: 2,
-                "[TabTrace] 6a.grid reloadData exec | items=\(itemCount)")
+                "[TabTrace] 6a.grid reloadData exec | items=\(currentCount)")
             self.collectionView.reloadData()
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload.done", interval: 2,
-                "[TabTrace] 6b.grid reloadData done | items=\(itemCount)")
+                "[TabTrace] 6b.grid reloadData done | items=\(currentCount)")
             self.recordDisplayedItemIDs()
+            self.recordDisplayedItemFingerprint(count: currentCount)
             self.layoutDocument()
             self.applyPendingRestoreScrollOffsetIfNeeded()
         }
@@ -626,6 +635,8 @@ final class ExploreGridCoordinator: NSObject {
             guard let self else { return }
             self.lastReportedVisibleItemRange = nil
             self.reconfigureVisibleItems()
+            self.recordDisplayedItemIDs()
+            self.recordDisplayedItemFingerprint(count: self.parent.itemCount())
             self.handleScrollUpdate()
         }
         DispatchQueue.main.async(execute: workItem)
@@ -738,6 +749,66 @@ final class ExploreGridCoordinator: NSObject {
         displayedItemIDs = currentParentItemIDs()
     }
 
+    private func activeIdentityProvider() -> ((Int) -> String)? {
+        parent.selectionItemIdentifier ?? parent.itemIdentifier
+    }
+
+    /// O(1) 记录当前网格已上屏的轻量身份指纹（最多采样首部 8 项 + 中位 + 尾项）。
+    func recordDisplayedItemFingerprint(count: Int) {
+        guard count > 0, let identify = activeIdentityProvider() else {
+            displayedHeadSampleIDs = []
+            displayedMidSampleID = nil
+            displayedTailSampleID = nil
+            return
+        }
+        let headCount = min(count, 8)
+        var head: [String] = []
+        head.reserveCapacity(headCount)
+        for idx in 0..<headCount {
+            head.append(identify(idx))
+        }
+        displayedHeadSampleIDs = head
+        displayedMidSampleID = identify(count / 2)
+        displayedTailSampleID = identify(count - 1)
+    }
+
+    /// 数量增长时判断是否确为「前缀不变的分页追加」，避免把 13→24 的重置/切分类误走 `performBatchUpdates`
+    /// 而让前 13 张旧卡片残留不刷新。
+    func isAppendOnlyPrefixPreserved(oldCount: Int, newCount: Int) -> Bool {
+        guard newCount > oldCount, oldCount > 0 else { return false }
+        guard let identify = activeIdentityProvider() else { return true }
+        guard !displayedHeadSampleIDs.isEmpty else { return false }
+        let checkCount = min(oldCount, displayedHeadSampleIDs.count)
+        for idx in 0..<checkCount {
+            if identify(idx) != displayedHeadSampleIDs[idx] {
+                return false
+            }
+        }
+        if let oldTail = displayedTailSampleID, identify(oldCount - 1) != oldTail {
+            return false
+        }
+        return true
+    }
+
+    /// 同数量场景（如 24→24、20→20）O(1) 检测列表内容是否已被整表替换。
+    func hasContentFingerprintChanged(count: Int) -> Bool {
+        guard count > 0, let identify = activeIdentityProvider() else { return false }
+        let headCount = min(count, 8)
+        guard displayedHeadSampleIDs.count == headCount else { return true }
+        for idx in 0..<headCount {
+            if identify(idx) != displayedHeadSampleIDs[idx] {
+                return true
+            }
+        }
+        if displayedMidSampleID != identify(count / 2) {
+            return true
+        }
+        if displayedTailSampleID != identify(count - 1) {
+            return true
+        }
+        return false
+    }
+
     /// 数量不变时比对展示顺序与最新顺序。
     /// 返回 true 表示已处理（安排了移动动画，或内容整体换了已安排重配），调用方不必再走 reloadToken 分支。
     func reconcileItemOrderIfNeeded() -> Bool {
@@ -789,6 +860,7 @@ final class ExploreGridCoordinator: NSObject {
         }
 
         displayedItemIDs = latest
+        recordDisplayedItemFingerprint(count: latest.count)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.28
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
@@ -849,6 +921,7 @@ final class ExploreGridCoordinator: NSObject {
                 // reloadData 会完全重建布局，不需要手动 invalidateLayout
                 self.collectionView.reloadData()
                 self.recordDisplayedItemIDs()
+                self.recordDisplayedItemFingerprint(count: newTotal)
                 self.layoutDocument()
                 return
             }
@@ -871,6 +944,7 @@ final class ExploreGridCoordinator: NSObject {
                     self.collectionView.insertItems(at: Set(newIndexPaths))
                 } completionHandler: { [weak self] _ in
                     self?.recordDisplayedItemIDs()
+                    self?.recordDisplayedItemFingerprint(count: newTotal)
                     self?.layoutDocument()
                     self?.applyPendingRestoreScrollOffsetIfNeeded()
                 }

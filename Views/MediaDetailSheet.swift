@@ -1404,9 +1404,18 @@ struct MediaDetailSheet: View {
     }
 
     private var detailCategoryBadge: some View {
-        Text(resolvedItem.subtitle == resolvedItem.resolutionLabel
-             ? resolvedItem.subtitle
-             : "\(resolvedItem.subtitle) · \(resolvedItem.resolutionLabel)")
+        let subtitle = resolvedItem.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolution = resolvedItem.resolutionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let badgeText: String = {
+            if resolution.isEmpty || subtitle == resolution {
+                return subtitle
+            }
+            if subtitle.isEmpty {
+                return resolution
+            }
+            return "\(subtitle) · \(resolution)"
+        }()
+        return Text(badgeText)
             .font(.system(size: 13, weight: .bold))
             .foregroundStyle(.white.opacity(0.85))
             .tracking(2)
@@ -1425,7 +1434,10 @@ struct MediaDetailSheet: View {
             if resolvedItem.authorSteamID != nil || resolvedItem.authorName != nil {
                 items.append((t("author"), resolvedItem.authorName ?? t("unknown")))
             }
-            items.append((t("fileType"), resolvedItem.resolutionLabel))
+            let typeLabel = resolvedItem.resolutionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !typeLabel.isEmpty {
+                items.append((t("fileType"), typeLabel))
+            }
             if let subs = resolvedItem.subscriptionCount, subs > 0 {
                 items.append((t("subscriptions"), formatCount(subs)))
             }
@@ -1438,12 +1450,42 @@ struct MediaDetailSheet: View {
             if let fileSize = resolvedItem.fileSize, fileSize > 0 {
                 items.append((t("size"), formatFileSize(fileSize)))
             }
+        } else if VSThemesService.isVSThemesItem(resolvedItem) {
+            if let author = resolvedItem.authorName?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+                items.append((t("author"), author))
+            }
+            let typeLabel = resolvedItem.resolutionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let exactRes = resolvedItem.exactResolution?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !VSThemesService.isVSThemesMobileItem(resolvedItem),
+               !typeLabel.isEmpty,
+               typeLabel != exactRes {
+                items.append((t("fileType"), typeLabel))
+            }
+            if !exactRes.isEmpty {
+                items.append((t("specs2"), exactRes))
+            } else if VSThemesService.isVSThemesMobileItem(resolvedItem), !typeLabel.isEmpty {
+                items.append((t("specs2"), typeLabel))
+            }
+            if let duration = resolvedItem.durationLabel {
+                items.append((t("duration"), duration))
+            }
+            if let views = resolvedItem.viewCount, views > 0 {
+                items.append((t("views"), formatCount(views)))
+            }
+            if let fileSize = resolvedItem.fileSize, fileSize > 0 {
+                items.append((t("size"), formatFileSize(fileSize)))
+            }
+            if !resolvedItem.downloadOptions.isEmpty {
+                items.append((t("download2"), "\(resolvedItem.downloadOptions.count) \(t("items"))"))
+            }
         } else {
-            // MotionBG / 其他源保持原有逻辑
-            if let exactResolution = resolvedItem.exactResolution, !exactResolution.isEmpty {
-                items.append((t("specs2"), exactResolution))
-            } else {
-                items.append((t("specs2"), resolvedItem.resolutionLabel))
+            // MotionBG / 其他源保持原有逻辑（空值守卫，避免详情未返回时渲染空规格胶囊）
+            let exactRes = resolvedItem.exactResolution?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackRes = resolvedItem.resolutionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !exactRes.isEmpty {
+                items.append((t("specs2"), exactRes))
+            } else if !fallbackRes.isEmpty {
+                items.append((t("specs2"), fallbackRes))
             }
             if let duration = resolvedItem.durationLabel {
                 items.append((t("duration"), duration))
@@ -3841,6 +3883,24 @@ struct MediaDetailSheet: View {
             return
         }
 
+        // VSThemes PC 占位项：先升级成 workshop_{id} 再走 Workshop 下载通道；移动端项直接走下方原生 MP4 下载。
+        if VSThemesService.isVSThemesWorkshopItem(downloadingItem) {
+            downloadActivity.start(itemID: itemID)
+            errorMessage = ""
+            Task { @MainActor in
+                let upgraded = await viewModel.ensureDetail(for: downloadingItem)
+                downloadActivity.finish(itemID: itemID)
+                guard upgraded.id.hasPrefix(VSThemesService.itemPrefix) else {
+                    errorMessage = t("vsthemes.detail.missingID")
+                    showError = true
+                    return
+                }
+                resolvedItem = upgraded
+                downloadWorkshop()
+            }
+            return
+        }
+
         AppLogger.info(.download, "开始下载媒体", metadata:
             ["id": itemID, "title": downloadingItem.title,
              "选项数": downloadingItem.downloadOptions.count])
@@ -3880,6 +3940,11 @@ struct MediaDetailSheet: View {
 
     private func downloadWorkshop() {
         let downloadingItem = resolvedItem
+        if VSThemesService.isNSFW(downloadingItem), !VSThemesService.showNSFWEnabled {
+            errorMessage = t("vsthemes.nsfw.locked")
+            showError = true
+            return
+        }
         let itemID = downloadingItem.id
 
         AppLogger.info(.download, "开始下载 Workshop 内容", metadata:
@@ -3979,9 +4044,10 @@ struct MediaDetailSheet: View {
     /// 根据业务错误文本生成用户可读提示，避免一律套“检查 VPN”的无效话术。
     private static func workshopDownloadUserFacingMessage(_ message: String) -> String {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        // WorkshopService 已给出结构化诊断时，直接展示，不再叠加泛化提示
+        // WorkshopService 已给出结构化诊断，或来自 VSThemes 专属错误时直接展示，不再叠加 Steam 排查话术
         if (trimmed.contains("建议按顺序排查") || trimmed.contains(t("建议按顺序排查")))
-            || (trimmed.contains("可依次排查") || trimmed.contains(t("可依次排查"))) {
+            || (trimmed.contains("可依次排查") || trimmed.contains(t("可依次排查")))
+            || trimmed.localizedCaseInsensitiveContains("VSThemes") {
             return trimmed
         }
 
@@ -4148,15 +4214,32 @@ struct MediaDetailSheet: View {
             return
         }
 
-        if resolvedItem.id.hasPrefix("workshop_") {
+        if resolvedItem.id.hasPrefix("workshop_") || VSThemesService.isVSThemesWorkshopItem(resolvedItem) {
+            if VSThemesService.isNSFW(resolvedItem), !VSThemesService.showNSFWEnabled {
+                errorMessage = t("vsthemes.nsfw.locked")
+                showError = true
+                return
+            }
             // 未下载的 Workshop 内容：自动下载后再设置壁纸
             // 取消可能正在进行的上一个自动下载任务，避免并发设置壁纸造成竞态
             autoDownloadTask?.cancel()
-            let itemToDownload = resolvedItem
-            let itemID = itemToDownload.id
+            let seedItem = resolvedItem
             isSettingWallpaper = true
             errorMessage = ""
             autoDownloadTask = Task { @MainActor in
+                // VSThemes PC 占位项先升级 id，否则 Workshop 下载守卫直接拒。
+                var itemToDownload = seedItem
+                if VSThemesService.isVSThemesWorkshopItem(itemToDownload), !itemToDownload.id.hasPrefix(VSThemesService.itemPrefix) {
+                    itemToDownload = await viewModel.ensureDetail(for: itemToDownload)
+                    guard itemToDownload.id.hasPrefix(VSThemesService.itemPrefix) else {
+                        errorMessage = t("vsthemes.detail.missingID")
+                        showError = true
+                        isSettingWallpaper = false
+                        return
+                    }
+                    resolvedItem = itemToDownload
+                }
+                let itemID = itemToDownload.id
                 do {
                     AppLogger.info(.download, "自动下载 Workshop 内容后设置壁纸", metadata:
                         ["id": itemID, "title": itemToDownload.title])
@@ -5366,6 +5449,8 @@ struct MediaDetailSheet: View {
     private func itemWithCorrectedWorkshopPageURL(_ item: MediaItem) -> MediaItem {
         // 仅 workshop 导入项需要修正
         guard item.id.hasPrefix("workshop_") || item.sourceName == t("wallpaperEngine") else { return item }
+        // VSThemes 镜像项的 pageURL 是站点详情页（取链依赖 Referer 链），不改写为 Steam 链接。
+        if VSThemesService.isVSThemesItem(item) { return item }
 
         // 当前 pageURL 已是合法 Steam 链接（含纯数字 ID）则无需修正
         if hasValidSteamPageURL(item) { return item }

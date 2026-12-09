@@ -48,6 +48,18 @@ final class SceneTransitionPosterPresenter {
     }
 
     private var entries: [String: Entry] = [:]
+    private var isImmersionModeActive: Bool = false
+
+    func setImmersionMode(_ enabled: Bool) {
+        isImmersionModeActive = enabled
+        let targetLevel: NSWindow.Level = enabled
+            ? ImmersionModeManager.overlayWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        for entry in entries.values {
+            entry.window.level = targetLevel
+            entry.window.orderFrontRegardless()
+        }
+    }
 
     private init() {}
 
@@ -239,7 +251,9 @@ final class SceneTransitionPosterPresenter {
             defer: false,
             screen: screen
         )
-        window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        window.level = isImmersionModeActive
+            ? ImmersionModeManager.overlayWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         // 淡出需要 alpha 动画，因此非不透明；图片本身铺满整屏，视觉上不透底。
         window.isOpaque = false

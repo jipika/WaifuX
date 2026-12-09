@@ -208,6 +208,8 @@ private enum IPCCommand: String, Codable {
     case set, pause, resume, stop, capture, applyProperties, crop, audioControl, audioData
     /// Host → daemon：海报抽帧已落桌面，目标屏窗口可转不透明（退出持续合成）。
     case goOpaque
+    /// Host → daemon：沉浸模式切换（窗口层级在 screenSaver 与 desktopWindow 间热切换）。
+    case setImmersion
     /// Host → daemon：系统 Now Playing 元数据（低频）
     case mediaUpdate, mediaThumbnail
     /// Host → daemon：Apple Music 歌词（整首 / 当前行）；Web 只收 JSON
@@ -3253,7 +3255,15 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
     }
 
     private var screenStates: [Int: ScreenState] = [:]
+    private var isImmersionModeActive: Bool = false
     private let mouseMoveThrottle: TimeInterval = 1.0 / 30.0
+
+    private var liveWindowLevel: NSWindow.Level {
+        if isImmersionModeActive {
+            return .init(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+        }
+        return .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+    }
 
     private enum OfflineBakeFirstFramePolicy {
         /// 至少经历此时长后才允许「稳定」判真，避免白屏/首帧未绘制误判
@@ -3386,8 +3396,7 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
             backing: .buffered,
             defer: false
         )
-        let desktopLevel = CGWindowLevelForKey(.desktopWindow)
-        w.level = offscreen ? .normal : .init(rawValue: Int(desktopLevel))
+        w.level = offscreen ? .normal : liveWindowLevel
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         // 保留同一套 Web 内容层；实时窗口只在新底图采样期间非不透明，
         // 宿主完成有限采样窗口后通过既有 goOpaque 收口。离屏烘焙不参与。
@@ -4466,6 +4475,18 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
                 .mouseEventWindowUnderMousePointerThatCanHandleThisEvent
             ) ?? 0)
         if target == window.windowNumber { return (true, "self-window", target) }
+        if isImmersionModeActive {
+            // 沉浸模式下壁纸处于 screenSaver 层：若鼠标命中更高层（如浮动控制条 / HUD），不穿透给 Web 壁纸；
+            // 其余区域直接转发交互，保证全屏纯享期间仍可点按 Web 交互元素。
+            if target > 0,
+               let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(target)) as? [[String: Any]],
+               let info = list.first,
+               let layer = info[kCGWindowLayer as String] as? Int,
+               layer > Int(CGWindowLevelForKey(.screenSaverWindow)) {
+                return (false, "immersion-above-overlay", target)
+            }
+            return (true, "immersion-desktop", target)
+        }
         if target == 0 {
             // NSEvent rewrites the original receiver PID to this observer's PID.
             // Only the listen-only raw event tap may attest this windowless path.
@@ -4750,6 +4771,26 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         window.displayIfNeeded()
         CATransaction.flush()
         dlog("[WebRendererBridge] goOpaque applied screen=\(screen)（有限采样结束）")
+    }
+
+    /// 沉浸模式热切换：调整在线 Web 窗口层级（screenSaver ↔ desktopWindow），并记录状态供后续 loadWallpaper 继承。
+    func setImmersionMode(_ enabled: Bool, screen: Int? = nil) {
+        isImmersionModeActive = enabled
+        let targetLevel = liveWindowLevel
+        let targets: [Int]
+        if let screen {
+            targets = [screen]
+        } else {
+            targets = Array(screenStates.keys)
+        }
+        for idx in targets {
+            guard let state = screenStates[idx],
+                  !state.isOffscreen,
+                  let window = state.window else { continue }
+            window.level = targetLevel
+            window.orderFrontRegardless()
+        }
+        dlog("[WebRendererBridge] setImmersionMode enabled=\(enabled) screens=\(targets)")
     }
 
     private func completeLiveWallpaperLoad(screen: Int) {
@@ -6975,6 +7016,10 @@ private final class DesktopWallpaperManager {
         }
     }
 
+    func setImmersionMode(_ enabled: Bool, screen: Int? = nil) {
+        WebRendererBridge.shared.setImmersionMode(enabled, screen: screen)
+    }
+
     @discardableResult
     func applyWebWallpaperProperties(_ jsonString: String, screen: Int = 0) -> Bool {
         guard let state = screenStates[screen], state.isRunning, state.isWebMode else { return false }
@@ -7520,6 +7565,13 @@ private final class Daemon: NSObject, NSApplicationDelegate {
                     let screen = msg.screen ?? 0
                     DesktopWallpaperManager.shared.goOpaque(screen: screen)
                     sendResponse("OK")
+                case .setImmersion:
+                    DesktopWallpaperManager.shared.setImmersionMode(msg.enabled ?? false, screen: msg.screen)
+                    if msg.expectsResponse == false {
+                        close(fd)
+                    } else {
+                        sendResponse("OK")
+                    }
                 case .crop:
                     let applied = DesktopWallpaperManager.shared.applyWebWallpaperCrop(
                         crop: msg.crop,

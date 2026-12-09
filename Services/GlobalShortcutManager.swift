@@ -197,6 +197,8 @@ final class GlobalShortcutManager: ObservableObject {
             payload = performTogglePause(on: targetScreen, badge: badge)
         case .toggleMute:
             payload = performToggleMute(on: targetScreen, badge: badge)
+        case .toggleImmersionMode:
+            payload = performToggleImmersionMode(badge: badge)
         }
 
         if config.showHUD {
@@ -341,6 +343,26 @@ final class GlobalShortcutManager: ObservableObject {
             subtitle: String(format: t("shortcuts.hud.volumePercent"), volumePercent),
             shortcutBadge: badge,
             tone: .positive
+        )
+    }
+
+    private func performToggleImmersionMode(badge: String?) -> ShortcutHUDPayload {
+        let isActive = ImmersionModeManager.shared.toggle()
+        if isActive {
+            return ShortcutHUDPayload(
+                symbolName: "viewfinder",
+                title: t("shortcuts.hud.immersionEntered"),
+                subtitle: t("shortcuts.hud.immersionExitHint"),
+                shortcutBadge: badge,
+                tone: .accent
+            )
+        }
+        return ShortcutHUDPayload(
+            symbolName: "arrow.down.right.and.arrow.up.left",
+            title: t("shortcuts.hud.immersionExited"),
+            subtitle: nil,
+            shortcutBadge: badge,
+            tone: .neutral
         )
     }
 

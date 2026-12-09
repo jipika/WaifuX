@@ -9,6 +9,8 @@ enum ErrorDisplayType {
     case apiLimited
     /// 页面结构变化导致的解析失败（不是网络问题，不显示 VPN 排查提示）
     case parse
+    /// 内容方显式封禁本 App（重试无意义，引导切换数据源）
+    case sourceBanned
     case unknown
 
     var icon: String {
@@ -25,6 +27,8 @@ enum ErrorDisplayType {
             return "key.slash"
         case .parse:
             return "doc.text.magnifyingglass"
+        case .sourceBanned:
+            return "hand.raised.slash"
         case .unknown:
             return "exclamationmark.triangle"
         }
@@ -44,6 +48,8 @@ enum ErrorDisplayType {
             return t("error.apiLimited.title")
         case .parse:
             return t("error.parse.failed")
+        case .sourceBanned:
+            return t("error.sourceBanned.title")
         case .unknown:
             return t("error.unknown.title")
         }
@@ -63,6 +69,8 @@ enum ErrorDisplayType {
             return t("error.apiLimited.message")
         case .parse:
             return t("error.parse.failed")
+        case .sourceBanned:
+            return t("error.sourceBanned.message")
         case .unknown:
             return t("error.unknown.message")
         }
@@ -73,7 +81,7 @@ enum ErrorDisplayType {
         switch self {
         case .network, .offline, .server:
             return true
-        case .empty, .parse, .unknown, .apiLimited:
+        case .empty, .parse, .unknown, .apiLimited, .sourceBanned:
             return false
         }
     }
@@ -91,6 +99,8 @@ extension ExploreErrorKind {
             return .server
         case .parse:
             return .parse
+        case .sourceBanned:
+            return .sourceBanned
         case .unknown:
             return .unknown
         }
@@ -214,6 +224,8 @@ struct ErrorStateView: View {
             return .secondary
         case .server:
             return .red
+        case .sourceBanned:
+            return .orange
         case .parse, .unknown:
             return .yellow
         }
@@ -227,6 +239,8 @@ struct ErrorStateView: View {
             return .secondary
         case .server:
             return .red.opacity(0.8)
+        case .sourceBanned:
+            return .orange
         case .parse, .unknown:
             return .orange
         }

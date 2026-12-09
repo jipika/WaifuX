@@ -181,6 +181,8 @@ extension NetworkError: RetryableError {
             return true
         case .invalidResponse, .decodingError, .serverError, .loginRequired:
             return false
+        case .sourceBanned, .invalidURL:
+            return false
         }
     }
 }

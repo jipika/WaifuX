@@ -959,6 +959,16 @@ final class BackgroundAgentRuntime {
         case "download.wait":
             let url = try await PersistentDownloadQueueService.shared.waitForRemoteCompletion(id: a.string("id"))
             return url.map { ["url": $0.absoluteString] } ?? [:]
+        case "vsthemes.syncSession":
+            let cookies = try a.decode("cookies", as: [VSThemesSyncedCookie].self)
+            let nsfwEnabled = a.bool("nsfwEnabled")
+            let replaceExisting = a.bool("replaceExisting")
+            await VSThemesWebFetcher.shared.importVSThemesCookies(
+                cookies,
+                nsfwEnabled: nsfwEnabled,
+                replaceExisting: replaceExisting
+            )
+            return [:]
         case "overlay.notch":
             NotchOverlayManager.shared.setEnabled(a.bool("enabled"))
             return [:]
@@ -1001,6 +1011,16 @@ final class BackgroundAgentRuntime {
             return [:]
         case "desktop.icons":
             DesktopIconManager.shared.setDesktopIconsHidden(a.bool("hidden"))
+            return [:]
+        case "immersion.toggle":
+            _ = ImmersionModeManager.shared.toggle()
+            return [:]
+        case "immersion.set":
+            if a.bool("active") {
+                ImmersionModeManager.shared.enter()
+            } else {
+                ImmersionModeManager.shared.exit(reason: "rpc")
+            }
             return [:]
         case "desktop.restore":
             try DesktopWallpaperSyncManager.shared.restoreOriginalSystemWallpaper(for: a.screen("screen"))
@@ -1518,6 +1538,7 @@ final class BackgroundAgentRuntime {
         WallsflowWebFetcher.shared.prepareForProcessTermination()
         StaticWallpaperApplyService.prepareForProcessTermination()
         GlobalShortcutManager.shared.stop()
+        ImmersionModeManager.shared.prepareForProcessTermination()
         ShortcutHUDController.shared.prepareForProcessTermination()
         LiquidGlassClockOverlayManager.shared.prepareForProcessTermination()
         StaticImageWallpaperOverlayManager.shared.prepareForProcessTermination()

@@ -41,17 +41,11 @@ struct PixivLoginView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            // 检查是否登录成功（重定向到首页）
-            if let url = webView.url {
-                let urlString = url.absoluteString
-
-                // 登录成功后会重定向到首页
-                if urlString == "https://www.pixiv.net/" ||
-                   urlString == "https://www.pixiv.net" ||
-                   urlString.hasPrefix("https://www.pixiv.net/?") {
-                    // 检查是否有登录态 cookie
-                    checkLoginStatus(webView: webView)
-                }
+            // 检查是否登录成功（重定向回 pixiv.net 任意主站页，如 `/`、`/en/` 等）
+            if let url = webView.url,
+               let host = url.host?.lowercased(),
+               host == "www.pixiv.net" || host == "pixiv.net" {
+                checkLoginStatus(webView: webView)
             }
         }
 
@@ -65,18 +59,12 @@ struct PixivLoginView: NSViewRepresentable {
 
         /// 检查登录状态
         private func checkLoginStatus(webView: WKWebView) {
-            // 检查是否有 PHPSESSID cookie
-            let httpCookieStorage = HTTPCookieStorage.shared
-            let cookies = httpCookieStorage.cookies ?? []
-
-            let hasPixivSession = cookies.contains { cookie in
-                (cookie.domain.hasSuffix("pixiv.net") || cookie.domain == "pixiv.net") &&
-                cookie.name == "PHPSESSID"
-            }
-
-            if hasPixivSession {
-                // 登录成功，通知 authService
-                Task { @MainActor in
+            Task { @MainActor in
+                guard !parent.authService.isLoggedIn else { return }
+                let wkCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                let sharedCookies = HTTPCookieStorage.shared.cookies ?? []
+                if PixivAuthService.authenticatedUserID(from: wkCookies) != nil
+                    || PixivAuthService.authenticatedUserID(from: sharedCookies) != nil {
                     await parent.authService.onLoginSuccess()
                 }
             }
@@ -126,5 +114,10 @@ struct PixivLoginSheet: View {
             .padding()
         }
         .frame(minWidth: 800, minHeight: 700)
+        .onChange(of: authService.isLoggedIn) { _, loggedIn in
+            if loggedIn {
+                dismiss()
+            }
+        }
     }
 }

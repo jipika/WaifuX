@@ -306,6 +306,7 @@ final class StatusBarController: NSObject {
     private lazy var openSettingsItem = NSMenuItem(title: t("settings"), action: #selector(openAppSettingsPanel), keyEquivalent: "")
     private lazy var releaseMemoryItem = NSMenuItem(title: t("statusbar.releaseMemory"), action: #selector(releaseForegroundMemory), keyEquivalent: "")
     private lazy var muteItem = NSMenuItem(title: t("statusbar.muteWallpaper"), action: #selector(toggleMute), keyEquivalent: "")
+    private lazy var immersionModeItem = NSMenuItem(title: t("statusbar.enterImmersionMode"), action: #selector(toggleImmersionMode), keyEquivalent: "")
     private lazy var desktopIconsItem = NSMenuItem(title: t("statusbar.hideDesktopIcons"), action: #selector(toggleDesktopIcons), keyEquivalent: "")
     private lazy var designWallpaperItem = NSMenuItem(title: t("design.designWallpaper"), action: #selector(openWebWallpaperDesignPanel), keyEquivalent: "")
     private lazy var sceneConfigItem = NSMenuItem(title: t("statusbar.sceneAdvancedSettings"), action: #selector(openSceneConfigPanel), keyEquivalent: "")
@@ -414,6 +415,7 @@ final class StatusBarController: NSObject {
         openSettingsItem.target = self
         releaseMemoryItem.target = self
         muteItem.target = self
+        immersionModeItem.target = self
         desktopIconsItem.target = self
         designWallpaperItem.target = self
         sceneConfigItem.target = self
@@ -427,6 +429,7 @@ final class StatusBarController: NSObject {
         menu.addItem(openSettingsItem)
         // 任务队列不在初始化时常驻；有进行中任务时再动态插入。
         taskQueueItem.submenu = taskQueueMenu
+        menu.addItem(immersionModeItem)
         menu.addItem(desktopIconsItem)
         menu.addItem(designWallpaperItem)
         menu.addItem(sceneConfigItem)
@@ -1016,6 +1019,9 @@ final class StatusBarController: NSObject {
             }
         }
 
+        // 沉浸模式开关
+        refreshImmersionMenuState()
+
         // 桌面图标开关
         desktopIconsItem.title = DesktopIconManager.shared.areDesktopIconsHidden
             ? t("statusbar.showDesktopIcons")
@@ -1031,6 +1037,7 @@ final class StatusBarController: NSObject {
         openLibraryItem.title = t("statusbar.openMyLibrary")
         openSettingsItem.title = t("settings")
         releaseMemoryItem.title = t("statusbar.releaseMemory")
+        refreshImmersionMenuState()
         desktopIconsItem.title = t("statusbar.hideDesktopIcons")
         muteItem.title = videoWallpaperManager.isMuted ? t("statusbar.unmuteWallpaper") : t("statusbar.muteWallpaper")
         designWallpaperItem.title = t("design.designWallpaper")
@@ -1603,6 +1610,19 @@ final class StatusBarController: NSObject {
     @objc private func toggleDesktopIcons() {
         DesktopIconManager.shared.toggle()
         refreshMenuState()
+    }
+
+    @objc private func toggleImmersionMode() {
+        _ = ImmersionModeManager.shared.toggle()
+        refreshImmersionMenuState()
+    }
+
+    func refreshImmersionMenuState() {
+        let isActive = ImmersionModeManager.shared.isActive
+        immersionModeItem.title = isActive
+            ? t("statusbar.exitImmersionMode")
+            : t("statusbar.enterImmersionMode")
+        immersionModeItem.state = isActive ? .on : .off
     }
 
     @objc private func openSceneConfigPanel() {
