@@ -10,6 +10,11 @@ struct BangumiAccountSyncView: View {
 
     var body: some View {
         BangumiAccountSyncForm(service: injectedService ?? ownedService)
+            .onAppear {
+                if injectedService == nil {
+                    AnimeFavoriteStore.shared.restoreSavedDataIfNeeded()
+                }
+            }
     }
 }
 

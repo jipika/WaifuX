@@ -45,7 +45,8 @@ enum WindowSpaceCoordinator {
     static func show(
         _ window: NSWindow,
         following referenceWindow: NSWindow? = nil,
-        activate: Bool = true
+        activate: Bool = true,
+        activateAllWindows: Bool = true
     ) {
         // Ordering the reference window first brings its Space active when the
         // caller opened the action from a global menu or the status bar.
@@ -59,7 +60,14 @@ enum WindowSpaceCoordinator {
         window.makeKeyAndOrderFront(nil)
         MainWindowVisibility.shared.refresh()
         if activate {
-            NSApp.activate(ignoringOtherApps: true)
+            if activateAllWindows {
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                // Only bring this key/main window forward; leave any background
+                // library/main window behind the user's current app.
+                window.orderFrontRegardless()
+                NSRunningApplication.current.activate(options: [])
+            }
         }
     }
 
@@ -333,6 +341,14 @@ struct WaifuXApp {
         // 各服务应该使用自定义的 URLSession 配置
 
         let app = NSApplication.shared
+        // 非主窗口请求（如菜单栏打开设置/调度器/检查更新）在 app.run() 前即进入
+        // accessory 模式，避免冷启动时 Dock 图标闪现并诱发意外 reopen。
+        if let initialRequest = WaifuXUIActions.Request.from(
+            arguments: CommandLine.arguments,
+            environment: ProcessInfo.processInfo.environment
+        ), !initialRequest.action.requiresMainWindow {
+            app.setActivationPolicy(.accessory)
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         AppExitDiagnostics.breadcrumb("appRunBegin")
@@ -486,6 +502,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     /// 必须在 didFinishLaunching 同步捕获（事件派发期内 currentAppleEvent 才有效），
     /// 异步建窗时据此跳过默认主窗口 —— 壁纸恢复由 Helper 负责，主界面不再自动弹出。
     private var launchedAsLoginItem = false
+    /// 由 `GURL`（URL scheme）事件拉起时为 true，避免 URL 回调晚到一拍导致路由器回退 `.main`。
+    private var launchedWithURLEvent = false
+    /// 最近一次收到非主窗口 UI 请求（如设置/调度器/更新）的单调时间，用于过滤紧随其后的系统 reopen。
+    private var lastNonMainUIRequestUptime: TimeInterval = 0
     /// 窗口隐藏后延迟释放视图树的任务，用于回收 IOSurface / CoreAnimation 等系统图形缓存
     private var delayedReleaseTask: Task<Void, Never>?
     /// Sparkle 自动更新控制器（检测 + 内置弹窗 + 自动安装）
@@ -579,6 +599,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         AppExitDiagnostics.breadcrumb("didFinishLaunchingBegin")
         Self.shared = self
         launchedAsLoginItem = Self.wasLaunchedAsLoginItem()
+        let urlLaunch = Self.launchURLRequestFromCurrentAppleEvent()
+        launchedWithURLEvent = urlLaunch.isURLEvent
+        if let request = urlLaunch.request {
+            _ = uiRequestRouter.receive(request)
+            if !request.action.requiresMainWindow {
+                updateActivationPolicy(showDockIcon: false)
+            }
+        }
         // 历史版本曾把主 App 注册为登录项；服务拆到 Helper 后登录恢复归 LaunchAgent。
         // 残留的清理挪进了 BackgroundAgentClient 的 bootstrap，等注销在 BTM 落地后才注册
         // Helper：两者写同一条 WaifuX 父记录，这里同步 unregister 后立刻 start() 会抢跑，
@@ -650,22 +678,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
         // 状态栏由 Helper 持有；UI 只接收明确的窗口/操作请求。
         WaifuXUIActions.handler = { [weak self] action in
+            guard let self else { return }
+            if !action.requiresMainWindow {
+                self.lastNonMainUIRequestUptime = ProcessInfo.processInfo.systemUptime
+            }
             switch action {
-            case .main: self?.showMainWindow()
+            case .main: self.showMainWindow()
             case .library:
                 MainNavigationRequestStore.requestLibraryTab()
-                self?.showMainWindow()
+                self.showMainWindow()
             case .wallpaperDetail:
                 WaifuXPreferences.shared.synchronize()
-                self?.showMainWindow()
+                self.showMainWindow()
                 NotificationCenter.default.post(name: .openCurrentWallpaperDetail, object: nil)
-            case .settings: self?.showSettingsWindow(nil)
+            case .settings: self.showSettingsWindow(nil)
             case .scheduler:
                 WaifuXPreferences.shared.set(true, forKey: "settings.openSchedulerOnNextAppearance")
-                self?.showSettingsWindow(nil)
+                self.showSettingsWindow(nil)
                 NotificationCenter.default.post(name: .openSchedulerSettings, object: nil)
-            case .updates: self?.checkForUpdates()
-            case .releaseMemory: self?.releaseForegroundMemoryNow()
+            case .updates: self.checkForUpdates()
+            case .releaseMemory: self.releaseForegroundMemoryNow()
             }
         }
 
@@ -684,12 +716,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             AppExitDiagnostics.breadcrumb("restoreBegin")
             self.restoreAllDataAsync()
             AppExitDiagnostics.breadcrumb("restoreEnd")
-            // 系统壁纸缓存清理只在这里激活：执行者刻意是主 App，因为要清理的目标在
-            // wallpaper agent 的容器里、受 TCC 保护，而授权对象必须是隐私面板里可见的 WaifuX
-            // （Helper 藏在 Contents/Helpers/ 下，用户既找不到也拖不进去）。
-            // noteAppLaunch 内部自带 90 秒错峰 + 10 分钟节流 + 24h 兜底，不阻塞启动。
-            WallpaperSystemCacheJanitor.shared.noteAppLaunch()
-            var actions = self.uiRequestRouter.start(arguments: CommandLine.arguments)
+            var actions = self.uiRequestRouter.start(
+                arguments: CommandLine.arguments,
+                environment: ProcessInfo.processInfo.environment,
+                launchedWithURLEvent: self.launchedWithURLEvent
+            )
             if self.launchedAsLoginItem, WaifuXPreferences.shared.bool(forKey: "launch_at_login") {
                 // 开机自启动：Helper 负责恢复壁纸，主窗口不再自动弹出。
                 // 用户明确的 UI 请求（菜单栏/Helper openUI）不受影响，照常弹窗。
@@ -698,6 +729,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
                     self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
                     return
                 }
+            }
+            if !actions.isEmpty && actions.allSatisfy({ !$0.requiresMainWindow }) {
+                self.updateActivationPolicy(showDockIcon: false)
             }
             for action in actions {
                 WaifuXUIActions.perform(action)
@@ -713,6 +747,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         if let settingsWindow = settingsWindowController?.window, settingsWindow.isVisible {
             shouldRestoreSettingsWindowAfterUpdateCheck = true
             settingsWindow.orderOut(nil)
+        }
+        let hasVisibleMainWindow = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        if !hasVisibleMainWindow {
+            NSApp.activate(ignoringOtherApps: true)
         }
         updaterController.checkForUpdates(nil)
     }
@@ -761,10 +799,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         guard shouldRestoreSettingsWindowAfterUpdateCheck else { return }
         shouldRestoreSettingsWindowAfterUpdateCheck = false
         guard let settingsWindow = settingsWindowController?.window else { return }
-        WindowSpaceCoordinator.show(settingsWindow)
+        showSettingsWindowPresenting(settingsWindow)
     }
 
-    // MARK: - 延迟恢复共享 UI 数据；探索页数据在主窗口打开时恢复
+    // MARK: - 延迟恢复轻量设置数据；库/番剧/下载与探索页数据在主窗口打开时按需恢复
     private func restoreAllDataAsync() {
         LocalizationService.shared.restoreSavedSettings()
         ThemeManager.shared.restoreSavedSettings()
@@ -772,28 +810,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         ArcBackgroundSettings.shared.reloadFromPreferences()
         LiquidGlassClockSettings.shared.reloadFromPreferences()
         GlobalShortcutSettingsStore.shared.reloadFromPreferences()
-        WallpaperLibraryService.shared.restoreSavedData()
-        MediaLibraryService.shared.restoreSavedData()
         LibraryFolderStore.shared.restoreSavedData()
-        AnimeFavoriteStore.shared.restoreSavedData()
-        AnimeDownloadStore.shared.restoreSavedData()
-        AnimeProgressStore.shared.restoreSavedData()
-        PlaybackProgressCache.shared.restoreSavedData()
-        AnimeSourceReputationStore.shared.prune()
-        AnimeDownloadEngine.shared.restoreSavedTasks()
-        AnimeDownloadEngine.shared.onNeedsVerification = { rule, episode in
-            AnimeWindowManager.shared.presentDownloadVerification(rule: rule, episode: episode)
-        }
-        AnimeDownloadEngine.shared.onDownloadCompleted = { record in
-            await AnimeDanmakuCache.shared.cacheAfterDownload(
-                animeId: record.animeId, title: record.animeTitle, episodeNumber: record.episodeNumber
-            )
-        }
-        Task(priority: .utility) {
-            await AnimeRuleStore.shared.syncOnLaunchInBackground()
-        }
-        DownloadTaskService.shared.restoreSavedTasks()
-        WallpaperSourceManager.shared.restoreState()
         WorkshopSourceManager.shared.refreshStoredSteamIdentity()
         WorkshopSourceManager.shared.loadSteamProfileID()
         if settingsViewModel == nil {
@@ -819,16 +836,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     private func restoreMainWindowDataIfNeeded() {
         guard !mainWindowDataRestored else { return }
         mainWindowDataRestored = true
+        // 系统壁纸缓存清理只在这里激活：执行者刻意是主 App，因为要清理的目标在
+        // wallpaper agent 的容器里、受 TCC 保护，而授权对象必须是隐私面板里可见的 WaifuX
+        // （Helper 藏在 Contents/Helpers/ 下，用户既找不到也拖不进去）。
+        // noteAppLaunch 内部自带 90 秒错峰 + 10 分钟节流 + 24h 兜底，不阻塞启动。
+        WallpaperSystemCacheJanitor.shared.noteAppLaunch()
+        WallpaperLibraryService.shared.restoreSavedData()
+        MediaLibraryService.shared.restoreSavedData()
+        AnimeFavoriteStore.shared.restoreSavedDataIfNeeded()
+        AnimeDownloadStore.shared.restoreSavedData()
+        AnimeProgressStore.shared.restoreSavedData()
+        PlaybackProgressCache.shared.restoreSavedData()
+        AnimeSourceReputationStore.shared.prune()
+        AnimeDownloadEngine.shared.restoreSavedTasks()
+        AnimeDownloadEngine.shared.onNeedsVerification = { rule, episode in
+            AnimeWindowManager.shared.presentDownloadVerification(rule: rule, episode: episode)
+        }
+        AnimeDownloadEngine.shared.onDownloadCompleted = { record in
+            await AnimeDanmakuCache.shared.cacheAfterDownload(
+                animeId: record.animeId, title: record.animeTitle, episodeNumber: record.episodeNumber
+            )
+        }
+        Task(priority: .utility) {
+            await AnimeRuleStore.shared.syncOnLaunchInBackground()
+        }
+        DownloadTaskService.shared.restoreSavedTasks()
+        WallpaperSourceManager.shared.restoreState()
         wallpaperViewModel.restoreExploreSortPreferences()
         mediaViewModel.restoreExploreSortPreferences()
         wallpaperViewModel.restoreAPIKeyState()
         // 壁纸数据源不再有启动自动选择（ping Google / VPN 检测已移除）；
-        // 源只由用户手动切换，restoreAllDataAsync() 里的 restoreState() 负责恢复持久化选择。
+        // 源只由用户手动切换，上方 restoreState() 负责恢复持久化选择。
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             guard let request = WaifuXUIActions.Request(url: url) else { continue }
+            if !request.action.requiresMainWindow, window?.isVisible != true {
+                updateActivationPolicy(showDockIcon: false)
+            }
             if let action = uiRequestRouter.receive(request) {
                 WaifuXPreferences.shared.synchronize()
                 WaifuXUIActions.perform(action)
@@ -837,7 +883,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     }
 
     @MainActor func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 当用户点击 Dock 图标时显示主窗口
+        // 冷启动动作尚未派发、或刚刚收到非主窗口请求（如菜单栏打开设置）时，
+        // 忽略系统顺带发来的 reopen，避免把主窗口连带拉起。
+        guard uiRequestRouter.isReady else { return false }
+        let mainVisible = window?.isVisible == true
+        let settingsVisible = settingsWindowController?.window?.isVisible == true
+        let recentNonMainRequest = (ProcessInfo.processInfo.systemUptime - lastNonMainUIRequestUptime) < 1.5
+        if !mainVisible && settingsVisible && recentNonMainRequest {
+            if let settingsWindow = settingsWindowController?.window {
+                showSettingsWindowPresenting(settingsWindow)
+            }
+            return false
+        }
+        // 当用户点击 Dock 图标或主动重开应用时显示主窗口
         showMainWindow()
         return false // The requested window was handled; skip AppKit's default ordering.
     }
@@ -1762,6 +1820,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         return event.paramDescriptor(forKeyword: AEKeyword(0x7072_6474))?.enumCodeValue == OSType(0x6C67_6974)
     }
 
+    /// 检查是否由 `GURL`（URL scheme）Apple Event 冷启动。
+    /// 必须在 didFinishLaunching 同步读取（事件派发期内 currentAppleEvent 才有效），
+    /// 避免 LaunchServices 未传递启动参数且 `application(_:open:)` 晚到一拍时回退弹主窗口。
+    private static func launchURLRequestFromCurrentAppleEvent() -> (isURLEvent: Bool, request: WaifuXUIActions.Request?) {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else {
+            return (false, nil)
+        }
+        let gurlCode: UInt32 = 0x4755_524C
+        guard event.eventClass == AEEventClass(gurlCode) || event.eventID == AEEventID(gurlCode) else {
+            return (false, nil)
+        }
+        guard let raw = event.paramDescriptor(forKeyword: AEKeyword(0x2D2D_2D2D))?.stringValue,
+              let url = URL(string: raw) else {
+            return (true, nil)
+        }
+        return (true, WaifuXUIActions.Request(url: url))
+    }
+
     private func updateActivationPolicy(showDockIcon: Bool) {
         let desiredPolicy: NSApplication.ActivationPolicy = showDockIcon ? .regular : .accessory
         if NSApp.activationPolicy() != desiredPolicy {
@@ -1788,12 +1864,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
     // MARK: - 设置窗口
 
+    private func showSettingsWindowPresenting(_ settingsWindow: NSWindow) {
+        let hasVisibleMainWindow = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        if !hasVisibleMainWindow, window?.isMiniaturized != true {
+            updateActivationPolicy(showDockIcon: false)
+        }
+        // 主窗口已在后台开着时只把设置窗提到最前，不连带翻出压在其他应用后面的主窗口；
+        // 没有可见主窗口时允许强制激活，确保从状态栏右键菜单打开也能立刻获得键盘焦点。
+        WindowSpaceCoordinator.show(settingsWindow, activateAllWindows: !hasVisibleMainWindow)
+    }
+
     @objc func showSettingsWindow(_ sender: Any?) {
-        updateActivationPolicy(showDockIcon: true)
         // 如果窗口已存在，直接显示（最快路径）
         if let settingsWindow = settingsWindowController?.window {
             if settingsWindow.isMiniaturized { settingsWindow.deminiaturize(nil) }
-            WindowSpaceCoordinator.show(settingsWindow)
+            showSettingsWindowPresenting(settingsWindow)
             return
         }
 
@@ -1846,8 +1931,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
         let windowController = NSWindowController(window: settingsWindow)
         settingsWindowController = windowController
-        windowController.showWindow(nil)
-        WindowSpaceCoordinator.show(settingsWindow)
+        showSettingsWindowPresenting(settingsWindow)
     }
 
 }

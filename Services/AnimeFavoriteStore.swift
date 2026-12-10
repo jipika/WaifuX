@@ -85,6 +85,7 @@ class AnimeFavoriteStore: ObservableObject {
     @Published private(set) var favorites: [String: FavoriteAnime] = [:]
     @Published var sortOption: FavoriteSortOption = .addedAt
     @Published var filterStatus: FavoriteAnime.WatchStatus? = nil
+    private var hasRestoredSavedData = false
 
     private init() {
         // ⚠️ 不在 init 中读 UserDefaults，避免 _CFXPreferences 递归栈溢出
@@ -95,9 +96,16 @@ class AnimeFavoriteStore: ObservableObject {
         loadFromDisk()
     }
 
+    /// 仅在尚未从磁盘恢复过时执行一次恢复（供按需打开的设置子页或延迟主窗恢复使用）。
+    func restoreSavedDataIfNeeded() {
+        guard !hasRestoredSavedData else { return }
+        restoreSavedData()
+    }
+
     // MARK: - 加载/保存
 
     private func loadFromDisk() {
+        hasRestoredSavedData = true
         let decoder = JSONDecoder()
 
         // 1) 优先从 Cache 加载

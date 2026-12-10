@@ -208,7 +208,8 @@ struct AnimeRule: Identifiable, Codable, Hashable {
     }
 
     var compatibilityIssue: String? {
-        guard let level = Int(api), (1...9).contains(level) else { return "Unsupported Kazumi API level: \(api)" }
+        let trimmedAPI = api.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let level = Int(trimmedAPI), level >= 1 else { return "Invalid Kazumi API level: \(api)" }
         if searchMode == .api && searchApiConfig == nil { return "Missing API search configuration" }
         if chapterMode == .api && chapterApiConfig == nil { return "Missing API chapter configuration" }
         return nil

@@ -37,14 +37,31 @@ actor KazumiRuleLoader {
         }
         return data
     }
+    private struct LossyIndexEntry: Decodable {
+        let value: KazumiRuleIndex?
+        init(from decoder: Decoder) {
+            value = try? KazumiRuleIndex(from: decoder)
+        }
+    }
     func fetchRuleIndex() async throws -> [KazumiRuleIndex] {
-        let index = try JSONDecoder().decode([KazumiRuleIndex].self, from: await download(repository.appendingPathComponent("index.json")))
-        let active = index.filter { $0.deprecated != true }
-        guard !active.isEmpty, Set(active.map(\.id)).count == active.count,
-              active.allSatisfy({ !$0.name.isEmpty && $0.id.range(of: "^[a-z0-9_-]+$", options: .regularExpression) != nil }) else {
+        let data = try await download(repository.appendingPathComponent("index.json"))
+        let decoded = try JSONDecoder().decode([LossyIndexEntry].self, from: data).compactMap(\.value)
+        var seenActiveIDs = Set<String>()
+        var sanitized: [KazumiRuleIndex] = []
+        for entry in decoded {
+            guard !entry.name.isEmpty,
+                  entry.id.range(of: "^[a-z0-9_-]+$", options: .regularExpression) != nil else {
+                continue
+            }
+            if entry.deprecated != true {
+                guard seenActiveIDs.insert(entry.id).inserted else { continue }
+            }
+            sanitized.append(entry)
+        }
+        guard !seenActiveIDs.isEmpty else {
             throw AnimeRuleCompatibilityError(reason: "Invalid or empty Kazumi index")
         }
-        return index
+        return sanitized
     }
     func loadRule(name: String, forceRefresh: Bool = false) async throws -> AnimeRule {
         let id = AnimeRule.normalizedID(name)
@@ -62,18 +79,29 @@ actor KazumiRuleLoader {
     }
     func loadAllRules() async throws -> [AnimeRule] {
         var result: [AnimeRule] = []
+        var firstError: Error?
         for item in try await fetchRuleIndex() where item.deprecated != true {
-            let rule = try await loadRule(name: item.name, forceRefresh: true)
-            guard item.version == nil || item.version == rule.version else { throw AnimeRuleCompatibilityError(reason: "Index/version mismatch: \(item.name)") }
-            result.append(rule)
+            try Task.checkCancellation()
+            do {
+                let rule = try await loadRule(name: item.name, forceRefresh: true)
+                result.append(rule)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        guard !result.isEmpty else {
+            throw firstError ?? AnimeRuleCompatibilityError(reason: "No compatible rules available")
         }
         return result
     }
     /// Supports both already-converted local caches and upstream Kazumi JSON.
     nonisolated static func decodeRule(_ data: Data) throws -> AnimeRule {
         let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let isConvertedRule = object?["id"] != nil && object?["chapterRoads"] == nil && object?["searchResult"] == nil
         let rule: AnimeRule
-        if object?["id"] != nil {
+        if isConvertedRule {
             rule = try JSONDecoder().decode(AnimeRule.self, from: data)
         } else {
             rule = try convert(JSONDecoder().decode(KazumiRule.self, from: data))

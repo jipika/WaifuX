@@ -11,6 +11,8 @@ actor AnimeRuleStore {
     private let fileManager = FileManager.default
     private var synchronization: Task<Void, Error>?
     private var launchCheckStarted = false
+    private var lastLaunchSyncAttempt: Date?
+    private let emptyCacheRetryCooldown: TimeInterval = 10
     private var ruleRevisions: [String: Int] = [:]
     private func beginRuleOperation(_ id: String) -> Int {
         ruleRevisions[id, default: 0] += 1
@@ -30,16 +32,31 @@ actor AnimeRuleStore {
     }
     func ensureDefaultRulesCopied() async {
         do { try await replaceAllRulesFromKazumiRemote() }
-        catch { print("[AnimeRuleStore] Sync failed; retaining complete cache: \(error)") }
+        catch {
+            AppLogger.error(.anime, "番剧规则同步失败，保留现有缓存", metadata: [
+                "error": error.localizedDescription,
+                "cachedCount": rules.count
+            ])
+        }
     }
     /// Call once from AppDelegate's asynchronous restore phase, even with a nonempty cache.
     /// Concurrent startup/view/market requests join the same transaction.
+    /// If the cache is still empty after an earlier failure (e.g. proxy not yet connected at launch),
+    /// subsequent callers retry after a short cooldown instead of staying empty forever.
     func syncOnLaunchInBackground() async {
-        if launchCheckStarted {
-            if let task = synchronization { _ = try? await task.value }
+        try? loadCacheIfNeeded()
+        if let task = synchronization {
+            _ = try? await task.value
             return
         }
+        if launchCheckStarted {
+            guard rules.isEmpty else { return }
+            if let last = lastLaunchSyncAttempt, Date().timeIntervalSince(last) < emptyCacheRetryCooldown {
+                return
+            }
+        }
         launchCheckStarted = true
+        lastLaunchSyncAttempt = Date()
         await ensureDefaultRulesCopied()
     }
     func clearInMemoryCache() { rules.removeAll(); loaded = false }
@@ -56,27 +73,69 @@ actor AnimeRuleStore {
     private func synchronizeSnapshot() async throws {
         let index = try await loader.fetchRuleIndex()
         var staged: [String: AnimeRule] = [:]
+        var skipped: [(name: String, reason: String)] = []
+        var firstError: Error?
         for entry in index where entry.deprecated != true {
             try Task.checkCancellation()
-            let rule = try await loader.loadRule(name: entry.name, forceRefresh: true)
-            guard rule.id == entry.id, entry.version == nil || entry.version == rule.version else {
-                throw AnimeRuleCompatibilityError(reason: "Index/version mismatch: \(entry.name)")
+            do {
+                let rule = try await loader.loadRule(name: entry.name, forceRefresh: true)
+                guard rule.id == entry.id else {
+                    throw AnimeRuleCompatibilityError(reason: "Rule ID mismatch: \(entry.name)")
+                }
+                if let expectedVersion = entry.version, expectedVersion != rule.version {
+                    AppLogger.warn(.anime, "番剧规则索引版本与规则文件不一致，仍按规则文件装载", metadata: [
+                        "rule": entry.name,
+                        "indexVersion": expectedVersion,
+                        "ruleVersion": rule.version
+                    ])
+                }
+                try AnimeAPIRuleEngine.validateRule(rule)
+                if staged[rule.id] == nil {
+                    staged[rule.id] = rule
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+                let isCompatibilityFailure = (error is AnimeRuleCompatibilityError) || (error is DecodingError)
+                if !isCompatibilityFailure,
+                   let cached = rules[entry.id],
+                   (try? AnimeAPIRuleEngine.validateRule(cached)) != nil {
+                    staged[entry.id] = cached
+                    skipped.append((entry.name, "kept cached after fetch error: \(error.localizedDescription)"))
+                } else {
+                    skipped.append((entry.name, error.localizedDescription))
+                }
             }
-            try AnimeAPIRuleEngine.validateRule(rule)
-            guard staged.updateValue(rule, forKey: rule.id) == nil else { throw AnimeRuleStoreError.invalidIndex }
         }
-        guard !staged.isEmpty else { throw AnimeRuleStoreError.invalidIndex }
+        if !skipped.isEmpty {
+            let summary = skipped.map { "\($0.name): \($0.reason)" }.joined(separator: "; ")
+            AppLogger.error(.anime, "部分番剧规则跳过，已继续同步其余兼容规则", metadata: [
+                "loaded": staged.count,
+                "skippedCount": skipped.count,
+                "skipped": summary
+            ])
+        }
+        guard !staged.isEmpty else {
+            throw firstError ?? AnimeRuleStoreError.invalidIndex
+        }
         // No await between merging concurrent user edits and the durable/in-memory commit.
         for (id, mutation) in pendingMutations {
             switch mutation { case .save(let rule): staged[id] = rule; case .remove: staged.removeValue(forKey: id) }
         }
         try commit(staged)
     }
+    private struct LossyAnimeRule: Decodable {
+        let value: AnimeRule?
+        init(from decoder: Decoder) {
+            value = try? AnimeRule(from: decoder)
+        }
+    }
     private func loadCacheIfNeeded() throws {
         guard !loaded else { return }
         var candidate: [String: AnimeRule] = [:]
         if fileManager.fileExists(atPath: snapshotURL.path) {
-            let values = try JSONDecoder().decode([AnimeRule].self, from: Data(contentsOf: snapshotURL))
+            let values = try JSONDecoder().decode([LossyAnimeRule].self, from: Data(contentsOf: snapshotURL)).compactMap(\.value)
             for rule in values { candidate[rule.id] = rule }
         } else if fileManager.fileExists(atPath: rulesDirectory.path) {
             // Read-only migration: original individual JSON files remain an untouched fallback.
@@ -112,7 +171,10 @@ actor AnimeRuleStore {
             return try await loader.fetchRuleIndex().filter { $0.deprecated != true }.map {
                 AnimeRuleInfo(id: $0.id, name: $0.name, version: $0.version ?? "1.0", description: nil, antiCrawlerEnabled: $0.antiCrawlerEnabled ?? false)
             }
-        } catch { print("[AnimeRuleStore] Index fetch failed: \(error)"); return [] }
+        } catch {
+            AppLogger.error(.anime, "拉取番剧规则索引失败", metadata: ["error": error.localizedDescription])
+            return []
+        }
     }
     func installRuleByName(_ name: String) async -> AnimeRule? {
         let id = AnimeRule.normalizedID(name)
@@ -122,7 +184,10 @@ actor AnimeRuleStore {
             guard ruleRevisions[id] == revision else { return nil }
             try saveRule(rule)
             return rule
-        } catch { print("[AnimeRuleStore] Install failed \(name): \(error)"); return nil }
+        } catch {
+            AppLogger.error(.anime, "安装单条番剧规则失败", metadata: ["rule": name, "error": error.localizedDescription])
+            return nil
+        }
     }
     func uninstallRule(_ ruleId: String) throws { try removeRule(id: ruleId) }
     func isRuleInstalled(_ ruleId: String) -> Bool {
@@ -132,7 +197,7 @@ actor AnimeRuleStore {
     func loadRulesFromRemote() async throws -> [AnimeRule] { try await loader.loadAllRules() }
     func loadAllRules() async -> [AnimeRule] {
         do { try loadCacheIfNeeded() }
-        catch { print("[AnimeRuleStore] Cache read failed: \(error)") }
+        catch { AppLogger.error(.anime, "读取本地番剧规则缓存失败", metadata: ["error": error.localizedDescription]) }
         return allRules()
     }
     func loadRule(from url: URL) throws -> AnimeRule {
@@ -196,7 +261,13 @@ actor AnimeRuleStore {
         guard let entry = index.first(where: { $0.id == key && $0.deprecated != true }) else { throw AnimeRuleStoreError.ruleNotFound(id) }
         let rule = try await loader.loadRule(name: entry.name, forceRefresh: true)
         guard ruleRevisions[key] == revision else { return nil }
-        guard entry.version == nil || entry.version == rule.version else { throw AnimeRuleStoreError.invalidIndex }
+        if let expectedVersion = entry.version, expectedVersion != rule.version {
+            AppLogger.warn(.anime, "更新单条番剧规则时索引版本与规则文件不一致，按规则文件保存", metadata: [
+                "rule": entry.name,
+                "indexVersion": expectedVersion,
+                "ruleVersion": rule.version
+            ])
+        }
         try saveRule(rule)
         return rule
     }

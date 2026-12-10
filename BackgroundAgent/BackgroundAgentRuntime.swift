@@ -383,6 +383,11 @@ final class BackgroundAgentRuntime {
         // A URL event opens exactly the requested UI in both cold and warm
         // starts. Plain openApplication sends a reopen event, which also opens
         // the library window. Do not depend on potentially stale XPC observers.
+        if #available(macOS 14.0, *) {
+            // Yield cooperative activation so the UI process can activate a single
+            // window (e.g. Settings) without dragging up any background main window.
+            NSApp.yieldActivation(toApplicationWithBundleIdentifier: "com.waifux.app")
+        }
         let request = WaifuXUIActions.Request(action: action)
         NSWorkspace.shared.open(
             [request.url],

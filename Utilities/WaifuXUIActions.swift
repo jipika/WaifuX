@@ -5,12 +5,25 @@ import AppKit
 enum WaifuXUIActions {
     enum Action: String, Codable, Sendable {
         case main, library, wallpaperDetail, settings, scheduler, updates, releaseMemory
+
+        /// Whether this action presents the main library/explore window.
+        /// Non-main actions (such as settings or scheduler) stay lightweight and
+        /// avoid promoting the app to a regular Dock-bearing main session.
+        var requiresMainWindow: Bool {
+            switch self {
+            case .main, .library, .wallpaperDetail:
+                return true
+            case .settings, .scheduler, .updates, .releaseMemory:
+                return false
+            }
+        }
     }
 
     /// A single request travels through both launch arguments (cold start) and
     /// the URL event (already running). Its ID prevents presenting it twice.
     struct Request: Equatable {
         static let launchArgument = "--waifux-ui-request"
+        static let launchEnvironmentKey = "WAIFUX_UI_REQUEST"
         let action: Action
         let id: UUID
 
@@ -34,23 +47,35 @@ enum WaifuXUIActions {
             URL(string: "waifux://ui/\(action.rawValue)?request=\(id.uuidString)")!
         }
 
-        static func from(arguments: [String]) -> Request? {
-            guard let index = arguments.firstIndex(of: launchArgument),
-                  arguments.indices.contains(index + 1),
-                  let url = URL(string: arguments[index + 1]) else { return nil }
-            return Request(url: url)
+        static func from(
+            arguments: [String],
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) -> Request? {
+            if let index = arguments.firstIndex(of: launchArgument),
+               arguments.indices.contains(index + 1),
+               let url = URL(string: arguments[index + 1]),
+               let request = Request(url: url) {
+                return request
+            }
+            if let raw = environment[launchEnvironmentKey],
+               let url = URL(string: raw),
+               let request = Request(url: url) {
+                return request
+            }
+            return nil
         }
 
         func openConfiguration() -> NSWorkspace.OpenConfiguration {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.activates = false // Only the requested window activates the UI.
             configuration.arguments = [Self.launchArgument, url.absoluteString]
+            configuration.environment = [Self.launchEnvironmentKey: url.absoluteString]
             return configuration
         }
     }
 
     struct RequestRouter {
-        private var isReady = false
+        private(set) var isReady = false
         private var pending: [Action] = []
         private var handledIDs: [UUID] = []
 
@@ -63,11 +88,26 @@ enum WaifuXUIActions {
             return nil
         }
 
-        mutating func start(arguments: [String]) -> [Action] {
+        mutating func start(
+            arguments: [String],
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            launchedWithURLEvent: Bool = false
+        ) -> [Action] {
             guard !isReady else { return [] }
-            if let request = Request.from(arguments: arguments) { _ = receive(request) }
+            if let request = Request.from(arguments: arguments, environment: environment) {
+                _ = receive(request)
+            }
             isReady = true
-            let actions = pending.isEmpty ? [.main] : pending
+            let actions: [Action]
+            if !pending.isEmpty {
+                actions = pending
+            } else if launchedWithURLEvent {
+                // Launched by a URL Apple Event whose `application(_:open:)` has not
+                // arrived yet; wait for the URL callback instead of flashing `.main`.
+                actions = []
+            } else {
+                actions = [.main]
+            }
             pending.removeAll()
             return actions
         }

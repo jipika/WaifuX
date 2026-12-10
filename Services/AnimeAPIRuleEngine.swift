@@ -119,9 +119,43 @@ enum AnimeAPIRuleEngine {
         guard let output = components.string else { throw AnimeRuleCompatibilityError(reason: "Invalid URL query") }
         return output
     }
+    private static func validateVariables(in template: String, allowed: Set<String>) throws {
+        for match in variableRegex.matches(in: template, range: NSRange(template.startIndex..., in: template)) {
+            let name = String(template[Range(match.range(at: 1), in: template)!])
+            guard allowed.contains(name) else {
+                throw AnimeRuleCompatibilityError(reason: "Unsupported template variable @\(name)")
+            }
+        }
+    }
+    private static func validateVariables(in value: AnimeJSONValue, allowed: Set<String>) throws {
+        switch value {
+        case .string(let s): try validateVariables(in: s, allowed: allowed)
+        case .array(let array): for item in array { try validateVariables(in: item, allowed: allowed) }
+        case .object(let object): for (key, item) in object {
+            try validateVariables(in: key, allowed: allowed)
+            try validateVariables(in: item, allowed: allowed)
+        }
+        default: break
+        }
+    }
+    private static func validateRequestVariables(_ config: AnimeAPIRequest, allowed: Set<String>) throws {
+        try validateVariables(in: config.url, allowed: allowed)
+        for (key, value) in config.headers {
+            try validateVariables(in: key, allowed: allowed)
+            try validateVariables(in: value, allowed: allowed)
+        }
+        for (key, value) in config.query {
+            try validateVariables(in: key, allowed: allowed)
+            try validateVariables(in: value, allowed: allowed)
+        }
+        if let body = config.body {
+            try validateVariables(in: body, allowed: allowed)
+        }
+    }
     static func validateRequest(_ config: AnimeAPIRequest) throws {
+        let trimmedURL = config.url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ["GET", "POST"].contains(config.method.uppercased()), ["none", "json", "form"].contains(config.bodyType),
-              let url = URL(string: config.url), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
+              let url = URL(string: trimmedURL), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             throw AnimeRuleCompatibilityError(reason: "Unsupported API request method, body type or URL")
         }
         if config.method.uppercased() == "POST", config.bodyType == "form", let body = config.body {
@@ -153,13 +187,25 @@ enum AnimeAPIRuleEngine {
     }
     static func validateSearch(_ config: AnimeAPISearch) throws {
         try validateRequest(config.request)
+        try validateRequestVariables(config.request, allowed: ["keyword", "page"])
         for path in [config.listPath, config.namePath, config.sourcePath] { try AnimeJSONPath.validate(path) }
         if !config.sourceTemplate.isEmpty && !config.sourceTemplate.contains("@source") { throw AnimeRuleCompatibilityError(reason: "Source template must contain @source") }
     }
     static func validateChapter(_ config: AnimeAPIChapter) throws {
         try validateRequest(config.request)
+        try validateRequestVariables(config.request, allowed: ["source"])
         for path in config.variables.values { try AnimeJSONPath.validate(path) }
-        if let page = config.episodePage, page.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw AnimeRuleCompatibilityError(reason: "Empty episode page template") }
+        if let page = config.episodePage {
+            let trimmedPageURL = page.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedPageURL.isEmpty else { throw AnimeRuleCompatibilityError(reason: "Empty episode page template") }
+            var pageAllowed: Set<String> = ["source", "episodeUrl", "roadIndex", "roadNumber", "episodeIndex", "episodeNumber"]
+            pageAllowed.formUnion(config.variables.keys)
+            try validateVariables(in: trimmedPageURL, allowed: pageAllowed)
+            for (key, value) in page.query {
+                try validateVariables(in: key, allowed: pageAllowed)
+                try validateVariables(in: value, allowed: pageAllowed)
+            }
+        }
         switch config.format {
         case "delimited":
             try AnimeJSONPath.validate(config.roadNamesPath)
