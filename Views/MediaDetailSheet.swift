@@ -25,6 +25,7 @@ struct MediaDetailSheet: View {
     /// 有意只在创建详情时取一次种子；切换媒体项后不能复用原卡片图像。
     @State private var transitionSeed: NSImage?
     @State private var displayedVideoURL: URL?
+    @State private var previewSelection: TimeBakePreviewSelection?
     private struct DisplayedCover {
         let itemID: String
         let sources: [URL]
@@ -37,6 +38,7 @@ struct MediaDetailSheet: View {
     @ObservedObject private var mediaLibrary = MediaLibraryService.shared
     @ObservedObject private var displaySelectorManager = DisplaySelectorManager.shared
     @ObservedObject private var frameInterpolationQueue = VideoOptimizationQueueService.shared
+    @ObservedObject private var timeVariantScheduler = WallpaperTimeVariantScheduler.shared
     @State private var resolvedItem: MediaItem
     @State private var downloadActivity = DetailDownloadActivity()
     @State private var isSettingWallpaper = false
@@ -58,6 +60,9 @@ struct MediaDetailSheet: View {
     @State private var showSteamLoginRequiredAlert = false
     @State private var steamLoginRequiredMessage = ""
     @State private var isBakingScene = false
+    @State private var requestedRebakeItemID: String?
+    private var currentBatch: TimeBakeBatchProgress? { timeVariantScheduler.batchProgress[resolvedItem.id] }
+    private var isRebakingVariants: Bool { requestedRebakeItemID == resolvedItem.id || currentBatch != nil }
     @State private var showSceneBakeRendererDialog = false
     @State private var sceneBakeDialogAnimating = false
     @State private var sceneBakeShouldRebake = false
@@ -139,6 +144,7 @@ struct MediaDetailSheet: View {
 
     private struct DetailBackgroundImageRequest: Equatable {
         let context: DetailLocalResourceContext
+        let variant: TimeBakeVariant?
         let isBaking: Bool
         let isPinnedRemote: Bool
         let coverURL: URL
@@ -151,7 +157,8 @@ struct MediaDetailSheet: View {
     }
 
     private var backgroundImageRequest: DetailBackgroundImageRequest {
-        DetailBackgroundImageRequest(context: localResourceContext, isBaking: isBakingScene,
+        DetailBackgroundImageRequest(context: localResourceContext, variant: previewRecord?.previewTimeVariant,
+                                     isBaking: isBakingScene,
                                      isPinnedRemote: isBackgroundPinnedToRemote,
                                      coverURL: resolvedItem.coverImageURL,
                                      isActive: shouldActivateMediaBackground)
@@ -253,6 +260,7 @@ struct MediaDetailSheet: View {
 
     private var activeBackgroundVideoURL: URL? {
         guard shouldActivateMediaBackground else { return nil }
+        if previewRecord?.previewTimeVariant != nil { return cachedSceneBakeVideoURL }
         if isCardTransitionActive {
             // Finished local media can prepare under the glass; remote buffering stays separate.
             return localResourceQueries.value(for: "transition-local-video-\(isBakingScene)", context: localResourceContext) {
@@ -301,10 +309,47 @@ struct MediaDetailSheet: View {
     }
 
     private var currentDownloadRecord: MediaDownloadRecord? {
-        mediaLibrary.downloadedItems.first { $0.item.id == resolvedItem.id }
+        mediaLibrary.downloadRecord(for: resolvedItem.id)
+    }
+
+    // 只影响当前详情的预览，不把尚未确认的选择写入共享下载记录。
+    private var previewRecord: MediaDownloadRecord? {
+        guard var record = currentDownloadRecord else { return nil }
+        if let previewSelection, let bundle = record.timeBakeBundle {
+            record.timeBakeBundle = previewSelection.applying(to: bundle, itemID: record.id)
+        }
+        return record
+    }
+
+    private func selectTimeVariant(_ id: String?) {
+        let selection = TimeBakePreviewSelection(itemID: resolvedItem.id, lockedID: id)
+        previewSelection = selection
+        Task { @MainActor in
+            guard previewSelection?.requestID == selection.requestID else { return }
+            do {
+                try await timeVariantScheduler.requestLock(itemID: selection.itemID, variantID: id, requestID: selection.requestID)
+                guard previewSelection?.requestID == selection.requestID else { return }
+                previewSelection?.acknowledged = true
+                if previewSelection?.isConfirmed(by: currentDownloadRecord?.timeBakeBundle) == true {
+                    previewSelection = nil
+                }
+            } catch {
+                guard previewSelection?.requestID == selection.requestID else { return }
+                previewSelection = nil
+                errorMessage = error.localizedDescription
+                showError = true
+            }
+        }
     }
 
     private var cachedSceneBakeVideoURL: URL? {
+        if let variant = previewRecord?.previewTimeVariant {
+            guard let path = variant.artifact?.videoPath else { return nil }
+            return localResourceQueries.value(for: "variant-video-\(variant.transitionSourceVersion)", context: localResourceContext) {
+                let url = URL(fileURLWithPath: path)
+                return SceneOfflineBakeService.isUsableBakedVideo(at: url) ? url : nil
+            }
+        }
         guard let art = SceneOfflineBakeService.usableArtifact(from: currentDownloadRecord) else {
             return nil
         }
@@ -716,9 +761,10 @@ struct MediaDetailSheet: View {
             guard request.isActive else { return }
             let item = resolvedItem
             let resolved = await WallpaperTransitionImageLoader.mediaImageURL(
-                item: item, record: currentDownloadRecord, isBaking: request.isBaking)
+                item: item, record: previewRecord, isBaking: request.isBaking)
             guard !Task.isCancelled, request == backgroundImageRequest else { return }
-            let urls = DetailCoverLoader.orderedSources([
+            // 时段资源缺失时保留最后一帧，等待该段生成，不用通用或兄弟时段封面顶替。
+            let urls = DetailCoverLoader.orderedSources(request.variant != nil ? [resolved] : [
                 resolved, fallbackHeroImageURL, localWorkshopPreviewFallbackURL,
                 item.posterURL, item.thumbnailURL
             ])
@@ -737,7 +783,13 @@ struct MediaDetailSheet: View {
             guard !preparing, !isCardTransitionClosing else { return }
             synchronizeLoadedBackgroundCover()
         }
+        .onChange(of: currentDownloadRecord?.timeBakeBundle?.lockRequestID) { _, _ in
+            if previewSelection?.isConfirmed(by: currentDownloadRecord?.timeBakeBundle) == true {
+                previewSelection = nil
+            }
+        }
         .onChange(of: resolvedItem.id) { _, itemID in
+            previewSelection = nil
             transitionSeed = nil
             displayedVideoURL = nil
             loadedBackgroundCover = nil
@@ -775,6 +827,7 @@ struct MediaDetailSheet: View {
         .onReceive(NotificationCenter.default.publisher(for: .sceneOfflineBakeThumbnailDidUpdate)) { notification in
             guard let itemID = notification.object as? String,
                   itemID == resolvedItem.id,
+                  previewRecord?.previewTimeVariant == nil,
                   cachedSceneBakeVideoURL == nil,
                   (notification.userInfo?["coverRegen"] as? Bool) != true,
                   !isBackgroundPinnedToRemote else {
@@ -859,13 +912,16 @@ struct MediaDetailSheet: View {
     }
 
     /// 自动烘焙关闭时实时渲染的临时抽帧静帧（`scene_realtime_*`）。
-    /// 正式烘焙封面 `scene_bake_*` 缺席时的次级回退。
+    /// 启用时间多变体时优先取当前时段命中的抽帧，再回退到最新抽帧。
     private var cachedSceneRealtimePosterURL: URL? {
         guard cachedSceneBakeVideoURL == nil,
-              let itemID = currentDownloadRecord?.item.id else {
+              let record = currentDownloadRecord else {
             return nil
         }
-        return VideoThumbnailCache.shared.latestSceneRealtimePosterFileURLIfExists(itemID: itemID)
+        if let variantPoster = record.resolvedActiveTimeVariantPosterURL(at: .now) {
+            return variantPoster
+        }
+        return VideoThumbnailCache.shared.latestSceneRealtimePosterFileURLIfExists(itemID: record.item.id)
     }
 
     /// 普通本地视频抽出的高清 poster。Scene 未烘焙时可作为详情页背景兜底，
@@ -1145,7 +1201,9 @@ struct MediaDetailSheet: View {
             let heroLayoutSize = CGSize(width: width, height: viewH)
             let heroDownsampleSize = backgroundImagePixelSize(viewport: heroLayoutSize)
             let backgroundVideoURL = activeBackgroundVideoURL
-            let showPosterUnderVideo = backgroundVideoURL != nil && !(backgroundVideoURL?.isFileURL ?? true)
+            let isVariant = previewRecord?.previewTimeVariant != nil
+            let waitingForFrame = isVariant && backgroundVideoURL != nil && displayedVideoURL != backgroundVideoURL
+            let showPosterUnderVideo = waitingForFrame || (backgroundVideoURL != nil && !(backgroundVideoURL?.isFileURL ?? true))
             let imageItemID = resolvedItem.id
             // 数据源重新解析期间也保留本项最后一次成功的封面，不能因重建背景闪回底色。
             let currentCover = loadedBackgroundCover.flatMap { $0.itemID == imageItemID ? $0.image : nil }
@@ -1155,13 +1213,14 @@ struct MediaDetailSheet: View {
             }
             if shouldActivateMediaBackground, let sources = backgroundImageResult,
                sources.request == backgroundImageRequest, backgroundVideoURL == nil || showPosterUnderVideo {
-                Color.clear.task(id: DetailCoverLoader.Request(urls: sources.urls, size: heroDownsampleSize)) {
+                Color.clear.task(id: DetailCoverLoader.Request(urls: sources.urls, size: heroDownsampleSize, variant: sources.request.variant)) {
                     let image = await DetailCoverLoader.load(sources.urls, size: heroDownsampleSize, refresh: coverForceRefresh)
                     guard !Task.isCancelled else { return }
                     guard resolvedItem.id == imageItemID, sources.request == backgroundImageRequest else { return }
                     coverForceRefresh = false
                     if let image {
                         loadedBackgroundCover = DisplayedCover(itemID: imageItemID, sources: sources.urls, image: image)
+                        if isVariant { transitionSeed = nil }
                         synchronizeLoadedBackgroundCover()
                     }
                     // 失败也停止转圈，但不能撤掉点击列表时已经显示的封面。
@@ -1175,7 +1234,7 @@ struct MediaDetailSheet: View {
                 LoopingVideoBackgroundView(
                     url: backgroundVideoURL,
                     isMuted: isMuted,
-                    fallbackURL: resolvedItem.previewVideoFallbackURL,
+                    fallbackURL: isVariant ? nil : resolvedItem.previewVideoFallbackURL,
                     onFirstFrame: { @MainActor in
                         guard resolvedItem.id == imageItemID,
                               activeBackgroundVideoURL == backgroundVideoURL else { return }
@@ -1192,6 +1251,9 @@ struct MediaDetailSheet: View {
                         isMediaLoaded = true
                     }
                 )
+                .opacity(waitingForFrame ? 0 : 1)
+                .onChange(of: backgroundVideoURL) { _, _ in displayedVideoURL = nil }
+                .onDisappear { displayedVideoURL = nil }
             }
 
             if let seed = activeTransitionSeed {
@@ -1547,14 +1609,16 @@ struct MediaDetailSheet: View {
     }
 
     private var sceneBakeActionRow: some View {
-        VStack(spacing: 8) {
-            Text(isBakingScene ? sceneBakeProgressSubtitle : t("sceneBake.tierHint"))
+        let busy = isBakingScene || isRebakingVariants
+        let progress = currentBatch?.fraction ?? (isRebakingVariants ? 0 : bakeProgress)
+        return VStack(spacing: 8) {
+            Text(busy ? sceneBakeProgressSubtitle : t("sceneBake.tierHint"))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.white.opacity(0.5))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 520)
 
-            if !isBakingScene {
+            if !busy {
                 Text(t("sceneBake.memoryHint"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.42))
@@ -1574,7 +1638,7 @@ struct MediaDetailSheet: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    if isBakingScene {
+                    if busy {
                         // 圆形进度条
                         ZStack {
                             // 背景圆圈
@@ -1584,19 +1648,19 @@ struct MediaDetailSheet: View {
 
                             // 进度圆弧
                             Circle()
-                                .trim(from: 0, to: bakeProgress)
+                                .trim(from: 0, to: progress)
                                 .stroke(.white, lineWidth: 2.5)
                                 .rotationEffect(.degrees(-90))
                                 .frame(width: 16, height: 16)
-                                .animation(.easeInOut(duration: 0.2), value: bakeProgress)
+                                .animation(.easeInOut(duration: 0.2), value: progress)
                         }
                         .frame(width: 16, height: 16)
                     } else {
                         Image(systemName: "film.stack")
                             .font(.system(size: 14, weight: .semibold))
                     }
-                    if isBakingScene {
-                        Text("\(Int(bakeProgress * 100))%")
+                    if busy {
+                        Text("\(Int(progress * 100))%")
                             .font(.system(size: 14, weight: .semibold))
                             .monospacedDigit()
                     } else {
@@ -1611,7 +1675,7 @@ struct MediaDetailSheet: View {
                 .detailGlassCapsuleChrome(level: .prominent)
             }
             .buttonStyle(.plain)
-            .disabled(isBakingScene)
+            .disabled(busy)
 
             if let cachedSceneBakeVideoURL {
                 Text("\(t("sceneBake.cached")) · \(cachedSceneBakeVideoURL.lastPathComponent)")
@@ -1619,6 +1683,10 @@ struct MediaDetailSheet: View {
                     .foregroundStyle(.white.opacity(0.45))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
+            }
+
+            if let record = currentDownloadRecord {
+                timeBakeVariantControlBar(for: record)
             }
 
             if currentDownloadRecord?.sceneBakeEligibility?.flags.wallClockTime == true {
@@ -1630,6 +1698,233 @@ struct MediaDetailSheet: View {
             }
         }
         .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func timeBakeVariantControlBar(for record: MediaDownloadRecord) -> some View {
+        let bundle = previewRecord?.timeBakeBundle
+        let isProbing = timeVariantScheduler.probingItemIDs.contains(record.item.id)
+        let isVariantBaking = timeVariantScheduler.activeVariantBakeItemIDs.contains(record.item.id)
+        let activeID = bundle?.targetVariant(at: .now)?.id ?? bundle?.activeVariantID
+        let lockedID = bundle?.lockedVariantID
+
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "clock.arrow.2.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.68))
+
+                Text(t("timeBake.title"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.78))
+
+                Menu {
+                    Button(t("timeBake.mode.auto")) {
+                        previewSelection = nil
+                        WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .auto)
+                    }
+                    Divider()
+                    ForEach(TimeBakePreset.allCases) { preset in
+                        Button(t(preset.localizationKey)) {
+                            previewSelection = nil
+                            WallpaperTimeVariantScheduler.shared.setMode(
+                                itemID: record.item.id,
+                                mode: .custom,
+                                preset: preset
+                            )
+                        }
+                    }
+                    Divider()
+                    Button(t("timeBake.mode.disabled")) {
+                        previewSelection = nil
+                        WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .disabled)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(timeBakeModeSummary(bundle))
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .contentShape(Capsule())
+                    .detailGlassCapsuleChrome(level: .subtle)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(isRebakingVariants)
+
+                if isProbing {
+                    HStack(spacing: 5) {
+                        CustomProgressView(
+                            tint: .white,
+                            scale: 0.55,
+                            trackerTag: "MediaDetailSheet.timeBakeProbe"
+                        )
+                        Text(t("timeBake.probing"))
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .detailGlassCapsuleChrome(level: .subtle)
+                } else if let bundle, bundle.isEnabledAndActive {
+                    let missingCount = bundle.variants.filter { $0.state != .ready }.count
+                    if missingCount > 0 {
+                        Button {
+                            WallpaperTimeVariantScheduler.shared.bakeMissingVariants(itemID: record.item.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isVariantBaking {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                Text("\(t("timeBake.bakeMissing")) (\(missingCount))")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .contentShape(Capsule())
+                            .detailGlassCapsuleChrome(level: .subtle)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isVariantBaking || isRebakingVariants)
+                    }
+                    if lockedID != nil {
+                        Button {
+                            selectTimeVariant(nil)
+                        } label: {
+                            Text(t("timeBake.unlock"))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.72))
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .contentShape(Capsule())
+                                .detailGlassCapsuleChrome(level: .subtle)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button {
+                        let itemID = record.item.id
+                        Task { @MainActor in
+                            let result = await timeVariantScheduler.probeAndConfigure(
+                                itemID: itemID,
+                                reason: "detailSheet"
+                            )
+                            if result == nil {
+                                copyToastMessage = t("timeBake.probeFailed")
+                                showCopyLinkToast = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                    showCopyLinkToast = false
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(t("timeBake.probe"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .contentShape(Capsule())
+                            .detailGlassCapsuleChrome(level: .subtle)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if let bundle, bundle.isEnabledAndActive {
+                HStack(spacing: 6) {
+                    ForEach(bundle.variants) { variant in
+                        let isActive = activeID == variant.id
+                        let isLocked = lockedID == variant.id
+                        Button {
+                            let locked = previewRecord?.timeBakeBundle?.lockedVariantID
+                            selectTimeVariant(locked == variant.id ? nil : variant.id)
+                        } label: {
+                            HStack(spacing: 4) {
+                                timeBakeVariantStateIcon(variant.state, isLocked: isLocked)
+                                Text(timeBakeVariantDisplayName(variant))
+                                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                            }
+                            .foregroundStyle(.white.opacity(isActive ? 0.96 : 0.72))
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(
+                                Capsule()
+                                    .fill(isActive ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(isLocked ? Color.accentColor.opacity(0.85) : Color.white.opacity(isActive ? 0.35 : 0.14), lineWidth: 1)
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(variant.timeRangeSummary) · \(TimeBakeClockFormatter.hhmm(forMinuteOfDay: variant.sampleMinuteOfDay))")
+                    }
+                }
+            } else if let bundle, bundle.probedAt != nil, !bundle.isTimeDependent, bundle.mode == .auto {
+                Text(t("timeBake.status.notTimeDependent"))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private func timeBakeVariantStateIcon(_ state: TimeBakeVariantState, isLocked: Bool) -> some View {
+        if isLocked {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.yellow)
+        } else {
+            switch state {
+            case .ready:
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.green)
+            case .baking:
+                ProgressView()
+                    .controlSize(.mini)
+            case .failed:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            case .pending:
+                Image(systemName: "circle.dashed")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+    }
+
+    private func timeBakeModeSummary(_ bundle: TimeBakeBundle?) -> String {
+        guard let bundle else { return t("timeBake.mode.auto") }
+        switch bundle.mode {
+        case .disabled:
+            return t("timeBake.mode.disabled")
+        case .custom:
+            return t(bundle.preset?.localizationKey ?? TimeBakePreset.fourPhase.localizationKey)
+        case .auto:
+            if bundle.isEnabledAndActive {
+                return "\(t("timeBake.mode.auto")) · \(bundle.variants.count)"
+            }
+            return t("timeBake.mode.auto")
+        }
+    }
+
+    private func timeBakeVariantDisplayName(_ variant: TimeBakeVariant) -> String {
+        if variant.labelKey == "timeBake.slot.custom" {
+            return TimeBakeClockFormatter.hhmm(forMinuteOfDay: variant.sampleMinuteOfDay)
+        }
+        return t(variant.labelKey)
     }
 
     private var currentBakeOutputSize: OfflineBakePixelSize {
@@ -1813,7 +2108,7 @@ struct MediaDetailSheet: View {
                                 Text(t(sceneBakeShouldRebake ? "sceneBake.output.rebakeTitle" : "sceneBake.rendererDialog.title"))
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(LiquidGlassColors.textPrimary)
-                                Text(t(sceneBakeShouldRebake ? "sceneBake.output.rebakeMessage" : "sceneBake.rendererDialog.message"))
+                                Text(bakeDialogMessage)
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(LiquidGlassColors.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1894,7 +2189,9 @@ struct MediaDetailSheet: View {
                     outputSize = currentBakeOutputSize
                 }
                 dismissSceneBakeRendererDialog()
-                if isWeb {
+                if forceRebake, let record = currentDownloadRecord, record.timeBakeBundle?.isEnabledAndActive == true {
+                    runVariantRebake(itemID: record.id, outputSize: outputSize)
+                } else if isWeb {
                     runWebOfflineBake(outputSize: outputSize, forceRebake: forceRebake)
                 } else {
                     runSceneOfflineBake(renderer: renderer, outputSize: outputSize, forceRebake: forceRebake)
@@ -1955,6 +2252,33 @@ struct MediaDetailSheet: View {
                 .buttonStyle(.plain)
                 .help(t("sceneBake.preview"))
                 .disabled(!available)
+            }
+        }
+    }
+
+    private var bakeDialogMessage: String {
+        guard sceneBakeShouldRebake else { return t("sceneBake.rendererDialog.message") }
+        if let bundle = currentDownloadRecord?.timeBakeBundle, bundle.isEnabledAndActive {
+            return String(format: t("timeBake.rebakeAll"), bundle.variants.count)
+        }
+        return t("sceneBake.output.rebakeMessage")
+    }
+
+    private func runVariantRebake(itemID: String, outputSize: OfflineBakePixelSize) {
+        guard !isRebakingVariants else { return }
+        requestedRebakeItemID = itemID
+        Task { @MainActor in
+            defer {
+                if requestedRebakeItemID == itemID { requestedRebakeItemID = nil }
+            }
+            do {
+                try await timeVariantScheduler.rebakeAll(itemID: itemID, outputSize: outputSize)
+                guard resolvedItem.id == itemID else { return }
+                scheduleSceneBakeSuccessFlash(applied: false)
+            } catch {
+                guard resolvedItem.id == itemID, !(error is CancellationError) else { return }
+                errorMessage = Self.truncateErrorMessage(error.localizedDescription)
+                showError = true
             }
         }
     }
@@ -2717,7 +3041,7 @@ struct MediaDetailSheet: View {
                     .padding(.vertical, 10)
                 }
                 .buttonStyle(.plain)
-                .disabled(isBakingScene)
+                .disabled(isBakingScene || isRebakingVariants || timeVariantScheduler.activeVariantBakeItemIDs.contains(resolvedItem.id))
             }
 
             // 删除烘焙产物（保留静态预览图，删除后立即用静态图替换正在显示的锁屏/桌面）
@@ -2735,7 +3059,7 @@ struct MediaDetailSheet: View {
                     .padding(.vertical, 10)
                 }
                 .buttonStyle(.plain)
-                .disabled(isBakingScene || isDeletingBake)
+                .disabled(isBakingScene || isRebakingVariants || isDeletingBake)
             }
 
             // 重新抽帧：有视频走视频重抽，无烘焙 scene 走渲染器现场抽（详情背景 + 库列表共用同一份缓存文件）
@@ -2753,7 +3077,7 @@ struct MediaDetailSheet: View {
                     .padding(.vertical, 10)
                 }
                 .buttonStyle(.plain)
-                .disabled(isRegeneratingCover || isBakingScene || isDeletingBake)
+                .disabled(isRegeneratingCover || isBakingScene || isRebakingVariants || isDeletingBake)
             }
 
             // 视频转码（检测到 B 帧+高码率时显示，转码后自动消失）
@@ -3452,6 +3776,7 @@ struct MediaDetailSheet: View {
     }
 
     private var statusText: String {
+        if isRebakingVariants { return sceneBakeProgressSubtitle }
         if isBakingScene {
             return t("sceneBake.progressTitle")
         }
@@ -4507,8 +4832,11 @@ struct MediaDetailSheet: View {
     private func applySceneWallpaperPreferringBake(sceneContentRoot: URL, cliPath: String) {
         let itemID = resolvedItem.id
         let fm = FileManager.default
-        let hasBakeArtifact = currentDownloadRecord?.sceneBakeArtifact != nil
-            && currentDownloadRecord?.sceneBakeArtifact?.analysisId == currentDownloadRecord?.sceneBakeEligibility?.analysisId
+        let activeArtifact = currentDownloadRecord.flatMap {
+            $0.resolvedActiveBakeArtifact(at: .now) ?? $0.sceneBakeArtifact
+        }
+        let hasBakeArtifact = activeArtifact != nil
+            && activeArtifact?.analysisId == currentDownloadRecord?.sceneBakeEligibility?.analysisId
         AppLogger.error(.wallpaper, "applySceneWallpaperPreferringBake", metadata: [
             "contentRoot": sceneContentRoot.lastPathComponent,
             "hasBakeArtifact": hasBakeArtifact
@@ -4516,7 +4844,7 @@ struct MediaDetailSheet: View {
 
         // 1. 已有烘焙产物 → 走统一 LocalWallpaperApplyService（与调度器同一方法）
         if let record = currentDownloadRecord,
-           let art = record.sceneBakeArtifact,
+           let art = activeArtifact,
            art.analysisId == record.sceneBakeEligibility?.analysisId,
            SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: art.videoPath))
             || fm.fileExists(atPath: art.videoPath.replacingOccurrences(of: ".mp4", with: ".web")) {
@@ -5179,6 +5507,14 @@ struct MediaDetailSheet: View {
             }
         }
 
+        // 1.5 file 明确指向 HTML 入口 → Web
+        if let file = json["file"] as? String {
+            let ext = (file as NSString).pathExtension.lowercased()
+            if ext == "html" || ext == "htm" {
+                return .web
+            }
+        }
+
         // 2. 有 dependency + preset → Web 预设
         if json["dependency"] != nil && json["preset"] != nil {
             return .web
@@ -5211,6 +5547,11 @@ struct MediaDetailSheet: View {
             // 如果不是目录，检查是否是视频文件
             let ext = contentPath.pathExtension.lowercased()
             if ["mp4", "mov", "webm"].contains(ext) {
+                // 兼容历史误记路径：若该视频文件位于明确 type=web 的工程目录内，回退返回工程目录
+                let parentDir = contentPath.deletingLastPathComponent()
+                if determineWorkshopContentType(at: parentDir) == .web {
+                    return parentDir
+                }
                 return contentPath
             }
             // pkg 文件也直接返回
@@ -5253,33 +5594,24 @@ struct MediaDetailSheet: View {
             return contentPath
         }
 
-        // 3. 如果根目录直接有视频文件（纯视频 Workshop 的常见情况）。
-        // AVPlayer 对 h264/h265 (mp4/mov) 兼容性最好，vp9 (webm) 可能无法打开；
-        // Workshop 壁纸常同时自带预烘焙 mp4 + webm，必须优先 mp4/mov，webm 仅兜底。
-        if let rootVideo = rootContents?.first(where: {
-            ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased())
-        }) {
-            return rootVideo
-        }
-        if let rootVideo = rootContents?.first(where: {
-            $0.pathExtension.lowercased() == "webm"
-        }) {
-            return rootVideo
-        }
-
-        // 4. 如果根目录直接有 .pkg 文件，这是 scene 类型，需要 CLI
-        if hasPkgFile {
+        // 2.5 明确 Web 类型 → 直接返回工程目录交由 Web 渲染器处理，
+        // 不得被根目录的占位或素材视频（如 0 字节 video.webm）误判成视频壁纸。
+        if contentType == .web {
             return contentPath
         }
 
-        // 5. scene 类型或 unknown 类型：递归查找 .pkg 文件
-        if contentType == .scene || contentType == .unknown {
+        // 2.6 明确 Scene 类型 → 返回工程目录或嵌套 .pkg，交由渲染器处理
+        if contentType == .scene {
+            if hasPkgFile {
+                return contentPath
+            }
             if let pkgURL = findPkgFile(in: contentPath) {
                 return pkgURL
             }
+            return contentPath
         }
 
-        // 静态图片壁纸：返回 background 图片路径（不走 CLI）
+        // 2.7 静态图片壁纸 → 返回 background 图片路径（不走视频/CLI）
         if contentType == .image {
             if let projectData = try? Data(contentsOf: contentPath.appendingPathComponent("project.json")),
                let projectJson = try? JSONSerialization.jsonObject(with: projectData) as? [String: Any],
@@ -5290,6 +5622,36 @@ struct MediaDetailSheet: View {
                 }
             }
             return contentPath
+        }
+
+        // 3. 如果根目录直接有视频文件（无明确 project.json type 时的纯视频 Workshop 常见情况）。
+        // AVPlayer 对 h264/h265 (mp4/mov) 兼容性最好，vp9 (webm) 可能无法打开；
+        // Workshop 壁纸常同时自带预烘焙 mp4 + webm，必须优先 mp4/mov，webm 仅兜底，且跳过 0 字节占位文件。
+        let isNonEmptyFile: (URL) -> Bool = { url in
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return size > 0
+        }
+        if let rootVideo = rootContents?.first(where: {
+            ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased()) && isNonEmptyFile($0)
+        }) {
+            return rootVideo
+        }
+        if let rootVideo = rootContents?.first(where: {
+            $0.pathExtension.lowercased() == "webm" && isNonEmptyFile($0)
+        }) {
+            return rootVideo
+        }
+
+        // 4. 如果根目录直接有 .pkg 文件，这是 scene 类型，需要 CLI
+        if hasPkgFile {
+            return contentPath
+        }
+
+        // 5. unknown 类型：递归查找 .pkg 文件
+        if contentType == .unknown {
+            if let pkgURL = findPkgFile(in: contentPath) {
+                return pkgURL
+            }
         }
 
         // 6. 如果有 project.json 但不是 video 类型，返回目录让 CLI 处理
@@ -5306,18 +5668,28 @@ struct MediaDetailSheet: View {
         return contentPath
     }
 
-    /// 递归查找目录中的视频文件
+    /// 递归查找目录中的视频文件（优先 mp4/mov/m4v，跳过 0 字节占位文件）
     private func findVideoFile(in directory: URL) -> URL? {
-        let videoExts = ["mp4", "mov", "webm"]
-        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil) else {
+        let fm = FileManager.default
+        let preferredExts: Set<String> = ["mp4", "mov", "m4v"]
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "webm"]
+        guard let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: nil) else {
             return nil
         }
+        var fallbackWebm: URL?
         for case let fileURL as URL in enumerator {
-            if videoExts.contains(fileURL.pathExtension.lowercased()) {
+            let ext = fileURL.pathExtension.lowercased()
+            guard videoExts.contains(ext) else { continue }
+            let size = (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else { continue }
+            if preferredExts.contains(ext) {
                 return fileURL
             }
+            if fallbackWebm == nil {
+                fallbackWebm = fileURL
+            }
         }
-        return nil
+        return fallbackWebm
     }
 
     /// 递归查找目录中的 .pkg 文件
@@ -5386,24 +5758,39 @@ struct MediaDetailSheet: View {
         var updatedPosterURL = item.posterURL
         let videoExts = Self.previewVideoExtensions
 
-        // 1) 可播放文件路径（pickWorkshopPlayableFile 可能直接返回 mp4）
-        if let localPlayable = findLocalWorkshopFile(for: item) {
-            if videoExts.contains(localPlayable.pathExtension.lowercased()) {
-                updatedPreviewVideoURL = localPlayable
-            } else if let nestedVideo = MediaItem.resolveLocalVideoFile(from: localPlayable) {
-                // 2) content 目录 / project 根内嵌视频
-                updatedPreviewVideoURL = nestedVideo
+        let isWebProject: Bool = {
+            if let contentDir = workshopContentDirectory(for: item),
+               determineWorkshopContentType(at: contentDir) == .web {
+                return true
             }
-        }
+            if let record = MediaLibraryService.shared.downloadedItems.first(where: { $0.item.id == item.id }),
+               MediaItem.localWorkshopProjectType(from: record.localFileURL) == "web" {
+                return true
+            }
+            return false
+        }()
 
-        // 3) 下载记录路径再兜底扫一遍（与 findLocal 偶发路径不一致时）
-        if updatedPreviewVideoURL == nil || !(updatedPreviewVideoURL?.isFileURL ?? false),
-           let record = MediaLibraryService.shared.downloadedItems.first(where: { $0.item.id == item.id }) {
-            let recorded = record.localFileURL
-            if videoExts.contains(recorded.pathExtension.lowercased()) {
-                updatedPreviewVideoURL = recorded
-            } else if let nestedVideo = MediaItem.resolveLocalVideoFile(from: recorded) {
-                updatedPreviewVideoURL = nestedVideo
+        // Web 工程里的 .webm / .mp4 是页面图层/模板素材，不是壁纸成片，不能注入详情页视频背景
+        if !isWebProject {
+            // 1) 可播放文件路径（pickWorkshopPlayableFile 可能直接返回 mp4）
+            if let localPlayable = findLocalWorkshopFile(for: item) {
+                if videoExts.contains(localPlayable.pathExtension.lowercased()) {
+                    updatedPreviewVideoURL = localPlayable
+                } else if let nestedVideo = MediaItem.resolveLocalVideoFile(from: localPlayable) {
+                    // 2) content 目录 / project 根内嵌视频
+                    updatedPreviewVideoURL = nestedVideo
+                }
+            }
+
+            // 3) 下载记录路径再兜底扫一遍（与 findLocal 偶发路径不一致时）
+            if updatedPreviewVideoURL == nil || !(updatedPreviewVideoURL?.isFileURL ?? false),
+               let record = MediaLibraryService.shared.downloadedItems.first(where: { $0.item.id == item.id }) {
+                let recorded = record.localFileURL
+                if videoExts.contains(recorded.pathExtension.lowercased()) {
+                    updatedPreviewVideoURL = recorded
+                } else if let nestedVideo = MediaItem.resolveLocalVideoFile(from: recorded) {
+                    updatedPreviewVideoURL = nestedVideo
+                }
             }
         }
 
@@ -5580,6 +5967,10 @@ struct MediaDetailSheet: View {
     }
 
     private var sceneBakeProgressSubtitle: String {
+        if let batch = currentBatch, let variant = currentDownloadRecord?.timeBakeBundle?.variant(id: batch.variantID) {
+            return "\(t("重新烘焙")) · \(timeBakeVariantDisplayName(variant)) (\(batch.index + 1)/\(batch.count))"
+        }
+        if isRebakingVariants { return t("重新烘焙") }
         if NSScreen.screens.count > 1 {
             return t("sceneBake.progressSubtitleMultiDisplay")
         }
@@ -5934,7 +6325,7 @@ struct MediaDetailSheet: View {
 // MARK: - 详情页加载动画
 // MARK: - 详情封面：同一份响应决定静图或 GIF，不另发 Range 请求
 private enum DetailCoverLoader {
-    struct Request: Equatable { let urls: [URL]; let size: CGSize }
+    struct Request: Equatable { let urls: [URL]; let size: CGSize; let variant: TimeBakeVariant? }
 
     static func orderedSources(_ candidates: [URL?]) -> [URL] {
         var seen = Set<URL>()
@@ -6759,6 +7150,28 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
               return true;
             }
 
+            function wxLocalFileResponseIsEmpty(xhr) {
+              try {
+                var rt = xhr.responseType;
+                if (rt === "arraybuffer") {
+                  return !xhr.response || xhr.response.byteLength === 0;
+                }
+                if (rt === "blob") {
+                  return !xhr.response || xhr.response.size === 0;
+                }
+                if (rt === "json") {
+                  return xhr.response == null;
+                }
+                if (rt === "" || rt === "text") {
+                  var text = xhr.responseText;
+                  return !text || text.length === 0;
+                }
+                return false;
+              } catch (e) {
+                return false;
+              }
+            }
+
             var proto = HTMLImageElement.prototype;
             var srcDesc = Object.getOwnPropertyDescriptor(proto, "src");
             if (srcDesc && srcDesc.set) {
@@ -6777,7 +7190,8 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
             }
 
             // WebKit 成功读取 file:// XHR 时常返回 status=0。Spine 3.6
-            // 预览脚本会直接判断 status !== 200，导致存在的 atlas 被误报为失败。
+            // 预览脚本会直接判断 status !== 200，导致存在的 atlas 被误报为失败；
+            // 空响应保持 404，避免把缺失文件伪装成成功。
             var xhrProto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
             if (xhrProto) {
               var originalOpen = xhrProto.open;
@@ -6798,7 +7212,7 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
                       if (status === 0
                         && this.__wxLocalFileRequest
                         && this.readyState === XMLHttpRequest.DONE) {
-                        return 200;
+                        return wxLocalFileResponseIsEmpty(this) ? 404 : 200;
                       }
                     } catch (e) {}
                     return status;
@@ -6819,7 +7233,9 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
                       xhr.open("GET", String(url), true);
                       xhr.responseType = "arraybuffer";
                       xhr.onload = function() {
-                        if (xhr.status === 200 || xhr.status === 0) {
+                        var loadedBody = xhr.response;
+                        var loadedBodyEmpty = !loadedBody || loadedBody.byteLength === 0;
+                        if ((xhr.status === 200 || xhr.status === 0) && !loadedBodyEmpty) {
                           var headers = new Headers();
                           try {
                             var contentType = xhr.getResponseHeader("Content-Type");
@@ -6895,17 +7311,67 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
         forMainFrameOnly: false
     )
 
+    /// 读取 `project.json` 的 `general.properties` 并返回 UTF-8 JSON 的 base64 编码。
+    private static func readProjectUserPropertiesBase64(in contentDir: URL) -> String? {
+        let projectURL = contentDir.appendingPathComponent("project.json")
+        guard let data = try? Data(contentsOf: projectURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let general = json["general"] as? [String: Any],
+              let props = general["properties"] as? [String: Any],
+              !props.isEmpty,
+              let propsData = try? JSONSerialization.data(withJSONObject: props, options: []) else {
+            return nil
+        }
+        return propsData.base64EncodedString()
+    }
+
+    /// 与桌面端 `wallpaperengine-cli` 对齐：在页面脚本赋值 `window.wallpaperPropertyListener` 时
+    /// 同步推入默认属性，确保 init 期就读取属性的壁纸正确初始化；didFinish 仍保留作兜底。
+    private static func makePropertyListenerShimUserScript(propertiesBase64 encoded: String) -> WKUserScript {
+        let source = """
+        (function(){
+          try {
+            var __b64 = "\(encoded)";
+            Object.defineProperty(window, 'wallpaperPropertyListener', {
+              configurable: true,
+              enumerable: true,
+              get: function() { return window.__wxPendingListener || null; },
+              set: function(v) {
+                window.__wxPendingListener = v;
+                try {
+                  var props = (typeof window.__wxParseB64JSON === 'function')
+                    ? window.__wxParseB64JSON(__b64)
+                    : JSON.parse(atob(__b64));
+                  if (typeof window.__wxInstallSpineLifecycleCompat === 'function') {
+                    window.__wxInstallSpineLifecycleCompat();
+                  }
+                  if (props && v && typeof v.applyUserProperties === 'function') {
+                    v.applyUserProperties(props);
+                  }
+                } catch(e) {}
+              }
+            });
+          } catch(e) {}
+        })();
+        """
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        config.mediaTypesRequiringUserActionForPlayback = []
         config.websiteDataStore = .nonPersistent()
 
-        // 注入 WE API Shim 和本地文件兼容脚本
+        // 注入 WE API Shim、本地文件兼容脚本及初始用户属性监听器垫片
         let ucc = WKUserContentController()
         ucc.addUserScript(Self.wallpaperEngineWebAPIShim)
         ucc.addUserScript(Self.localFileCompatScript)
         ucc.addUserScript(Self.spineLifecycleCompatScript)
+        if let encodedProps = Self.readProjectUserPropertiesBase64(in: contentDir) {
+            ucc.addUserScript(Self.makePropertyListenerShimUserScript(propertiesBase64: encodedProps))
+        }
         config.userContentController = ucc
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -6972,21 +7438,17 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
             onLoaded?()
         }
 
-        /// 对齐 Wallpaper Engine：注入 project 属性 + 修正缺失背景图与全屏布局
+        /// 对齐桌面端 `wallpaperengine-cli`：注入 project 属性，不覆写页面自身的背景与 CSS 布局
         private func runWebWallpaperBootstrap(webView: WKWebView) {
-            let projectURL = contentDir.appendingPathComponent("project.json")
+            let encodedProps = WebWallpaperPreviewView.readProjectUserPropertiesBase64(in: contentDir)
             var propsBlock = ""
-            if let data = try? Data(contentsOf: projectURL),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let general = json["general"] as? [String: Any],
-               let props = general["properties"] as? [String: Any],
-               !props.isEmpty,
-               let propsData = try? JSONSerialization.data(withJSONObject: props, options: []),
-               let b64 = String(data: propsData.base64EncodedData(), encoding: .utf8) {
+            if let b64 = encodedProps {
                 propsBlock = """
                 try {
-                  var props = JSON.parse(atob("\(b64)"));
-                  if (window.wallpaperPropertyListener && typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {
+                  var props = (typeof window.__wxParseB64JSON === 'function')
+                    ? window.__wxParseB64JSON("\(b64)")
+                    : JSON.parse(atob("\(b64)"));
+                  if (props && window.wallpaperPropertyListener && typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {
                     window.wallpaperPropertyListener.applyUserProperties(props);
                   }
                 } catch(e) {}
@@ -6999,22 +7461,15 @@ struct WebWallpaperPreviewView: NSViewRepresentable {
               }
             } catch(eGP) {}
             """
-            let layoutBlock = """
-            try {
-              document.documentElement.style.cssText = 'width:100%;height:100%;margin:0;padding:0;background:transparent;overflow:hidden;';
-              document.body.style.setProperty('background-image', 'none', 'important');
-              document.body.style.setProperty('width', '100%');
-              document.body.style.setProperty('height', '100%');
-              document.body.style.setProperty('margin', '0');
-              document.body.style.setProperty('overflow', 'hidden');
-              var pc = document.getElementById('player-container');
-              if (pc) { pc.style.width = '100%'; pc.style.height = '100%'; }
-              window.dispatchEvent(new Event('resize'));
-            } catch(e2) {}
-            """
-            let source = "(function(){\(propsBlock)\(generalPropsBlock)\(layoutBlock); return true;})();"
-            webView.evaluateJavaScript(source) { [weak self] _, _ in
+            let source = "(function(){\(propsBlock)\(generalPropsBlock) return true;})();"
+            webView.evaluateJavaScript(source) { [weak self, weak webView] _, _ in
                 self?.onLoaded?()
+                // 兼容异步初始化的壁纸，0.5s 后补推一次属性（与桌面端一致）
+                guard !propsBlock.isEmpty else { return }
+                let reapply = "(function(){\(propsBlock) return true;})();"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak webView] in
+                    webView?.evaluateJavaScript(reapply) { _, _ in }
+                }
             }
         }
     }

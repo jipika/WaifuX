@@ -234,10 +234,36 @@ struct SceneTransitionPosterSpec: Equatable, Sendable {
     let pixelHeight: Int
     let backingScale: Double
     let cropSignature: String
+    let timeVariantID: String?
+    let timeVariantSourceVersion: String?
+
+    init(
+        itemID: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        backingScale: Double,
+        cropSignature: String,
+        timeVariantID: String? = nil,
+        timeVariantSourceVersion: String? = nil
+    ) {
+        self.itemID = itemID
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.backingScale = backingScale
+        self.cropSignature = cropSignature
+        self.timeVariantID = timeVariantID
+        self.timeVariantSourceVersion = timeVariantSourceVersion
+    }
 
     var cacheKey: String {
         let scale = Int((backingScale * 1000).rounded())
-        return "\(itemID)|\(pixelWidth)x\(pixelHeight)@\(scale)-\(cropSignature)"
+        let base = "\(itemID)|\(pixelWidth)x\(pixelHeight)@\(scale)-\(cropSignature)"
+        if let timeVariantID, !timeVariantID.isEmpty {
+            let scoped = "\(base)-tv:\(timeVariantID)"
+            guard let timeVariantSourceVersion else { return scoped }
+            return "\(scoped)|source:\(timeVariantSourceVersion)"
+        }
+        return base
     }
 }
 

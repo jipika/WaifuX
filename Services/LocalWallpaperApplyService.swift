@@ -153,10 +153,16 @@ enum LocalWallpaperApplyService {
         let videoExts: Set<String> = ["mp4", "mov", "webm", "m4v", "mkv", "avi", "flv"]
         let imageExts = Self.staticImageClassificationExts
 
-        // 1) 直接视频文件
+        // 1) 直接视频文件（若位于明确 type=web 工程目录内，说明是页面素材/占位文件，回退到工程目录走 Web 渲染）
+        var resolvedTargetURL = localURL
         if !isDirectory.boolValue, videoExts.contains(ext) {
-            try await applyVideo(localURL, to: screens, options: options, requestToken: transitionToken)
-            return try succeeded()
+            let parentDir = localURL.deletingLastPathComponent()
+            if determineWorkshopContentType(at: parentDir) == .web {
+                resolvedTargetURL = parentDir
+            } else {
+                try await applyVideo(localURL, to: screens, options: options, requestToken: transitionToken)
+                return try succeeded()
+            }
         }
 
         // 2) 直接静态图
@@ -167,7 +173,7 @@ enum LocalWallpaperApplyService {
         }
 
         // 3) Workshop 目录 / pkg
-        let contentRoot = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: localURL)
+        let contentRoot = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: resolvedTargetURL)
         ensurePresetHTMLGenerated(at: contentRoot)
 
         let isRealtime = WaifuXPreferences.shared.bool(forKey: "scene_realtime_rendering_enabled")
@@ -539,6 +545,10 @@ enum LocalWallpaperApplyService {
                 }
             }
         }
+        if let file = json["file"] as? String {
+            let ext = (file as NSString).pathExtension.lowercased()
+            if ext == "html" || ext == "htm" { return .web }
+        }
         if json["dependency"] != nil && json["preset"] != nil { return .web }
         if fm.fileExists(atPath: contentDir.appendingPathComponent("scene.pkg").path)
             || fm.fileExists(atPath: contentDir.appendingPathComponent("scene.json").path) {
@@ -568,15 +578,20 @@ enum LocalWallpaperApplyService {
             }
         }
         // AVPlayer 对 h264/h265 (mp4/mov) 兼容性最好，vp9 (webm) 可能无法打开；
-        // Workshop 壁纸常同时自带预烘焙 mp4 + webm，优先 mp4/mov，webm 仅兜底。
+        // Workshop 壁纸常同时自带预烘焙 mp4 + webm，优先 mp4/mov，webm 仅兜底，且跳过 0 字节占位文件。
+        let fm = FileManager.default
+        let isNonEmpty: (URL) -> Bool = { url in
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return size > 0
+        }
         let preferredExts: Set<String> = ["mp4", "mov", "m4v"]
-        if let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil) {
-            for case let fileURL as URL in enumerator where preferredExts.contains(fileURL.pathExtension.lowercased()) {
+        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: nil) {
+            for case let fileURL as URL in enumerator where preferredExts.contains(fileURL.pathExtension.lowercased()) && isNonEmpty(fileURL) {
                 return fileURL
             }
         }
-        if let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil) {
-            for case let fileURL as URL in enumerator where fileURL.pathExtension.lowercased() == "webm" {
+        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: nil) {
+            for case let fileURL as URL in enumerator where fileURL.pathExtension.lowercased() == "webm" && isNonEmpty(fileURL) {
                 return fileURL
             }
         }

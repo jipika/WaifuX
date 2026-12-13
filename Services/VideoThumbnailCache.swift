@@ -371,6 +371,14 @@ final class LibraryThumbnailDiskReader: @unchecked Sendable {
             return nil
         }
         func bakePoster() -> URL? {
+            if let variantID = VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: request.bakedVideoURL) {
+                let variantName = "scene_bake_\(request.itemID.md5)_\(variantID).jpg"
+                if let hit = [context.covers, context.videoCache]
+                    .map({ $0.appendingPathComponent(variantName, isDirectory: false) })
+                    .first(where: { Self.isUsableImage(at: $0) }) {
+                    return hit
+                }
+            }
             let name = "scene_bake_\(request.itemID.md5).jpg"
             return [context.covers, context.videoCache]
                 .map { $0.appendingPathComponent(name, isDirectory: false) }
@@ -574,11 +582,46 @@ final class VideoThumbnailCache {
         return nil
     }
 
-    /// Scene 烘焙封面使用稳定的 item 级缓存文件，避免每次重新烘焙因为 MP4 文件名变化而堆出多张抽帧图。
-    func cachedSceneBakePosterFileURLIfExists(itemID: String, forLocalVideo videoURL: URL? = nil) -> URL? {
+    /// Scene 烘焙封面使用稳定的 item 级缓存文件；多时段变体时按 `variantID` 独立命名，绝不覆盖兄弟变体封面。
+    func cachedSceneBakePosterFileURLIfExists(
+        itemID: String,
+        forLocalVideo videoURL: URL? = nil,
+        variantID: String? = nil
+    ) -> URL? {
+        let effectiveVariantID = variantID ?? Self.inferredTimeVariantID(fromBakedVideoURL: videoURL)
+        if let effectiveVariantID {
+            let variantCandidates = [
+                sceneBakePosterCacheURL(itemID: itemID, variantID: effectiveVariantID),
+                legacySceneBakePosterURL(itemID: itemID, variantID: effectiveVariantID)
+            ]
+            // 显式或从文件名推导出时段变体时，绝不回落到无后缀旧封面，避免白天命中历史夜晚图。
+            return variantCandidates.first { isUsableCachedImage(at: $0) }
+        }
         let candidates = [sceneBakePosterCacheURL(itemID: itemID), legacySceneBakePosterURL(itemID: itemID)]
-        // 无源上下文的旧调用只供列表展示；桌面/锁屏必须传入当前 MP4。
         return candidates.first { isUsableCachedImage(at: $0) }
+    }
+
+    /// 视频优先使用本时段的高清抽帧，纯静帧优先使用记录中的实时图。拒绝列表小图。
+    func timeVariantHDPoster(itemID: String, variant: TimeBakeVariant) -> URL? {
+        if let artifact = variant.artifact,
+           let poster = cachedSceneBakePosterFileURLIfExists(
+               itemID: itemID, forLocalVideo: URL(fileURLWithPath: artifact.videoPath), variantID: variant.id
+           ) { return poster }
+        guard let url = variant.fullFramePosterURL, isUsableCachedImage(at: url) else { return nil }
+        return url
+    }
+
+    /// 从多变体烘焙 MP4 文件名（`..._v-<variantID>...`）提取变体标识，供封面查表自动对齐对应时段。
+    nonisolated static func inferredTimeVariantID(fromBakedVideoURL videoURL: URL?) -> String? {
+        guard let name = videoURL?.deletingPathExtension().lastPathComponent,
+              let range = name.range(of: #"_v-([A-Za-z0-9_-]+?)(?:_rebake-[0-9A-Fa-f-]{36})?$"#, options: .regularExpression) else {
+            return nil
+        }
+        let matched = String(name[range]).dropFirst(3) // drop "_v-"
+        if let rebakeRange = matched.range(of: "_rebake-") {
+            return String(matched[..<rebakeRange.lowerBound])
+        }
+        return String(matched)
     }
 
     /// 桌面/锁屏高清缓存按 itemID 直接命中，不做内容/属性/裁剪身份校验。
@@ -779,20 +822,27 @@ final class VideoThumbnailCache {
         return await generatePosterJPEGFile(from: fileURL, outputURL: outURL)
     }
 
-    /// 为 Wallpaper Engine 烘焙 MP4 生成稳定封面。`forceRegenerate` 为 true 时覆盖同一个 item 的旧抽帧。
+    /// 为 Wallpaper Engine 烘焙 MP4 生成稳定封面。多变体模式下按 `variantID` 独立落盘，绝不覆盖同壁纸其它时段封面。
     func sceneBakePosterJPEGFileURL(
         forLocalVideo videoURL: URL,
         itemID: String,
+        variantID: String? = nil,
         forceRegenerate: Bool = false
     ) async -> URL? {
         guard videoURL.isFileURL else { return nil }
         let pathKey = videoURL.standardizedFileURL.path
         guard fileManager.fileExists(atPath: pathKey) else { return nil }
 
-        let outURL = sceneBakePosterCacheURL(itemID: itemID)
-        if !forceRegenerate,
-           let existing = cachedSceneBakePosterFileURLIfExists(itemID: itemID, forLocalVideo: videoURL) {
-            return existing
+        let effectiveVariantID = variantID ?? Self.inferredTimeVariantID(fromBakedVideoURL: videoURL)
+        let outURL = sceneBakePosterCacheURL(itemID: itemID, variantID: effectiveVariantID)
+        if !forceRegenerate {
+            let exactCandidates = [
+                outURL,
+                legacySceneBakePosterURL(itemID: itemID, variantID: effectiveVariantID)
+            ]
+            if let existing = exactCandidates.first(where: { isUsableCachedImage(at: $0) }) {
+                return existing
+            }
         }
         return await generatePosterJPEGFile(from: URL(fileURLWithPath: pathKey), outputURL: outURL,
             cropLetterbox: false, forceRegenerate: forceRegenerate)
@@ -902,6 +952,7 @@ final class VideoThumbnailCache {
     func removeSceneBakePoster(itemID: String, videoPath: String? = nil) {
         try? fileManager.removeItem(at: sceneBakePosterCacheURL(itemID: itemID))
         try? fileManager.removeItem(at: legacySceneBakePosterURL(itemID: itemID))
+        let bakeVariantPrefix = "scene_bake_\(itemID.md5)_"
         let realtimePrefix = "scene_realtime_\(itemID.md5)_"
         let webPrefix = "scene_web_\(itemID.md5)_"
         var directories = [cacheDirectory]
@@ -913,7 +964,8 @@ final class VideoThumbnailCache {
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for file in files
-            where (file.lastPathComponent.hasPrefix(realtimePrefix)
+            where (file.lastPathComponent.hasPrefix(bakeVariantPrefix)
+                   || file.lastPathComponent.hasPrefix(realtimePrefix)
                    || file.lastPathComponent.hasPrefix(webPrefix))
                 && file.pathExtension.lowercased() == "jpg" {
             _ = try? fileManager.removeItem(at: file)
@@ -1079,8 +1131,20 @@ final class VideoThumbnailCache {
     /// 封面写入/读取的首选目录：库目录可用时用库目录，否则回退旧 Caches。
     private var sceneCoverWriteDirectory: URL { sceneCoversDirectory() ?? cacheDirectory }
 
-    private func sceneBakePosterCacheURL(itemID: String) -> URL {
-        sceneCoverWriteDirectory.appendingPathComponent("scene_bake_\(itemID.md5).jpg")
+    private static func sanitizedPosterVariantToken(_ variantID: String?) -> String? {
+        guard let raw = variantID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private func sceneBakePosterCacheURL(itemID: String, variantID: String? = nil) -> URL {
+        if let token = Self.sanitizedPosterVariantToken(variantID) {
+            return sceneCoverWriteDirectory.appendingPathComponent("scene_bake_\(itemID.md5)_\(token).jpg")
+        }
+        return sceneCoverWriteDirectory.appendingPathComponent("scene_bake_\(itemID.md5).jpg")
     }
 
     private func sceneRealtimePosterCacheURL(itemID: String, variantKey: String) -> URL {
@@ -1089,8 +1153,11 @@ final class VideoThumbnailCache {
         )
     }
 
-    private func legacySceneBakePosterURL(itemID: String) -> URL {
-        cacheDirectory.appendingPathComponent("scene_bake_\(itemID.md5).jpg")
+    private func legacySceneBakePosterURL(itemID: String, variantID: String? = nil) -> URL {
+        if let token = Self.sanitizedPosterVariantToken(variantID) {
+            return cacheDirectory.appendingPathComponent("scene_bake_\(itemID.md5)_\(token).jpg")
+        }
+        return cacheDirectory.appendingPathComponent("scene_bake_\(itemID.md5).jpg")
     }
 
     private func legacySceneRealtimePosterURL(itemID: String, variantKey: String) -> URL {
@@ -1104,17 +1171,29 @@ final class VideoThumbnailCache {
             || path.contains("/WaifuX/\(sceneCoversFolderName)/")
     }
 
-    /// 只供过渡图复用：按 itemID 取同尺寸的烘焙／实时整图，不再做 JSON 身份校验。
-    func reusableSceneHDPosters(itemID: String) -> [URL] {
+    /// 只供过渡图复用：按 itemID（以及可选的昼夜 `timeVariantID`）取同尺寸的烘焙／实时整图，不再做 JSON 身份校验。
+    /// 当指定 `timeVariantID` 时只匹配该变体专属封面，绝不跨时段借用夜晚/黄昏等兄弟变体图；
+    /// 未指定时亦排除带变体后缀的 `scene_bake_<md5>_<variant>.jpg`，避免随机抽到其它时段。
+    func reusableSceneHDPosters(itemID: String, timeVariantID: String? = nil) -> [URL] {
         var directories = [cacheDirectory]
         if let covers = sceneCoversDirectory(), covers != cacheDirectory { directories.insert(covers, at: 0) }
+        if let token = Self.sanitizedPosterVariantToken(timeVariantID) {
+            let exactVariantBakeName = "scene_bake_\(itemID.md5)_\(token).jpg"
+            return directories.flatMap { directory in
+                ((try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
+                    .filter { url in
+                        url.lastPathComponent == exactVariantBakeName && isUsableCachedImage(at: url)
+                    }
+            }.sorted { (imagePixelSize(at: $0)?.width ?? 0) > (imagePixelSize(at: $1)?.width ?? 0) }
+        }
         let bakeName = "scene_bake_\(itemID.md5).jpg"
         let realtimePrefix = "scene_realtime_\(itemID.md5)_"
         return directories.flatMap { directory in
             ((try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
                 .filter { url in
                     let name = url.lastPathComponent
-                    return (name == bakeName || (name.hasPrefix(realtimePrefix) && url.pathExtension == "jpg"))
+                    return (name == bakeName
+                            || (name.hasPrefix(realtimePrefix) && url.pathExtension == "jpg"))
                         && isUsableCachedImage(at: url)
                 }
         }.sorted { (imagePixelSize(at: $0)?.width ?? 0) > (imagePixelSize(at: $1)?.width ?? 0) }

@@ -637,6 +637,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         // Web 烘焙完成后，若该工程正作为实时 Web 壁纸运行，立刻将新 MP4 同步给锁屏。
         // 不能等首次静帧兜底的 6 秒定时器，否则会出现已有 MP4 仍短暂走静态帧的竞态。
         NotificationCenter.default.publisher(for: .sceneOfflineBakeDidComplete)
+            .filter { $0.userInfo?["manualVariantRebake"] as? Bool != true }
             .compactMap { $0.object as? SceneBakeArtifact }
             .filter { $0.renderer == .wallpaperEngineWeb }
             .receive(on: DispatchQueue.main)

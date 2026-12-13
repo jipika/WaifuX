@@ -232,6 +232,7 @@ final class BackgroundAgentRuntime {
                 guard !Task.isCancelled, !stopping, !upgrading else { return }
                 ScreenSaverService.shared.refreshInstalledVersionIfNeeded()
                 ScreenSaverService.shared.syncFromDesktop(reason: "helper.start")
+                WallpaperTimeVariantScheduler.shared.start()
             }
             if !BackgroundRuntimeRole.isIsolatedTest {
                 VideoOptimizationQueueService.shared.applySettings(autoOnDownload: WaifuXPreferences.shared.bool(forKey: "frame_interpolation_auto_on_download"))
@@ -254,7 +255,8 @@ final class BackgroundAgentRuntime {
             VideoOptimizationQueueService.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
             SteamServiceManager.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
             DSHHarnessBridge.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
-            StaticImageWallpaperOverlayManager.shared.$stateChangeSignal.map { _ in () }.eraseToAnyPublisher()
+            StaticImageWallpaperOverlayManager.shared.$stateChangeSignal.map { _ in () }.eraseToAnyPublisher(),
+            WallpaperTimeVariantScheduler.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()
         ]
         for publisher in [MediaLibraryService.shared.objectWillChange.eraseToAnyPublisher(), WallpaperLibraryService.shared.objectWillChange.eraseToAnyPublisher(), LibraryFolderStore.shared.objectWillChange.eraseToAnyPublisher()] {
             publisher.receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -337,6 +339,7 @@ final class BackgroundAgentRuntime {
             values["video"] = VideoWallpaperManager.shared.backgroundSnapshot()
             values["engine"] = WallpaperEngineXBridge.shared.backgroundSnapshot()
             values["scheduler"] = ["config": (try? JSONEncoder().encode(WallpaperSchedulerService.shared.config)) ?? Data(), "running": WallpaperSchedulerService.shared.isRunning]
+            values["timeVariant"] = WallpaperTimeVariantScheduler.shared.backgroundSnapshot()
             if let migrationProgress { values["migration"] = try? JSONEncoder().encode(migrationProgress) }
             values["dsh"] = try? JSONEncoder().encode(DSHHarnessBridge.shared.availability)
             values["steam"] = SteamServiceManager.shared.backgroundSnapshot()
@@ -1182,11 +1185,43 @@ final class BackgroundAgentRuntime {
             guard let root = await WallpaperEngineEmbeddedAssets.awaitAssetsReady() else { throw CocoaError(.fileReadNoSuchFile) }
             return ["root": try JSONEncoder().encode(root)]
         case "bake.scene.wait":
-            let artifact = try await SceneOfflineBakeService.bake(eligibility: a.decode("eligibility", as: SceneBakeEligibilitySnapshot.self), contentRoot: a.url("root"), cacheItemID: a.string("cacheID"), durationSeconds: a.values["duration"] as? Double, fps: a.optionalInteger("fps").map(Int32.init), renderer: SceneBakeRenderer(rawValue: a.string("renderer")) ?? .wallpaperWgpu, persistArtifactToItemID: a.optionalString("itemID"), progressItemID: a.optionalString("progressItemID"), displayTitle: a.optionalString("title"), isCompanion: a.bool("companion"), outputSize: OfflineBakePixelSize(width: a.optionalInteger("width"), height: a.optionalInteger("height")), forceRebake: a.bool("forceRebake"))
+            let timeVariant = try? a.decode("timeVariant", as: TimeBakeVariantSpec.self)
+            let artifact = try await SceneOfflineBakeService.bake(eligibility: a.decode("eligibility", as: SceneBakeEligibilitySnapshot.self), contentRoot: a.url("root"), cacheItemID: a.string("cacheID"), durationSeconds: a.values["duration"] as? Double, fps: a.optionalInteger("fps").map(Int32.init), renderer: SceneBakeRenderer(rawValue: a.string("renderer")) ?? .wallpaperWgpu, persistArtifactToItemID: a.optionalString("itemID"), progressItemID: a.optionalString("progressItemID"), displayTitle: a.optionalString("title"), isCompanion: a.bool("companion"), outputSize: OfflineBakePixelSize(width: a.optionalInteger("width"), height: a.optionalInteger("height")), forceRebake: a.bool("forceRebake"), timeVariant: timeVariant)
             return ["artifact": try JSONEncoder().encode(artifact)]
+        case "bake.variants.wait":
+            let size = try a.decode("size", as: OfflineBakePixelSize.self)
+            guard let output = OfflineBakePixelSize(width: size.width, height: size.height) else { throw SceneOfflineBakeError.ineligible }
+            try await WallpaperTimeVariantScheduler.shared.rebakeAll(itemID: a.string("itemID"), outputSize: output)
+            return [:]
         case "bake.record.wait":
-            let artifact = try await SceneOfflineBakeService.bake(record: a.decode("record", as: MediaDownloadRecord.self), durationSeconds: a.values["duration"] as? Double, fps: a.optionalInteger("fps").map(Int32.init), renderer: SceneBakeRenderer(rawValue: a.string("renderer")) ?? .wallpaperWgpu, outputSize: OfflineBakePixelSize(width: a.optionalInteger("width"), height: a.optionalInteger("height")), forceRebake: a.bool("forceRebake"))
+            let timeVariant = try? a.decode("timeVariant", as: TimeBakeVariantSpec.self)
+            let artifact = try await SceneOfflineBakeService.bake(record: a.decode("record", as: MediaDownloadRecord.self), durationSeconds: a.values["duration"] as? Double, fps: a.optionalInteger("fps").map(Int32.init), renderer: SceneBakeRenderer(rawValue: a.string("renderer")) ?? .wallpaperWgpu, outputSize: OfflineBakePixelSize(width: a.optionalInteger("width"), height: a.optionalInteger("height")), forceRebake: a.bool("forceRebake"), timeVariant: timeVariant)
             return ["artifact": try JSONEncoder().encode(artifact)]
+        case "timeVariant.probe", "timeVariant.probe.wait":
+            let bundle = await WallpaperTimeVariantScheduler.shared.probeAndConfigure(itemID: try a.string("itemID"), reason: a.optionalString("reason") ?? "remoteUI")
+            if let bundle {
+                return ["bundle": try JSONEncoder().encode(bundle)]
+            }
+            return [:]
+        case "timeVariant.setMode":
+            let mode = TimeBakeMode(rawValue: try a.string("mode")) ?? .auto
+            let preset = a.optionalString("preset").flatMap(TimeBakePreset.init(rawValue:))
+            WallpaperTimeVariantScheduler.shared.setMode(itemID: try a.string("itemID"), mode: mode, preset: preset)
+            return [:]
+        case "timeVariant.setLockedVariant":
+            try await WallpaperTimeVariantScheduler.shared.requestLock(
+                itemID: a.string("itemID"), variantID: a.optionalString("variantID"),
+                requestID: a.optionalString("requestID").flatMap(UUID.init(uuidString:)) ?? UUID()
+            )
+            return [:]
+        case "timeVariant.bakeMissing":
+            WallpaperTimeVariantScheduler.shared.bakeMissingVariants(
+                itemID: try a.string("itemID"),
+                onlyVariantID: a.optionalString("variantID"),
+                forceRebake: a.bool("forceRebake"),
+                respectBatteryGate: a.bool("respectBatteryGate")
+            )
+            return [:]
         case "bake.video.wait":
             let result = try await BakeService.shared.bakeVideo(scenePath: a.string("path"), assetsPath: a.optionalString("assets"), outputURL: a.url("output"), targetWidth: a.optionalInteger("width"), targetHeight: a.optionalInteger("height"), fps: a.integer("fps"), duration: a.double("duration"))
             return ["result": try JSONEncoder().encode(result)]
@@ -1210,6 +1245,21 @@ final class BackgroundAgentRuntime {
             return [:]
         case "library.media.attachSceneBakeArtifact0":
             try MediaLibraryService.shared.attachSceneBakeArtifact(itemID: try a.string("itemID"), artifact: try a.decode("artifact", as: SceneBakeArtifact.self), regeneratePoster: a.bool("regeneratePoster"))
+            return [:]
+        case "library.media.updateTimeBakeBundle0":
+            let bundle = try? a.decode("bundle", as: TimeBakeBundle.self)
+            MediaLibraryService.shared.updateTimeBakeBundle(itemID: try a.string("itemID"), bundle: bundle)
+            return [:]
+        case "library.media.attachTimeBakeVariant0":
+            let artifact = try? a.decode("artifact", as: SceneBakeArtifact.self)
+            MediaLibraryService.shared.attachTimeBakeVariant(itemID: try a.string("itemID"), variantID: try a.string("variantID"), artifact: artifact, posterPath: a.optionalString("posterPath"))
+            return [:]
+        case "library.media.activateTimeBakeVariant0":
+            _ = MediaLibraryService.shared.activateTimeBakeVariant(itemID: try a.string("itemID"), variantID: try a.string("variantID"))
+            return [:]
+        case "library.media.setTimeBakeVariantState0":
+            let state = TimeBakeVariantState(rawValue: try a.string("state")) ?? .pending
+            MediaLibraryService.shared.setTimeBakeVariantState(itemID: try a.string("itemID"), variantID: try a.string("variantID"), state: state)
             return [:]
         case "library.media.upsert0":
             try MediaLibraryService.shared.upsert(try a.decode("item", as: MediaItem.self))
@@ -1561,6 +1611,7 @@ final class BackgroundAgentRuntime {
             WaifuXPreferences.shared.synchronize()
         }
         WallpaperSchedulerService.shared.prepareForProcessTermination()
+        WallpaperTimeVariantScheduler.shared.prepareForProcessTermination()
         BakeService.shared.prepareForProcessTermination()
         if !BackgroundRuntimeRole.isIsolatedTest {
             WallpaperExtensionAgentHealer.shared.stop()

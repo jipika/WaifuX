@@ -19,6 +19,7 @@ enum WallpaperTransitionImageLoader {
         let downloadedAt: Date?
         let updatedAt: Date?
         let artifact: SceneBakeArtifact?
+        let variant: TimeBakeVariant?
         let isBaking: Bool
         let context: LibraryThumbnailLookupContext
     }
@@ -40,9 +41,11 @@ enum WallpaperTransitionImageLoader {
     private final class DecodedVariant {
         let itemID: String?
         let url: URL
+        let cacheKey: String
         let size: CGSize
         var isValid = true
-        init(itemID: String?, url: URL, size: CGSize) {
+        init(itemID: String?, url: URL, size: CGSize, cacheKey: String) {
+            self.cacheKey = cacheKey
             self.itemID = itemID; self.url = url; self.size = size
         }
     }
@@ -57,14 +60,14 @@ enum WallpaperTransitionImageLoader {
 
     private static func evict(_ variant: DecodedVariant) {
         variant.isValid = false
-        KingfisherManager.shared.cache.removeImage(forKey: variant.url.cacheKey,
+        KingfisherManager.shared.cache.removeImage(forKey: variant.cacheKey,
             processorIdentifier: imageProcessor(url: variant.url, size: variant.size).identifier)
     }
 
     private static func identity(item: MediaItem, record: MediaDownloadRecord?, isBaking: Bool) -> MediaIdentity {
         MediaIdentity(itemID: item.id, coverURL: item.coverImageURL, localPath: record?.localFilePath,
                       downloadedAt: record?.downloadedAt, updatedAt: record?.metadata.updatedAt,
-                      artifact: record?.sceneBakeArtifact, isBaking: isBaking,
+                      artifact: record?.sceneBakeArtifact, variant: record?.previewTimeVariant, isBaking: isBaking,
                       context: VideoThumbnailCache.libraryLookupContext())
     }
 
@@ -121,7 +124,8 @@ enum WallpaperTransitionImageLoader {
             guard !Task.isCancelled,
                   let url = await mediaImageURL(item: item, record: record, isBaking: baking,
                                                allowPosterGeneration: false), !Task.isCancelled,
-                  let image = await load(url: url, viewportSize: viewportSize, displayScale: displayScale, itemID: item.id),
+                  let image = await load(url: url, viewportSize: viewportSize, displayScale: displayScale, itemID: item.id,
+                                         sourceVersion: key.variant?.transitionSourceVersion),
                   !Task.isCancelled, warmGeneration == token else { return }
             warmImage = WarmImage(identity: key, size: size, url: url, image: image)
             warmTask = nil
@@ -150,8 +154,9 @@ enum WallpaperTransitionImageLoader {
         guard let url = await mediaImageURL(item: item, record: record, isBaking: isBaking),
               !Task.isCancelled else { return nil }
         var loadedURL = url
-        var image = await load(url: url, viewportSize: viewportSize, displayScale: displayScale, itemID: item.id)
-        if image == nil, !Task.isCancelled, url != item.coverImageURL {
+        var image = await load(url: url, viewportSize: viewportSize, displayScale: displayScale, itemID: item.id,
+                               sourceVersion: key.variant?.transitionSourceVersion)
+        if image == nil, key.variant == nil, !Task.isCancelled, url != item.coverImageURL {
             loadedURL = item.coverImageURL
             image = await load(url: loadedURL, viewportSize: viewportSize, displayScale: displayScale, itemID: item.id)
         }
@@ -180,6 +185,13 @@ enum WallpaperTransitionImageLoader {
         }
         let directVideo = ["mp4", "mov", "webm", "m4v", "mkv"].contains(local.pathExtension.lowercased())
         if !directVideo {
+            if let variant = key.variant {
+                if let poster = cache.timeVariantHDPoster(itemID: item.id, variant: variant) { return poster }
+                guard let artifact = variant.artifact else { return nil }
+                let videoURL = URL(fileURLWithPath: artifact.videoPath)
+                guard allowPosterGeneration else { return nil }
+                return await cache.sceneBakePosterJPEGFileURL(forLocalVideo: videoURL, itemID: item.id, variantID: variant.id)
+            }
             if let poster = cache.cachedSceneBakePosterFileURLIfExists(itemID: item.id) { return poster }
             if let poster = cache.latestSceneRealtimePosterFileURLIfExists(itemID: item.id) { return poster }
         }
@@ -223,21 +235,23 @@ enum WallpaperTransitionImageLoader {
         return MediaItem.resolveLocalVideoFile(from: local)
     }
 
-    static func load(url: URL?, viewportSize: CGSize, displayScale: CGFloat, itemID: String? = nil) async -> NSImage? {
+    static func load(url: URL?, viewportSize: CGSize, displayScale: CGFloat, itemID: String? = nil,
+                     sourceVersion: String? = nil) async -> NSImage? {
         guard let url, !Task.isCancelled else { return nil }
         observeInvalidation()
         let size = targetPixelSize(viewportSize: viewportSize, displayScale: displayScale)
         let variant: DecodedVariant
-        if let existing = decodedVariants.first(where: { $0.itemID == itemID && $0.url == url && $0.size == size }) {
+        let cacheKey = sourceVersion.map { "\(url.cacheKey)|\($0)" } ?? url.cacheKey
+        if let existing = decodedVariants.first(where: { $0.itemID == itemID && $0.cacheKey == cacheKey && $0.size == size }) {
             variant = existing
         } else {
             if decodedVariants.count >= 2 { evict(decodedVariants.removeFirst()) }
-            variant = DecodedVariant(itemID: itemID, url: url, size: size)
+            variant = DecodedVariant(itemID: itemID, url: url, size: size, cacheKey: cacheKey)
             decodedVariants.append(variant)
         }
         do {
             let source: Source = url.isFileURL
-                ? .provider(LocalFileImageDataProvider(fileURL: url)) : .network(KF.ImageResource(downloadURL: url))
+                ? .provider(LocalFileImageDataProvider(fileURL: url, cacheKey: cacheKey)) : .network(KF.ImageResource(downloadURL: url))
             let result = try await KingfisherManager.shared.retrieveImage(with: source, options: [
                 .processor(imageProcessor(url: url, size: size)),
                 .scaleFactor(1), .backgroundDecode, .onlyLoadFirstFrame,

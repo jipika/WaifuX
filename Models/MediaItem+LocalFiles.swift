@@ -224,11 +224,25 @@ extension MediaItem {
             let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: url)
             let projectURL = resolved.appendingPathComponent("project.json")
             guard let data = try? Data(contentsOf: projectURL),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let type = json["type"] as? String else {
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return nil
             }
-            return type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let type = json["type"] as? String {
+                let normalized = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !normalized.isEmpty {
+                    return normalized
+                }
+            }
+            if let file = json["file"] as? String {
+                let ext = (file as NSString).pathExtension.lowercased()
+                if ext == "html" || ext == "htm" {
+                    return "web"
+                }
+            }
+            if json["preset"] != nil {
+                return "web"
+            }
+            return nil
         }
     }
 
@@ -323,31 +337,51 @@ extension MediaItem {
 
             let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: url)
 
-            // 先浅扫工程根（常见 video.mp4 / 同级媒体）
+            // Web 工程里的 .webm / .mp4（含 0 字节占位文件、内置视频模板）是页面素材，不是壁纸主视频。
+            if localWorkshopProjectType(from: resolved) == "web" {
+                return nil
+            }
+
+            let isUsableVideoFile: (URL) -> Bool = { fileURL in
+                guard videoFileExtensions.contains(fileURL.pathExtension.lowercased()) else { return false }
+                let size = (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                return size > 0
+            }
+            let preferredExts: Set<String> = ["mp4", "mov", "m4v"]
+
+            // 先浅扫工程根（常见 video.mp4 / 同级媒体），优先 mp4/mov/m4v，跳过 0 字节占位文件
             let rootContents = (try? fm.contentsOfDirectory(
                 at: resolved,
                 includingPropertiesForKeys: nil,
                 options: .skipsHiddenFiles
             )) ?? []
             if let rootVideo = rootContents.first(where: {
-                videoFileExtensions.contains($0.pathExtension.lowercased())
+                preferredExts.contains($0.pathExtension.lowercased()) && isUsableVideoFile($0)
             }) {
                 return rootVideo
             }
+            if let rootVideo = rootContents.first(where: isUsableVideoFile) {
+                return rootVideo
+            }
 
-            // 再递归（部分工程把视频放 materials/ 等子目录）
+            // 再递归（部分工程把视频放 materials/ 等子目录），同样优先 mp4/mov/m4v
+            var fallbackVideo: URL?
             if let enumerator = fm.enumerator(
                 at: resolved,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) {
                 for case let fileURL as URL in enumerator {
-                    if videoFileExtensions.contains(fileURL.pathExtension.lowercased()) {
+                    guard isUsableVideoFile(fileURL) else { continue }
+                    if preferredExts.contains(fileURL.pathExtension.lowercased()) {
                         return fileURL
+                    }
+                    if fallbackVideo == nil {
+                        fallbackVideo = fileURL
                     }
                 }
             }
-            return nil
+            return fallbackVideo
         }
     }
 

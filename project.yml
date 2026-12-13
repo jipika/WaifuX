@@ -422,6 +422,7 @@ targets:
       - path: Models/NetworkState.swift
       - path: Models/PixivModels.swift
       - path: Models/SchedulerConfig.swift
+      - path: Models/TimeBakeVariantModels.swift
       - path: Models/WallhavenAPI.swift
       - path: Models/Wallpaper.swift
       - path: Models/WallpaperOption.swift
@@ -464,6 +465,7 @@ targets:
       - path: Services/KonachanService.swift
       - path: Services/LibraryFolderStore.swift
       - path: Services/WallpaperClockTicker.swift
+      - path: Services/WallpaperTimeVariantScheduler.swift
       - path: Services/LiquidGlassClockOverlayManager.swift
       - path: Services/LocalImageThumbnailCache.swift
       - path: Services/LocalWallpaperApplyService.swift

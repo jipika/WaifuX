@@ -1,24 +1,24 @@
 {
   "wgpu": {
-    "version": "1.0.55",
-    "revision": 56,
+    "version": "1.0.62",
+    "revision": 63,
     "sourceSHA256": {
       "dxc": "c4febd2c06b893aaa69c6ef3ef3498108f395aeee572a290dcbdd2a0609216f9",
       "dxc-x86_64": "fe842195bc4ba49b24cd866ddd940e0445208bfa06697eebd79e872777e878d4",
       "lib/libdxcompiler.dylib": "183f7e651bca16e7a05962a13128523ba2d7a10fb2ed988bcc73e0f30cdc2a32",
       "libdxcompiler-x86_64.dylib": "baea7a81192a47e90b8e50b1301b3fe2f6d7cd1032e87f13b13403698760255c",
-      "wallpaper-wgpu": "8238dce255e86013d570b7c9ad8541dcb094e32128963795f138a271cf26ad2a",
-      "wallpaper-wgpu-x86_64": "4315fa27f912049da6ff7f17c6622d1f2da7f185548103678cc794b87a48e536"
+      "wallpaper-wgpu": "d3523965feab359bc1425e809e77ed68c06909c320443623200e579250b2f380",
+      "wallpaper-wgpu-x86_64": "d18a4e8c66303d6520cbd76cfd722273be9e7f2d22609c6facc057d08117cf8f"
     }
   },
   "web": {
-    "version": "1.0.77",
-    "revision": 78,
+    "version": "1.0.79",
+    "revision": 80,
     "sourceSHA256": {
       "ffmpeg": "106ece4ba0df8411833c9e78c85698803848dafae6b9411420f25fcf0b648c35",
       "ffmpeg-x86_64": "9e5420d4f5b9fc0150d1818da5e70cfea46b2b44ea49efc794ca305ed0c6903f",
-      "wallpaperengine-cli": "3c51bfd40de60849301b1eb9e6c64e340ed0488506522b81d10fb74aae2dd8af",
-      "wallpaperengine-cli-x86_64": "b46222be56cb89d5c755eb69caafc4e0ecb0c197d66dc4872ca670e325cf4346"
+      "wallpaperengine-cli": "bfd689d41539a9a421e135fb853a1dc9ec41290646f3b1e4d4acc74be6c14fb0",
+      "wallpaperengine-cli-x86_64": "89845868a687b09fdafbd43579a8255735f16fb30db2f6dfc18abc120eac663f"
     }
   },
   "video": {

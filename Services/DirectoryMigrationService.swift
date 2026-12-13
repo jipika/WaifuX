@@ -333,6 +333,10 @@ final class DirectoryMigrationService {
             if record.localFilePath.hasPrefix(oldPath) { needsRepair = true; break }
             if record.item.pageURL.path.hasPrefix(oldPath) { needsRepair = true; break }
             if let art = record.sceneBakeArtifact, art.videoPath.hasPrefix(oldPath) { needsRepair = true; break }
+            if let bundle = record.timeBakeBundle,
+               bundle.variants.contains(where: { ($0.artifact?.videoPath.hasPrefix(oldPath) == true) || ($0.posterPath?.hasPrefix(oldPath) == true) }) {
+                needsRepair = true; break
+            }
             if let el = record.sceneBakeEligibility, el.contentRootPath.hasPrefix(oldPath) { needsRepair = true; break }
         }
         if !needsRepair {

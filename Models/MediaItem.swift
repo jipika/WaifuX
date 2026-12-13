@@ -403,7 +403,7 @@ struct MediaFavoriteRecord: Identifiable, Codable, Hashable {
     }
 }
 
-/// Scene 离线烘焙产物（H.264 MP4）；与 `SceneBakeEligibilitySnapshot.analysisId` 对齐便于缓存失效
+/// Scene / Web 离线烘焙产物（H.264/HEVC MP4）；与 `SceneBakeEligibilitySnapshot.analysisId` 对齐便于缓存失效
 struct SceneBakeArtifact: Codable, Hashable, Sendable {
     var analysisId: UUID
     var videoPath: String
@@ -413,6 +413,10 @@ struct SceneBakeArtifact: Codable, Hashable, Sendable {
     var durationSeconds: Double
     var bakedAt: Date
     var renderer: SceneBakeRenderer?
+    /// 若该产物属于多时段烘焙变体，记录变体 ID（例如 `day` / `night` / `dawn` / `dusk`）。
+    var timeVariantID: String?
+    /// 若该产物由 `--override-time` 生成，记录采样时刻（当天分钟数 `0..<1440`）。
+    var sampleMinuteOfDay: Int?
 }
 
 struct MediaDownloadRecord: Identifiable, Codable, Hashable {
@@ -424,8 +428,11 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
     var folderID: String?
     /// Workshop scene 离线烘焙资格（下载入库后异步写入；`analysisId` 用于后续缓存键）
     var sceneBakeEligibility: SceneBakeEligibilitySnapshot?
-    /// 已成功烘焙的循环视频路径（与下载库 `DownloadPathManager.rootFolderURL` 下同级的 `SceneBakes/...`；默认即 Application Support 下 WaifuX）；与 eligibility 的 analysisId 一致时视为命中缓存
+    /// 已成功烘焙的循环视频路径（与下载库 `DownloadPathManager.rootFolderURL` 下同级的 `SceneBakes/...`；默认即 Application Support 下 WaifuX）；与 eligibility 的 analysisId 一致时视为命中缓存。
+    /// 当启用时间多变体（`timeBakeBundle`）时，此字段作为当前活跃变体的兼容镜像指针，绝不覆盖其它变体文件。
     var sceneBakeArtifact: SceneBakeArtifact?
+    /// 时间感知多变体烘焙包（一个壁纸按昼夜/时段独立保存多份 MP4 与抽帧，由调度器智能切换）。
+    var timeBakeBundle: TimeBakeBundle?
     /// 是否已完成 crossfade 循环预处理（替换原始文件后标记为 true）
     var isLooped: Bool?
 
@@ -437,6 +444,7 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         folderID: String? = nil,
         sceneBakeEligibility: SceneBakeEligibilitySnapshot? = nil,
         sceneBakeArtifact: SceneBakeArtifact? = nil,
+        timeBakeBundle: TimeBakeBundle? = nil,
         isLooped: Bool? = nil
     ) {
         self.id = item.id
@@ -450,6 +458,7 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         self.folderID = folderID
         self.sceneBakeEligibility = sceneBakeEligibility
         self.sceneBakeArtifact = sceneBakeArtifact
+        self.timeBakeBundle = timeBakeBundle
         self.isLooped = isLooped
     }
 
@@ -522,11 +531,9 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         return nil
     }
 
-    /// 解析后的视频文件 URL：优先烘焙产物，其次目录内视频文件，最后原始路径
+    /// 解析后的视频文件 URL：优先当前时段激活/可用烘焙产物，其次目录内视频文件，最后原始路径
     var resolvedVideoFileURL: URL? {
-        // 优先使用烘焙产物的视频
-        if let artifact = sceneBakeArtifact,
-           SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) {
+        if let artifact = resolvedActiveBakeArtifact(at: .now) {
             return URL(fileURLWithPath: artifact.videoPath)
         }
         // 解析目录→视频文件（壁纸引擎源）
@@ -537,12 +544,76 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         return nil
     }
 
+    /// 详情预览严格跟随点选。仅有静帧的时段不能被其它时段的 MP4 抢占。
+    var previewTimeVariant: TimeBakeVariant? {
+        guard let bundle = timeBakeBundle, bundle.isEnabledAndActive else { return nil }
+        return bundle.targetVariant(at: .now)
+    }
+
+    /// 按当前时间解析生效的烘焙视频产物（零覆盖多变体优先，未启用或无变体时回落至 `sceneBakeArtifact`）。
+    func resolvedActiveBakeArtifact(at date: Date = .now, calendar: Calendar = .current) -> SceneBakeArtifact? {
+        if let bundle = timeBakeBundle, bundle.isEnabledAndActive {
+            if let playable = bundle.resolvedPlayableVariant(at: date, calendar: calendar, isPlayable: { variant in
+                guard let art = variant.artifact else { return false }
+                return SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: art.videoPath))
+            }), let art = playable.artifact {
+                return art
+            }
+        }
+        if let artifact = sceneBakeArtifact,
+           SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) {
+            return artifact
+        }
+        return nil
+    }
+
+    /// 返回该记录下所有应受保护的烘焙 MP4 路径（含多变体包与主指针），供零覆盖清理与迁移使用。
+    var allProtectedBakeArtifactURLs: Set<URL> {
+        var urls = timeBakeBundle?.allArtifactURLs ?? []
+        if let path = sceneBakeArtifact?.videoPath, !path.isEmpty {
+            urls.insert(URL(fileURLWithPath: path).standardizedFileURL)
+        }
+        return urls
+    }
+
+    /// 按当前时间解析生效的多变体抽帧封面（用于静态 Scene 与关闭自动烘焙时的实时抽帧模式）。
+    func resolvedActiveTimeVariantPosterURL(at date: Date = .now, calendar: Calendar = .current) -> URL? {
+        guard let bundle = timeBakeBundle, bundle.isEnabledAndActive else { return nil }
+        guard let playable = bundle.resolvedPlayableVariant(at: date, calendar: calendar, isPlayable: { variant in
+            guard let path = variant.posterPath, !path.isEmpty else { return false }
+            return FileManager.default.fileExists(atPath: path)
+        }),
+        let posterPath = playable.posterPath,
+        !posterPath.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: posterPath)
+    }
+
+    /// 当前时间命中的变体 ID（未启用多变体时为 `nil`）。
+    func resolvedActiveTimeVariantID(at date: Date = .now, calendar: Calendar = .current) -> String? {
+        guard let bundle = timeBakeBundle, bundle.isEnabledAndActive else { return nil }
+        if let playable = bundle.resolvedPlayableVariant(at: date, calendar: calendar, isPlayable: { variant in
+            if let art = variant.artifact,
+               SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: art.videoPath)) {
+                return true
+            }
+            if let path = variant.posterPath, !path.isEmpty {
+                return FileManager.default.fileExists(atPath: path)
+            }
+            return false
+        }) {
+            return playable.id
+        }
+        return bundle.activeVariantID ?? bundle.targetVariant(at: date, calendar: calendar)?.id
+    }
+
     var isActive: Bool {
         !metadata.isDeleted
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, item, localFilePath, downloadedAt, metadata, folderID, sceneBakeEligibility, sceneBakeArtifact, isLooped
+        case id, item, localFilePath, downloadedAt, metadata, folderID, sceneBakeEligibility, sceneBakeArtifact, timeBakeBundle, isLooped
     }
 
     init(from decoder: Decoder) throws {
@@ -559,6 +630,7 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
             forKey: .sceneBakeEligibility
         )
         sceneBakeArtifact = try container.decodeIfPresent(SceneBakeArtifact.self, forKey: .sceneBakeArtifact)
+        timeBakeBundle = try container.decodeIfPresent(TimeBakeBundle.self, forKey: .timeBakeBundle)
         isLooped = try container.decodeIfPresent(Bool.self, forKey: .isLooped)
     }
 }

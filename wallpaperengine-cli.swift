@@ -1579,6 +1579,56 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         )
     }
 
+    /// 虚拟本地墙钟注入：覆盖 `window.Date` 构造器与 `Date.now()`，使 Web 壁纸在烘焙或探测时
+    /// 读取到指定 `HH:MM` 本地时间，同时保持加载后的相对时间流逝（不破坏依赖 `Date.now()` 增量的动画）。
+    private static func makeWallClockOverrideUserScript(minuteOfDay: Int) -> WKUserScript {
+        let normalized = ((minuteOfDay % 1440) + 1440) % 1440
+        let hour = normalized / 60
+        let minute = normalized % 60
+        return WKUserScript(
+            source: """
+            (function() {
+              'use strict';
+              if (window.__wxWallClockOverrideApplied) return;
+              window.__wxWallClockOverrideApplied = true;
+              try {
+                var RealDate = window.Date;
+                var bootRealNow = RealDate.now();
+                var baseLocal = new RealDate(bootRealNow);
+                baseLocal.setHours(\(hour), \(minute), 0, 0);
+                var baseEpoch = baseLocal.getTime();
+                function virtualNow() {
+                  return baseEpoch + (RealDate.now() - bootRealNow);
+                }
+                function OverriddenDate() {
+                  if (!(this instanceof OverriddenDate)) {
+                    return new RealDate(virtualNow()).toString();
+                  }
+                  if (arguments.length === 0) {
+                    return new RealDate(virtualNow());
+                  }
+                  if (arguments.length === 1) {
+                    return new RealDate(arguments[0]);
+                  }
+                  var args = Array.prototype.slice.call(arguments);
+                  return new (Function.prototype.bind.apply(RealDate, [null].concat(args)))();
+                }
+                OverriddenDate.prototype = RealDate.prototype;
+                if (typeof Object.setPrototypeOf === 'function') {
+                  Object.setPrototypeOf(OverriddenDate, RealDate);
+                }
+                OverriddenDate.now = virtualNow;
+                OverriddenDate.parse = RealDate.parse ? RealDate.parse.bind(RealDate) : undefined;
+                OverriddenDate.UTC = RealDate.UTC ? RealDate.UTC.bind(RealDate) : undefined;
+                window.Date = OverriddenDate;
+              } catch (e) {}
+            })();
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+    }
+
     /// Offline bake 虚拟时钟：把动画时间与墙钟解耦。
     ///
     /// 关键：Spine 等用 **rAF 回调参数 timestamp**（不是 performance.now）算 delta。
@@ -3295,6 +3345,7 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         initialCropTiled: Bool? = nil,
         initialLetterboxColorHex: String? = nil,
         initialCropRevision: UInt64? = nil,
+        overrideMinuteOfDay: Int? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
         // 解析目标屏幕索引（与 App 共用稳定顺序，禁止依赖系统枚举）
@@ -3498,6 +3549,9 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
         let ucc = WKUserContentController()
+        if let overrideMinuteOfDay {
+            ucc.addUserScript(Self.makeWallClockOverrideUserScript(minuteOfDay: overrideMinuteOfDay))
+        }
         if !offscreen {
             if renderScalePercent < 100 {
                 ucc.addUserScript(Self.liveRenderScaleScript(percent: renderScalePercent))
@@ -4860,7 +4914,7 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { scheduleStep() }
     }
 
-    private func snapshotWebView(screen: Int, completion: @escaping (NSImage?) -> Void) {
+    func snapshotWebView(screen: Int, completion: @escaping (NSImage?) -> Void) {
         guard let webView = screenStates[screen]?.webView else {
             completion(nil)
             return
@@ -6160,6 +6214,7 @@ private final class WebOfflineBakeRunner {
         let duration: TimeInterval
         let outputURL: URL
         let userPropertiesJSON: String?
+        let overrideMinuteOfDay: Int?
     }
 
     private let options: Options
@@ -6238,7 +6293,8 @@ private final class WebOfflineBakeRunner {
             height: options.height,
             screen: nil,
             offscreen: true,
-            userPropertiesJSON: options.userPropertiesJSON
+            userPropertiesJSON: options.userPropertiesJSON,
+            overrideMinuteOfDay: options.overrideMinuteOfDay
         ) { [weak self] success in
             guard let self else { return }
             guard success else {
@@ -6882,6 +6938,7 @@ private final class DesktopWallpaperManager {
         initialCropTiled: Bool? = nil,
         initialLetterboxColorHex: String? = nil,
         initialCropRevision: UInt64? = nil,
+        overrideMinuteOfDay: Int? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
         let path = resolveSteamWorkshopDirectoryIfNeeded(path)
@@ -7650,6 +7707,223 @@ private final class Daemon: NSObject, NSApplicationDelegate {
 }
 
 
+// MARK: - Web 跨时段视觉差分探针（probe-time）
+
+final class WebTimeProbeRunner {
+    struct Options {
+        let path: String
+        let width: Int
+        let height: Int
+        let samples: [(time: String, minuteOfDay: Int)]
+        let userPropertiesJSON: String?
+        let maeThreshold: Double
+        let forceRender: Bool
+    }
+
+    private let options: Options
+    private let staticSignals: [String]
+    private let completion: (Int32) -> Void
+    private let renderer = WebRendererBridge.shared
+    private var bitmaps: [[UInt8]] = []
+    private var currentIndex = 0
+
+    init(options: Options, staticSignals: [String], completion: @escaping (Int32) -> Void) {
+        self.options = options
+        self.staticSignals = staticSignals
+        self.completion = completion
+    }
+
+    static func scanStaticWallClockSignals(at path: String) -> [String] {
+        let fm = FileManager.default
+        let rootURL: URL
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: path, isDirectory: &isDir) {
+            rootURL = isDir.boolValue ? URL(fileURLWithPath: path) : URL(fileURLWithPath: path).deletingLastPathComponent()
+        } else {
+            return []
+        }
+
+        let patterns: [(label: String, needle: String)] = [
+            ("js:new Date", "new Date"),
+            ("js:Date.now", "Date.now"),
+            ("js:getHours", ".getHours("),
+            ("js:getMinutes", ".getMinutes("),
+            ("js:toLocaleTimeString", "toLocaleTimeString"),
+            ("js:Intl.DateTimeFormat", "DateTimeFormat")
+        ]
+
+        var matched = Set<String>()
+        var budget = 4_000_000
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        while let fileURL = enumerator.nextObject() as? URL {
+            if budget <= 0 || matched.count == patterns.count { break }
+            let ext = fileURL.pathExtension.lowercased()
+            guard ext == "html" || ext == "htm" || ext == "js" || ext == "mjs" else { continue }
+            guard let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = vals.fileSize, size > 0, size <= 1_500_000 else { continue }
+            guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            budget -= data.count
+            for (label, needle) in patterns where !matched.contains(label) {
+                if text.contains(needle) {
+                    matched.insert(label)
+                }
+            }
+        }
+        return Array(matched).sorted()
+    }
+
+    static func emitResult(
+        timeDependent: Bool,
+        staticSignals: [String],
+        samples: [(time: String, minuteOfDay: Int)],
+        clusters: [[Int]],
+        maxPairwiseMAE: Double
+    ) {
+        let sampleDicts: [[String: Any]] = samples.map {
+            ["time": $0.time, "minuteOfDay": $0.minuteOfDay]
+        }
+        let payload: [String: Any] = [
+            "timeDependent": timeDependent,
+            "staticSignals": staticSignals,
+            "samples": sampleDicts,
+            "clusters": clusters,
+            "maxPairwiseMAE": (maxPairwiseMAE * 100.0).rounded() / 100.0
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            print("TIME_PROBE:\(json)")
+            fflush(stdout)
+        }
+    }
+
+    func start() {
+        runNextSample()
+    }
+
+    private func runNextSample() {
+        guard currentIndex < options.samples.count else {
+            finishProbe()
+            return
+        }
+        let sample = options.samples[currentIndex]
+        renderer.loadWallpaper(
+            path: options.path,
+            width: options.width,
+            height: options.height,
+            screen: nil,
+            offscreen: true,
+            userPropertiesJSON: options.userPropertiesJSON,
+            overrideMinuteOfDay: sample.minuteOfDay
+        ) { [weak self] success in
+            guard let self else { return }
+            guard success else {
+                self.renderer.stop(screen: WebRendererBridge.offlineBakeScreen)
+                fputs("[probe-time] Web 壁纸加载失败 (sample=\(sample.time))\n", stderr)
+                self.completion(1)
+                return
+            }
+            // 等待 1.5s 让页面脚本基于虚拟时刻完成首帧渲染与过渡
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.renderer.snapshotWebView(screen: WebRendererBridge.offlineBakeScreen) { [weak self] image in
+                    guard let self else { return }
+                    let pixels = image.flatMap { self.rgbaPixels(from: $0, width: self.options.width, height: self.options.height) }
+                        ?? [UInt8](repeating: 0, count: self.options.width * self.options.height * 4)
+                    self.bitmaps.append(pixels)
+                    self.currentIndex += 1
+                    self.runNextSample()
+                }
+            }
+        }
+    }
+
+    private func finishProbe() {
+        renderer.stop(screen: WebRendererBridge.offlineBakeScreen)
+        let n = bitmaps.count
+        var matrix = Array(repeating: Array(repeating: 0.0, count: n), count: n)
+        var maxMAE = 0.0
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                let mae = Self.rgbMAE255(bitmaps[i], bitmaps[j])
+                matrix[i][j] = mae
+                matrix[j][i] = mae
+                if mae > maxMAE { maxMAE = mae }
+            }
+        }
+        let clusters = Self.clusterByMAE(count: n, matrix: matrix, threshold: options.maeThreshold)
+        let timeDependent = clusters.count > 1
+        Self.emitResult(
+            timeDependent: timeDependent,
+            staticSignals: staticSignals,
+            samples: options.samples,
+            clusters: clusters,
+            maxPairwiseMAE: maxMAE
+        )
+        completion(0)
+    }
+
+    private func rgbaPixels(from image: NSImage, width: Int, height: Int) -> [UInt8]? {
+        guard width > 0, height > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ctx.draw(cgImage, in: rect)
+            return bytes
+        }
+        return nil
+    }
+
+    private static func rgbMAE255(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 255.0 }
+        var sum: UInt64 = 0
+        var count: UInt64 = 0
+        var i = 0
+        while i + 3 < a.count {
+            sum += UInt64(abs(Int(a[i]) - Int(b[i])))
+            sum += UInt64(abs(Int(a[i + 1]) - Int(b[i + 1])))
+            sum += UInt64(abs(Int(a[i + 2]) - Int(b[i + 2])))
+            count += 3
+            i += 4
+        }
+        return count == 0 ? 255.0 : Double(sum) / Double(count)
+    }
+
+    private static func clusterByMAE(count n: Int, matrix: [[Double]], threshold: Double) -> [[Int]] {
+        var clusters: [[Int]] = []
+        for i in 0..<n {
+            var placed = false
+            for cIdx in 0..<clusters.count {
+                if clusters[cIdx].allSatisfy({ matrix[i][$0] <= threshold }) {
+                    clusters[cIdx].append(i)
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                clusters.append([i])
+            }
+        }
+        return clusters
+    }
+}
+
 // MARK: - Main
 @main
 struct WallpaperEngineCLI {
@@ -7679,6 +7953,9 @@ struct WallpaperEngineCLI {
         switch command {
         case "bake":
             runOfflineBake(arguments: Array(remainingArgs.dropFirst()))
+
+        case "probe-time":
+            runTimeProbe(arguments: Array(remainingArgs.dropFirst()))
 
         case "set", "pause", "resume", "stop", "stop-screen", "exit", "capture", "apply-properties":
             if command == "stop" || command == "exit" {
@@ -7869,6 +8146,115 @@ struct WallpaperEngineCLI {
     }
 
     private static var offlineBakeRunner: WebOfflineBakeRunner?
+    private static var timeProbeRunner: WebTimeProbeRunner?
+
+    private static func parseHHMMToMinutes(_ spec: String) -> Int? {
+        let parts = spec.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
+        guard parts.count == 2 || parts.count == 3,
+              let hour = Int(parts[0]),
+              let minute = Int(parts[1]),
+              (0..<24).contains(hour),
+              (0..<60).contains(minute) else {
+            return nil
+        }
+        return hour * 60 + minute
+    }
+
+    private static func formatMinutesHHMM(_ minuteOfDay: Int) -> String {
+        let m = ((minuteOfDay % 1440) + 1440) % 1440
+        return String(format: "%02d:%02d", m / 60, m % 60)
+    }
+
+    private static func runTimeProbe(arguments: [String]) {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print("Usage: wallpaperengine-cli probe-time <path> [--times 03:00,07:00,12:00,18:00] [--size 320x180] [--properties-base64 <b64>] [--mae-threshold 2.0] [--force-render]")
+            exit(0)
+        }
+        guard let options = parseTimeProbeOptions(arguments) else {
+            fputs("Usage: wallpaperengine-cli probe-time <path> [--times 03:00,07:00,12:00,18:00] [--size 320x180] [--properties-base64 <b64>] [--mae-threshold 2.0] [--force-render]\n", stderr)
+            exit(1)
+        }
+
+        let signals = WebTimeProbeRunner.scanStaticWallClockSignals(at: options.path)
+        if !options.forceRender && signals.isEmpty {
+            WebTimeProbeRunner.emitResult(
+                timeDependent: false,
+                staticSignals: [],
+                samples: options.samples,
+                clusters: [],
+                maxPairwiseMAE: 0.0
+            )
+            exit(0)
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        timeProbeRunner = WebTimeProbeRunner(options: options, staticSignals: signals) { exitCode in
+            exit(exitCode)
+        }
+        timeProbeRunner?.start()
+        app.run()
+    }
+
+    private static func parseTimeProbeOptions(_ arguments: [String]) -> WebTimeProbeRunner.Options? {
+        guard let path = arguments.first, !path.hasPrefix("--") else { return nil }
+        var width = 320
+        var height = 180
+        var timesRaw = "03:00,07:00,12:00,18:00"
+        var userPropertiesJSON: String?
+        var maeThreshold = 2.0
+        var forceRender = false
+
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--force-render" {
+                forceRender = true
+                index += 1
+                continue
+            }
+            guard index + 1 < arguments.count else { return nil }
+            let value = arguments[index + 1]
+            switch arg {
+            case "--times":
+                timesRaw = value
+            case "--size":
+                let parts = value.lowercased().split(separator: "x")
+                guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
+                width = max(64, min(1920, w))
+                height = max(64, min(1080, h))
+            case "--properties-base64":
+                guard let data = Data(base64Encoded: value),
+                      let json = String(data: data, encoding: .utf8) else { return nil }
+                userPropertiesJSON = json
+            case "--mae-threshold":
+                guard let parsed = Double(value), parsed.isFinite else { return nil }
+                maeThreshold = max(0.1, min(255.0, parsed))
+            default:
+                fputs("Unknown probe-time option: \(arg)\n", stderr)
+                return nil
+            }
+            index += 2
+        }
+
+        var samples: [(time: String, minuteOfDay: Int)] = []
+        for token in timesRaw.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let minute = parseHHMMToMinutes(trimmed) else { return nil }
+            samples.append((formatMinutesHHMM(minute), minute))
+        }
+        guard samples.count >= 2 else { return nil }
+        return WebTimeProbeRunner.Options(
+            path: path,
+            width: width,
+            height: height,
+            samples: samples,
+            userPropertiesJSON: userPropertiesJSON,
+            maeThreshold: maeThreshold,
+            forceRender: forceRender
+        )
+    }
 
     private static func runOfflineBake(arguments: [String]) {
         guard let options = parseOfflineBakeOptions(arguments) else {
@@ -7904,6 +8290,7 @@ struct WallpaperEngineCLI {
         var duration: TimeInterval?
         var outputPath: String?
         var userPropertiesJSON: String?
+        var overrideMinuteOfDay: Int?
         var index = 1
 
         while index < arguments.count {
@@ -7947,6 +8334,12 @@ struct WallpaperEngineCLI {
                     return nil
                 }
                 userPropertiesJSON = json
+            case "--override-time":
+                guard let minute = parseHHMMToMinutes(value) else {
+                    fputs("Invalid --override-time value: \(value) (expected HH:MM)\n", stderr)
+                    return nil
+                }
+                overrideMinuteOfDay = minute
             default:
                 fputs("Unknown bake option: \(argument)\n", stderr)
                 return nil
@@ -7967,7 +8360,8 @@ struct WallpaperEngineCLI {
             requestedFPS: requestedFPS,
             duration: duration,
             outputURL: URL(fileURLWithPath: outputPath),
-            userPropertiesJSON: userPropertiesJSON
+            userPropertiesJSON: userPropertiesJSON,
+            overrideMinuteOfDay: overrideMinuteOfDay
         )
     }
 
@@ -8027,9 +8421,11 @@ struct WallpaperEngineCLI {
         Commands:
           set <path> [screen_index] [--fps 60...240] [--render-scale 50...100]
                                      Set a live Web wallpaper
-          bake <path> --size WxH --fps auto|N --duration S --out <path>
+          bake <path> --size WxH --fps auto|N --duration S --out <path> [--override-time HH:MM]
                                      Export a Web wallpaper as dense H.264 MP4
                                      (auto profiles active video cadence; precise media seek)
+          probe-time <path> [--times 03:00,07:00,12:00,18:00] [--size 320x180] [--mae-threshold 2.0]
+                                     Probe time-of-day visual differences and cluster time variants
           capture <screen_index>    Capture the current Web wallpaper frame
           pause                       Pause wallpaper
           resume                      Resume wallpaper

@@ -59,17 +59,24 @@ extension Notification.Name {
 
 @discardableResult
 @MainActor
-func regenerateSceneBakePosterAndNotify(itemID: String, videoURL: URL) async -> URL? {
+func regenerateSceneBakePosterAndNotify(
+    itemID: String,
+    videoURL: URL,
+    variantID: String? = nil
+) async -> URL? {
     guard SceneOfflineBakeService.isUsableBakedVideo(at: videoURL) else { return nil }
+
+    let effectiveVariantID = variantID ?? VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: videoURL)
 
     // 重新烘焙时 MP4 路径通常不变（analysisId+分辨率+fps+时长）；必须先清列表帧，
     // 否则 library 优先 list_*.jpg 会一直显示旧画面。
     VideoThumbnailCache.shared.removeListThumbnail(forLocalVideo: videoURL)
 
-    // 并行重生：高清 poster（锁屏/桌面/详情）+ 列表完整画幅小图（我的库网格）
+    // 并行重生：高清 poster（锁屏/桌面/详情；多变体按 variantID 隔离，绝不覆盖兄弟变体）+ 列表完整画幅小图（我的库网格）
     async let posterTask = VideoThumbnailCache.shared.sceneBakePosterJPEGFileURL(
         forLocalVideo: videoURL,
         itemID: itemID,
+        variantID: effectiveVariantID,
         forceRegenerate: true
     )
     async let listTask = VideoThumbnailCache.shared.regenerateListThumbnailJPEGFileURL(forLocalVideo: videoURL)
@@ -88,26 +95,43 @@ func regenerateSceneBakePosterAndNotify(itemID: String, videoURL: URL) async -> 
             processorIdentifier: processor.identifier
         )
     }
-    print("[BakeService] ✅ 已刷新烘焙封面 item=\(itemID) list=\(listURL?.lastPathComponent ?? "nil") poster=\(posterURL?.lastPathComponent ?? "nil")")
+    print("[BakeService] ✅ 已刷新烘焙封面 item=\(itemID) variant=\(effectiveVariantID ?? "default") list=\(listURL?.lastPathComponent ?? "nil") poster=\(posterURL?.lastPathComponent ?? "nil")")
 
-    NotificationCenter.default.post(
-        name: .sceneOfflineBakeThumbnailDidUpdate,
-        object: itemID,
-        userInfo: ["thumbnailURL": displayURL]
-    )
-    return displayURL
+    // 整组重烘在挂载完成后由媒体库发布当前档，避免最后完成的其它时段占用网格。
+    if effectiveVariantID == nil || WallpaperTimeVariantScheduler.shared.batchProgress[itemID] == nil {
+        NotificationCenter.default.post(
+            name: .sceneOfflineBakeThumbnailDidUpdate,
+            object: itemID,
+            userInfo: ["thumbnailURL": displayURL]
+        )
+    }
+    // 仅通知使用列表图。挂到变体的路径供详情、桌面与锁屏使用。
+    return posterURL
 }
 
 /// 确保已有烘焙 MP4 具备高清 poster；命中缓存时不重复解码视频。
 @discardableResult
 @MainActor
-func ensureSceneBakePosterAndNotify(itemID: String, videoURL: URL, notify: Bool = true) async -> URL? {
+func ensureSceneBakePosterAndNotify(
+    itemID: String,
+    videoURL: URL,
+    variantID: String? = nil,
+    notify: Bool = true
+) async -> URL? {
     guard SceneOfflineBakeService.isUsableBakedVideo(at: videoURL) else { return nil }
-    if let hit = VideoThumbnailCache.shared.cachedSceneBakePosterFileURLIfExists(itemID: itemID, forLocalVideo: videoURL) {
+    let effectiveVariantID = variantID ?? VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: videoURL)
+    if let hit = VideoThumbnailCache.shared.cachedSceneBakePosterFileURLIfExists(
+        itemID: itemID,
+        forLocalVideo: videoURL,
+        variantID: effectiveVariantID
+    ) {
         return hit // 真正的幂等命中：不抽帧、不清 Kingfisher、不重复广播封面更新。
     }
     guard let posterURL = await VideoThumbnailCache.shared.sceneBakePosterJPEGFileURL(
-        forLocalVideo: videoURL, itemID: itemID) else { return nil }
+        forLocalVideo: videoURL,
+        itemID: itemID,
+        variantID: effectiveVariantID
+    ) else { return nil }
 
     let processor = DownsamplingImageProcessor(size: CGSize(width: 512, height: 512))
     try? await ImageCache.default.removeImage(forKey: posterURL.cacheKey)
@@ -150,6 +174,7 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
     let isCompanion: Bool?
     let outputSize: OfflineBakePixelSize?
     let forceRebake: Bool?
+    let timeVariant: TimeBakeVariantSpec?
     let addedAt: Date
 
     static func scene(
@@ -164,7 +189,8 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
         progressItemID: String?,
         isCompanion: Bool = false,
         outputSize: OfflineBakePixelSize? = nil,
-        forceRebake: Bool = false
+        forceRebake: Bool = false,
+        timeVariant: TimeBakeVariantSpec? = nil
     ) -> PersistentOfflineBakeJob {
         let normalizedRoot = contentRoot.standardizedFileURL.path
         let key = [
@@ -175,7 +201,9 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
             renderer.rawValue,
             String(fps),
             String(format: "%.3f", durationSeconds),
-        ].joined(separator: "|") + (outputSize.map { "|\($0.width)x\($0.height)" } ?? "")
+        ].joined(separator: "|")
+            + (outputSize.map { "|\($0.width)x\($0.height)" } ?? "")
+            + (timeVariant.map { "|v:\($0.sanitizedFileToken)" } ?? "")
         return PersistentOfflineBakeJob(
             id: id,
             key: key,
@@ -193,6 +221,7 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
             isCompanion: isCompanion,
             outputSize: outputSize,
             forceRebake: forceRebake,
+            timeVariant: timeVariant,
             addedAt: .now
         )
     }
@@ -205,11 +234,13 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
         durationSeconds: Double,
         fps: Int32,
         outputSize: OfflineBakePixelSize? = nil,
-        forceRebake: Bool = false
+        forceRebake: Bool = false,
+        timeVariant: TimeBakeVariantSpec? = nil
     ) -> PersistentOfflineBakeJob {
         PersistentOfflineBakeJob(
             id: id,
-            key: "\(Kind.web.rawValue)|\(outputURL.standardizedFileURL.path)",
+            key: "\(Kind.web.rawValue)|\(outputURL.standardizedFileURL.path)"
+                + (timeVariant.map { "|v:\($0.sanitizedFileToken)" } ?? ""),
             kind: .web,
             itemID: record.item.id,
             recordID: record.id,
@@ -224,6 +255,7 @@ struct PersistentOfflineBakeJob: Codable, Hashable, Sendable, Identifiable {
             isCompanion: nil,
             outputSize: outputSize,
             forceRebake: forceRebake,
+            timeVariant: timeVariant,
             addedAt: .now
         )
     }
@@ -627,6 +659,10 @@ private final class SceneBakeProcessController {
         return max(base, min(ceiling, pixels * 1024))
     }
 
+    enum TerminationCause: Equatable {
+        case memoryLimitExceeded(footprintMB: UInt64, limitMB: UInt64)
+    }
+
     private var process: Process?
     private var processID: pid_t?
     private var isCompanionProcess = false
@@ -634,6 +670,7 @@ private final class SceneBakeProcessController {
     private var terminationSerial: UInt64 = 0
     private var footprintLimitBytes: UInt64 = 1_500_000_000
     private var didWarnNearLimit = false
+    private var terminationCausesByPID: [pid_t: TerminationCause] = [:]
 
     func attach(process: Process, isCompanion: Bool, footprintLimitBytes: UInt64 = 1_500_000_000) {
         if self.process != nil {
@@ -646,8 +683,16 @@ private final class SceneBakeProcessController {
         isCompanionProcess = isCompanion
         self.footprintLimitBytes = max(footprintLimitBytes, 1_500_000_000)
         didWarnNearLimit = false
+        if terminationCausesByPID.count > 16 {
+            terminationCausesByPID.removeAll()
+        }
+        terminationCausesByPID.removeValue(forKey: process.processIdentifier)
         print("[ScenePosterDiag] attach: bake 进程已挂接 pid=\(processID ?? -1) isCompanion=\(isCompanion) 内存阈值=\(self.footprintLimitBytes / 1_048_576)MB")
         startMemoryWatchdog(process: process)
+    }
+
+    func consumeTerminationCause(pid: pid_t) -> TerminationCause? {
+        terminationCausesByPID.removeValue(forKey: pid)
     }
 
     func finish(pid: pid_t) {
@@ -734,6 +779,10 @@ private final class SceneBakeProcessController {
                 }
                 if info.ri_phys_footprint > self.footprintLimitBytes {
                     print("[SceneOfflineBake] bake 进程内存超限 \(footprintMB)MB > \(limitMB)MB，强制终止（pid=\(pid)）")
+                    self.terminationCausesByPID[pid] = .memoryLimitExceeded(
+                        footprintMB: footprintMB,
+                        limitMB: limitMB
+                    )
                     self.stop(pid: pid)
                     return
                 }
@@ -827,10 +876,20 @@ enum SceneOfflineBakeService {
     }
 
     /// 交接同步直接复用当前工程的已有视频，不经临时抽帧或重新烘焙。
+    /// 多时段壁纸启用时仅复用**当前时段**对应的 MP4（并带独立变体 videoID），
+    /// 绝不在白天借用夜晚 MP4 覆盖当前时段的过渡静帧。
     @MainActor
     static func existingBakedSource(for contentRoot: URL) -> (videoURL: URL, videoID: String)? {
-        guard let record = downloadedRecord(forResolvedContentRoot: contentRoot),
-              let artifact = usableCurrentArtifact(from: record) else { return nil }
+        guard let record = downloadedRecord(forResolvedContentRoot: contentRoot) else { return nil }
+        if let bundle = record.timeBakeBundle, bundle.isEnabledAndActive {
+            guard let target = bundle.targetVariant(at: .now),
+                  let artifact = target.artifact,
+                  isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) else {
+                return nil
+            }
+            return (URL(fileURLWithPath: artifact.videoPath), "\(record.item.id)_\(target.id)")
+        }
+        guard let artifact = usableCurrentArtifact(from: record) else { return nil }
         return (URL(fileURLWithPath: artifact.videoPath), record.item.id)
     }
 
@@ -844,8 +903,11 @@ enum SceneOfflineBakeService {
                                expectedPropertiesDigest: String? = nil) -> SceneBakeArtifact? {
         _ = expectedContentDigest
         _ = expectedPropertiesDigest
-        guard let record,
-              let artifact = record.sceneBakeArtifact,
+        guard let record else { return nil }
+        if let resolved = record.resolvedActiveBakeArtifact(at: .now) {
+            return resolved
+        }
+        guard let artifact = record.sceneBakeArtifact,
               isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) else {
             return nil
         }
@@ -919,8 +981,52 @@ enum SceneOfflineBakeService {
         let itemID = record?.item.id
         let posterCacheID = itemID ?? stableOrphanCacheItemID(contentRootPath: contentRoot.path)
 
-        // 1. 已有烘焙产物：直接用它的 poster。
-        if let itemID, let artifact = usableCurrentArtifact(from: record) {
+        let activeTimeVariant = (record?.timeBakeBundle?.isEnabledAndActive == true)
+            ? record?.timeBakeBundle?.targetVariant(at: .now)
+            : nil
+
+        // 1. 已有烘焙产物或当前时段独立抽帧：严格按当前时段取值，不跨时段借用其它时段的 MP4/封面。
+        if let activeTimeVariant {
+            if let itemID, let posterURL = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: itemID, variant: activeTimeVariant) {
+                if let applied = await applyPreparedDesktopPoster(
+                    posterURL,
+                    targets: targets,
+                    reason: "\(reason), timeVariant poster (\(activeTimeVariant.id))"
+                ) {
+                    AppLogger.error(.wallpaper, "前置静态底图已就绪（当前时段封面）", metadata: [
+                        "reason": reason,
+                        "variant": activeTimeVariant.id,
+                        "poster": posterURL.lastPathComponent,
+                        "elapsedMS": String(Int(Date().timeIntervalSince(startedAt) * 1000))
+                    ])
+                    return applied
+                }
+            }
+            if let itemID,
+               let variantArt = activeTimeVariant.artifact,
+               isUsableBakedVideo(at: URL(fileURLWithPath: variantArt.videoPath)) {
+                let bakedVideoURL = URL(fileURLWithPath: variantArt.videoPath)
+                if let poster = await ensureSceneBakePosterAndNotify(
+                    itemID: itemID,
+                    videoURL: bakedVideoURL,
+                    variantID: activeTimeVariant.id
+                ) {
+                    if let applied = await applyPreparedDesktopPoster(
+                        poster,
+                        targets: targets,
+                        reason: "\(reason), baked timeVariant artifact (\(activeTimeVariant.id))"
+                    ) {
+                        AppLogger.error(.wallpaper, "前置静态底图已就绪（当前时段烘焙产物）", metadata: [
+                            "reason": reason,
+                            "variant": activeTimeVariant.id,
+                            "poster": poster.lastPathComponent,
+                            "elapsedMS": String(Int(Date().timeIntervalSince(startedAt) * 1000))
+                        ])
+                        return applied
+                    }
+                }
+            }
+        } else if let itemID, let artifact = usableCurrentArtifact(from: record) {
             let bakedVideoURL = URL(fileURLWithPath: artifact.videoPath)
             if let poster = await ensureSceneBakePosterAndNotify(itemID: itemID, videoURL: bakedVideoURL) {
                 if let applied = await applyPreparedDesktopPoster(
@@ -965,9 +1071,10 @@ enum SceneOfflineBakeService {
         }
 
         let posterProperties = effectiveSceneProperties(contentRoot: contentRoot)
+        let timeVariantSuffix = activeTimeVariant.map { "-tv-\($0.spec.sanitizedFileToken)" } ?? ""
         let groupedTargets = Dictionary(grouping: targets, by: \.size)
         let variantKeys = Dictionary(uniqueKeysWithValues: groupedTargets.keys.map { size in
-            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties))
+            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties) + timeVariantSuffix)
         })
         let orderedSizes = groupedTargets.keys.sorted {
             if $0.width != $1.width { return $0.width < $1.width }
@@ -1022,11 +1129,20 @@ enum SceneOfflineBakeService {
                     variantKey: variantKey,
                     size: size,
                     userProperties: userProperties,
+                    timeVariant: activeTimeVariant?.spec,
                     reason: reason,
                     generation: generation
                 ) else {
                     print("[ScenePosterDiag] 前置底图抽帧失败 size=\(size.width)x\(size.height)")
                     continue
+                }
+                if let itemID, let activeTimeVariant {
+                    MediaLibraryService.shared.attachTimeBakeVariant(
+                        itemID: itemID,
+                        variantID: activeTimeVariant.id,
+                        artifact: nil,
+                        posterPath: posterURL.path
+                    )
                 }
                 if let applied = await applyPreparedDesktopPoster(
                     posterURL,
@@ -1131,13 +1247,18 @@ enum SceneOfflineBakeService {
         let record = downloadedRecord(forResolvedContentRoot: contentRoot)
         let cache = VideoThumbnailCache.shared
         let itemID = record?.item.id ?? stableOrphanCacheItemID(contentRootPath: contentRoot.path)
+        let activeTimeVariant = (record?.timeBakeBundle?.isEnabledAndActive == true)
+            ? record?.timeBakeBundle?.targetVariant(at: .now)
+            : nil
         func spec(for t: TransitionPosterTarget) -> SceneTransitionPosterSpec {
             SceneTransitionPosterSpec(
                 itemID: itemID,
                 pixelWidth: t.pixelSize.width,
                 pixelHeight: t.pixelSize.height,
                 backingScale: t.backingScale,
-                cropSignature: t.cropSignature
+                cropSignature: t.cropSignature,
+                timeVariantID: activeTimeVariant?.id,
+                timeVariantSourceVersion: activeTimeVariant?.transitionSourceVersion
             )
         }
 
@@ -1174,7 +1295,34 @@ enum SceneOfflineBakeService {
             return outcomes
         }
 
-        let fullFramePosters = cache.reusableSceneHDPosters(itemID: itemID)
+        var fullFramePosters: [URL] = []
+        if let activeTimeVariant {
+            if let poster = cache.timeVariantHDPoster(itemID: itemID, variant: activeTimeVariant) {
+                fullFramePosters.append(poster)
+            }
+            if activeTimeVariant.artifact == nil, let existingEligibility = record?.sceneBakeEligibility,
+               SceneBakeEligibilityAnalyzer.isSameContentRoot(existingEligibility.contentRootPath, contentRoot.path),
+               existingEligibility.analysisId == SceneBakeEligibilityAnalyzer.stableAnalysisId(for: contentRoot) {
+                let timeSuffix = "-tv-\(activeTimeVariant.spec.sanitizedFileToken)"
+                for key in missing {
+                    let size = groups[key]!.target.pixelSize
+                    let rtKey = realtimePosterVariantKey(
+                        eligibility: existingEligibility,
+                        size: size,
+                        userProperties: effectiveProperties
+                    ) + timeSuffix
+                    if let rtPoster = cache.cachedSceneRealtimePosterFileURLIfExists(itemID: itemID, variantKey: rtKey),
+                       !fullFramePosters.contains(rtPoster) {
+                        fullFramePosters.append(rtPoster)
+                    }
+                }
+            }
+        }
+        for candidate in cache.reusableSceneHDPosters(itemID: itemID, timeVariantID: activeTimeVariant?.id) {
+            if !fullFramePosters.contains(candidate) {
+                fullFramePosters.append(candidate)
+            }
+        }
         missing = missing.filter { key in
             let group = groups[key]!
             for source in fullFramePosters {
@@ -1194,26 +1342,44 @@ enum SceneOfflineBakeService {
         }
 
         // 已有有效 MP4 时直接抽一次完整帧，再按目标几何适配。
+        // 多时段壁纸启用时，只允许复用**当前时段**对应的 MP4；若当前时段尚未烘焙 MP4，
+        // 绝不借用夜晚/黄昏等其它时段的视频，而是走下方 1 秒 --override-time 实时抽帧。
         if let artifact = usableArtifact(from: record) {
             let bakedURL = URL(fileURLWithPath: artifact.videoPath)
-            if let poster = await cache.sceneBakePosterJPEGFileURL(forLocalVideo: bakedURL, itemID: itemID) {
-                for key in missing {
-                    let group = groups[key]!
-                    guard isCurrent(), !Task.isCancelled else { break }
-                    if let adapted = cache.adoptSceneTransitionPoster(
-                        fromExistingPoster: poster, spec: group.spec
-                    ) {
-                        for id in group.screenIDs { outcomes[id] = .cacheHit(adapted) }
+            let inferredVariantID = VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: bakedURL)
+            let artifactMatchesCurrentTimeSlot: Bool = {
+                guard let activeTimeVariant else { return true }
+                if let exact = activeTimeVariant.artifact,
+                   URL(fileURLWithPath: exact.videoPath).standardizedFileURL == bakedURL.standardizedFileURL {
+                    return true
+                }
+                return inferredVariantID == activeTimeVariant.id
+            }()
+            if artifactMatchesCurrentTimeSlot {
+                let effectiveVariantID = activeTimeVariant?.id ?? inferredVariantID
+                if let poster = await cache.sceneBakePosterJPEGFileURL(
+                    forLocalVideo: bakedURL,
+                    itemID: itemID,
+                    variantID: effectiveVariantID
+                ) {
+                    for key in missing {
+                        let group = groups[key]!
+                        guard isCurrent(), !Task.isCancelled else { break }
+                        if let adapted = cache.adoptSceneTransitionPoster(
+                            fromExistingPoster: poster, spec: group.spec
+                        ) {
+                            for id in group.screenIDs { outcomes[id] = .cacheHit(adapted) }
+                        }
                     }
                 }
-            }
-            for key in missing where groups[key]!.screenIDs.contains(where: { outcomes[$0] == nil }) {
-                for id in groups[key]!.screenIDs {
-                    outcomes[id] = isCurrent() ? .failed(LocalizationService.shared.t("已有烘焙视频无法安全适配当前画布/crop，已保留原壁纸")) : .cancelled
+                for key in missing where groups[key]!.screenIDs.contains(where: { outcomes[$0] == nil }) {
+                    for id in groups[key]!.screenIDs {
+                        outcomes[id] = isCurrent() ? .failed(LocalizationService.shared.t("已有烘焙视频无法安全适配当前画布/crop，已保留原壁纸")) : .cancelled
+                    }
                 }
+                logTransitionPosterTiming(reason: reason, startedAt: startedAt, outcomes: outcomes)
+                return outcomes
             }
-            logTransitionPosterTiming(reason: reason, startedAt: startedAt, outcomes: outcomes)
-            return outcomes
         }
 
         // 2. 确实没有有效 HD/MP4 才允许 1 秒烘焙；此时再探测渲染器与分析资格。
@@ -1266,8 +1432,20 @@ enum SceneOfflineBakeService {
                 spec: group.spec,
                 target: group.target,
                 userProperties: effectiveProperties,
+                timeVariant: activeTimeVariant?.spec,
                 reason: reason
             )
+            if let activeTimeVariant,
+               let recordItemID = record?.item.id,
+               group.target.cropArguments.isEmpty,
+               let generatedPoster = outcome.imageURL {
+                MediaLibraryService.shared.attachTimeBakeVariant(
+                    itemID: recordItemID,
+                    variantID: activeTimeVariant.id,
+                    artifact: nil,
+                    posterPath: generatedPoster.path
+                )
+            }
             AppLogger.error(.wallpaper, "[SceneHandoff] 过渡图生成", metadata: [
                 "reason": reason,
                 "size": "\(group.spec.pixelWidth)x\(group.spec.pixelHeight)",
@@ -1289,6 +1467,7 @@ enum SceneOfflineBakeService {
         spec: SceneTransitionPosterSpec,
         target: TransitionPosterTarget,
         userProperties: String?,
+        timeVariant: TimeBakeVariantSpec? = nil,
         reason: String
     ) async -> SceneTransitionPosterOutcome {
         let directory = FileManager.default.temporaryDirectory
@@ -1319,6 +1498,7 @@ enum SceneOfflineBakeService {
                 progress: nil,
                 isCompanion: false,
                 companionGeneration: nil,
+                timeVariant: timeVariant,
                 extraArguments: target.cropArguments
             )
         } catch is CancellationError {
@@ -1492,7 +1672,20 @@ enum SceneOfflineBakeService {
                     return
                 }
 
-                if let artifact = usableCurrentArtifact(from: record) {
+                let activeTimeVariant = (record?.timeBakeBundle?.isEnabledAndActive == true)
+                    ? record?.timeBakeBundle?.targetVariant(at: .now)
+                    : nil
+                let matchedArtifact: SceneBakeArtifact? = {
+                    if let activeTimeVariant {
+                        if let exact = activeTimeVariant.artifact,
+                           isUsableBakedVideo(at: URL(fileURLWithPath: exact.videoPath)) {
+                            return exact
+                        }
+                        return nil
+                    }
+                    return usableCurrentArtifact(from: record)
+                }()
+                if let artifact = matchedArtifact {
                     guard generation == companionBakeGeneration else { return }
                     if !desktopSourceAlreadyCommitted {
                         await syncRealtimeBakeToLockScreen(
@@ -1721,9 +1914,13 @@ enum SceneOfflineBakeService {
         }
 
         let posterProperties = effectiveSceneProperties(contentRoot: contentRoot)
+        let activeTimeVariant = (record?.timeBakeBundle?.isEnabledAndActive == true)
+            ? record?.timeBakeBundle?.targetVariant(at: .now)
+            : nil
+        let timeVariantSuffix = activeTimeVariant.map { "-tv-\($0.spec.sanitizedFileToken)" } ?? ""
         let groupedTargets = Dictionary(grouping: targets, by: \.size)
         let variantKeys = Dictionary(uniqueKeysWithValues: groupedTargets.keys.map { size in
-            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties))
+            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties) + timeVariantSuffix)
         })
         let orderedSizes = groupedTargets.keys.sorted {
             if $0.width != $1.width { return $0.width < $1.width }
@@ -1806,6 +2003,7 @@ enum SceneOfflineBakeService {
                     variantKey: variantKey,
                     size: size,
                     userProperties: userProperties,
+                    timeVariant: activeTimeVariant?.spec,
                     reason: reason,
                     generation: generation
                 ) else {
@@ -1842,6 +2040,14 @@ enum SceneOfflineBakeService {
         if let itemID,
            let primarySize,
            let primaryPoster = postersBySize[primarySize] {
+            if let activeTimeVariant {
+                MediaLibraryService.shared.attachTimeBakeVariant(
+                    itemID: itemID,
+                    variantID: activeTimeVariant.id,
+                    artifact: nil,
+                    posterPath: primaryPoster.path
+                )
+            }
             // 同路径覆盖写入后必须清 Kingfisher 缓存，否则详情页/列表继续命中旧帧。
             let processor = DownsamplingImageProcessor(size: CGSize(width: 512, height: 512))
             try? await ImageCache.default.removeImage(forKey: primaryPoster.cacheKey)
@@ -1873,16 +2079,20 @@ enum SceneOfflineBakeService {
         variantKey: String,
         size: WallpaperPosterPixelSize,
         userProperties: String?,
+        timeVariant: TimeBakeVariantSpec? = nil,
         reason: String,
-        generation: UInt
+        generation: UInt?
     ) async -> URL? {
-        guard generation == companionBakeGeneration else {
-            print("[ScenePosterDiag] 中止(stale): 临时烘焙启动前被新应用取代 size=\(size.width)x\(size.height)")
-            return nil
+        if let generation {
+            guard generation == companionBakeGeneration else {
+                print("[ScenePosterDiag] 中止(stale): 临时烘焙启动前被新应用取代 size=\(size.width)x\(size.height)")
+                return nil
+            }
         }
         print(
             "[ScenePosterDiag] 开始临时烘焙 1s: posterCacheID=\(posterCacheID) size=\(size.width)x\(size.height) "
-                + "contentRoot=\(contentRoot.lastPathComponent) generation=\(generation)"
+                + "contentRoot=\(contentRoot.lastPathComponent) generation=\(generation.map(String.init) ?? "none")"
+                + (timeVariant.map { " timeVariant=\($0.variantID)@\($0.overrideTimeHHMM)" } ?? "")
         )
         let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("WaifuX", isDirectory: true)
@@ -1918,8 +2128,9 @@ enum SceneOfflineBakeService {
                 durationSeconds: 1,
                 userProperties: userProperties,
                 progress: nil,
-                isCompanion: true,
-                companionGeneration: generation
+                isCompanion: generation != nil,
+                companionGeneration: generation,
+                timeVariant: timeVariant
             )
         } catch {
             print(
@@ -1929,9 +2140,11 @@ enum SceneOfflineBakeService {
             return nil
         }
 
-        guard generation == companionBakeGeneration else {
-            print("[ScenePosterDiag] 中止(stale): 临时烘焙 1s 完成但被新应用取代，不抽帧 size=\(size.width)x\(size.height)")
-            return nil
+        if let generation {
+            guard generation == companionBakeGeneration else {
+                print("[ScenePosterDiag] 中止(stale): 临时烘焙 1s 完成但被新应用取代，不抽帧 size=\(size.width)x\(size.height)")
+                return nil
+            }
         }
         let videoURL = URL(fileURLWithPath: artifact.videoPath)
         guard isUsableBakedVideo(at: videoURL),
@@ -1960,6 +2173,24 @@ enum SceneOfflineBakeService {
         let reasons: [String]
         /// 静态时渲染器输出的整屏 PNG（临时文件）。**调用方负责用完后删除。**
         let frameURL: URL?
+        /// `--clean` 之后可见对象是否读取了 `engine.timeOfDay` 或 `g_Daytime`。
+        let usesTimeOfDay: Bool
+        /// `--clean` 之后可见对象是否读取了墙钟 `Date` 或 AM/PM 精灵帧。
+        let usesWallClock: Bool
+
+        init(
+            isStatic: Bool,
+            reasons: [String],
+            frameURL: URL?,
+            usesTimeOfDay: Bool = false,
+            usesWallClock: Bool = false
+        ) {
+            self.isStatic = isStatic
+            self.reasons = reasons
+            self.frameURL = frameURL
+            self.usesTimeOfDay = usesTimeOfDay
+            self.usesWallClock = usesWallClock
+        }
     }
 
     /// 静态检测使用的渲染尺寸：主屏像素尺寸（影响单帧输出分辨率与检测开销）。
@@ -1977,6 +2208,7 @@ enum SceneOfflineBakeService {
         contentRoot: URL,
         size: WallpaperPosterPixelSize,
         userProperties: String?,
+        overrideTimeHHMM: String? = nil,
         reason: String
     ) async -> SceneStaticDetectionResult {
         guard let wgpuBinary = WallpaperEngineXBridge.resolvedCLIExecutableURL() else {
@@ -2003,6 +2235,9 @@ enum SceneOfflineBakeService {
         if let userProperties, !userProperties.isEmpty {
             args += ["--user-properties", userProperties]
         }
+        if let overrideTimeHHMM, !overrideTimeHHMM.isEmpty {
+            args += ["--override-time", overrideTimeHHMM]
+        }
 
         // 检测与烘焙共用 GPU 串行队列，避免与 in-flight bake 并发抢 GPU
         let queueJobID = UUID()
@@ -2015,6 +2250,237 @@ enum SceneOfflineBakeService {
         )
         await OfflineBakeSerialQueue.shared.leave(jobID: queueJobID)
         return result
+    }
+
+    /// 调用 `wallpaper-wgpu probe-time` 对 Scene 壁纸执行跨时段视觉差分探测（自动聚类 1/2/3/4 变体）。
+    static func probeTimeVariants(
+        contentRoot: URL,
+        userProperties: String? = nil,
+        times: [String] = ["03:00", "07:00", "12:00", "18:00"],
+        reason: String
+    ) async -> TimeBakeProbeReport? {
+        guard let wgpuBinary = WallpaperEngineXBridge.resolvedCLIExecutableURL() else {
+            print("[SceneTimeProbe] 跳过 (\(reason)): 未找到 wallpaper-wgpu")
+            return nil
+        }
+        let effectiveProps: String?
+        if let userProperties {
+            effectiveProps = userProperties
+        } else {
+            effectiveProps = await MainActor.run {
+                SceneConfigOverrideService.mergedPropertiesJSON(
+                    userPropertiesJSON: SceneWallpaperPropertiesService.propertiesOverrideJSON(
+                        for: contentRoot.path
+                    ),
+                    for: contentRoot.path
+                )
+            }
+        }
+
+        var args = [
+            "probe-time",
+            contentRoot.path,
+            "--times", times.joined(separator: ","),
+            "--size", "320x180",
+            "--clean",
+            "--mae-threshold", "2.0"
+        ]
+        if let assets = await WallpaperEngineEmbeddedAssets.awaitAssetsReady(), !assets.isEmpty {
+            args += ["--assets", assets]
+        }
+        if let effectiveProps, !effectiveProps.isEmpty {
+            args += ["--user-properties", effectiveProps]
+        }
+
+        let queueJobID = UUID()
+        await OfflineBakeSerialQueue.shared.waitForTurn(jobID: queueJobID)
+        let report = await runProbeTimeProcess(wgpuBinary: wgpuBinary, args: args, reason: reason)
+        await OfflineBakeSerialQueue.shared.leave(jobID: queueJobID)
+        return report
+    }
+
+    /// 解析渲染器 `probe-time` 输出的 `TIME_PROBE:{...}` 行（Scene 与 Web 共用）。
+    static func parseTimeProbeStdout(_ text: String) -> TimeBakeProbeReport? {
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("TIME_PROBE:") else { continue }
+            let jsonStr = String(trimmed.dropFirst("TIME_PROBE:".count))
+            guard let data = jsonStr.data(using: .utf8),
+                  let report = try? JSONDecoder().decode(TimeBakeProbeReport.self, from: data) else {
+                continue
+            }
+            return report
+        }
+        return nil
+    }
+
+    private static func runProbeTimeProcess(
+        wgpuBinary: URL,
+        args: [String],
+        reason: String
+    ) async -> TimeBakeProbeReport? {
+        final class BufferBox: @unchecked Sendable { var data = Data() }
+        let stdoutBox = BufferBox()
+        let stderrBox = BufferBox()
+        let process = Process()
+        process.executableURL = wgpuBinary
+        process.currentDirectoryURL = wgpuBinary.deletingLastPathComponent()
+        process.arguments = args
+        var env = rendererLaunchEnvironment(for: wgpuBinary)
+        env["RUST_LOG"] = env["RUST_LOG"] ?? "warn"
+        process.environment = env
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            stdoutBox.data.append(handle.availableData)
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            stderrBox.data.append(handle.availableData)
+        }
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            print("[SceneTimeProbe] 启动失败 (\(reason)): \(error.localizedDescription)")
+            return nil
+        }
+        let pid = process.processIdentifier
+        await MainActor.run {
+            SceneBakeProcessController.shared.attach(
+                process: process,
+                isCompanion: true,
+                footprintLimitBytes: SceneBakeProcessController.footprintLimitBytes(width: 1280, height: 720)
+            )
+        }
+        let deadline = Date().addingTimeInterval(120)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if process.isRunning {
+            process.terminate()
+        }
+        while process.isRunning {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await MainActor.run { SceneBakeProcessController.shared.finish(pid: pid) }
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+
+        guard process.terminationStatus == 0,
+              let text = String(data: stdoutBox.data, encoding: .utf8) else {
+            let tail = String(data: stderrBox.data.suffix(300), encoding: .utf8) ?? ""
+            print("[SceneTimeProbe] 探测失败 exit=\(process.terminationStatus) (\(reason)) stderr=\(tail)")
+            return nil
+        }
+        return parseTimeProbeStdout(text)
+    }
+
+    /// 为纯静态但随时间切图的 Scene 壁纸生成某个独立变体的抽帧 JPEG（绝不覆盖其它变体封面）。
+    @MainActor
+    static func generateStaticTimeVariantPoster(
+        contentRoot: URL,
+        eligibility: SceneBakeEligibilitySnapshot,
+        itemID: String,
+        variant: TimeBakeVariantSpec,
+        reason: String,
+        outputSize: OfflineBakePixelSize? = nil
+    ) async -> URL? {
+        let size = outputSize.map { WallpaperPosterPixelSize(width: $0.width, height: $0.height) } ?? preferredStaticDetectionSize()
+        let userProperties = SceneConfigOverrideService.mergedPropertiesJSON(
+            userPropertiesJSON: SceneWallpaperPropertiesService.propertiesOverrideJSON(
+                for: contentRoot.path
+            ),
+            for: contentRoot.path
+        )
+        let detection = await runStaticDetection(
+            contentRoot: contentRoot,
+            size: size,
+            userProperties: userProperties,
+            overrideTimeHHMM: variant.overrideTimeHHMM,
+            reason: "\(reason):variant-\(variant.variantID)"
+        )
+        guard let frameURL = detection.frameURL else { return nil }
+        defer { try? FileManager.default.removeItem(at: frameURL) }
+
+        let variantKey = "\(realtimePosterVariantKey(eligibility: eligibility, size: size))-tv-\(variant.sanitizedFileToken)"
+        let posterURL = await VideoThumbnailCache.shared.sceneRealtimePosterJPEGFileURL(
+            forImageFile: frameURL,
+            itemID: itemID,
+            variantKey: variantKey,
+            targetWidth: size.width,
+            targetHeight: size.height,
+            forceRegenerate: true
+        )
+        if let posterURL {
+            MediaLibraryService.shared.attachTimeBakeVariant(
+                itemID: itemID,
+                variantID: variant.variantID,
+                artifact: nil,
+                posterPath: posterURL.path,
+                posterSampleMinute: variant.sampleMinuteOfDay
+            )
+        }
+        return posterURL
+    }
+
+    /// 为关闭自动烘焙的动态 Scene 壁纸按指定时间变体做 1s 临时抽帧（只留高清 JPEG，删临时 MP4），
+    /// 供锁屏、详情页封面和媒体库在无完整烘焙 MP4 时也能随昼夜自适应切换。
+    @MainActor
+    static func generateRealtimeTimeVariantPoster(
+        contentRoot: URL,
+        eligibility: SceneBakeEligibilitySnapshot,
+        itemID: String,
+        variant: TimeBakeVariantSpec,
+        reason: String,
+        forceRegenerate: Bool = false
+    ) async -> URL? {
+        let size = realtimePosterTargets(for: nil).first?.size ?? preferredStaticDetectionSize()
+        let userProperties = effectiveSceneProperties(contentRoot: contentRoot)
+        let variantKey = "\(realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: userProperties))-tv-\(variant.sanitizedFileToken)"
+
+        if !forceRegenerate,
+           let cached = VideoThumbnailCache.shared.cachedSceneRealtimePosterFileURLIfExists(
+               itemID: itemID,
+               variantKey: variantKey
+           ) {
+            MediaLibraryService.shared.attachTimeBakeVariant(
+                itemID: itemID,
+                variantID: variant.variantID,
+                artifact: nil,
+                posterPath: cached.path
+            )
+            return cached
+        }
+
+        guard SystemMemoryPressure.hasRoomForSceneOfflineBake() else { return nil }
+        let queueJobID = UUID()
+        await OfflineBakeSerialQueue.shared.waitForTurn(jobID: queueJobID)
+        let posterURL = await bakeTransientRealtimePoster(
+            contentRoot: contentRoot,
+            eligibility: eligibility,
+            posterCacheID: itemID,
+            variantKey: variantKey,
+            size: size,
+            userProperties: userProperties,
+            timeVariant: variant,
+            reason: "\(reason):variant-\(variant.variantID)",
+            generation: nil
+        )
+        await OfflineBakeSerialQueue.shared.leave(jobID: queueJobID)
+
+        if let posterURL {
+            MediaLibraryService.shared.attachTimeBakeVariant(
+                itemID: itemID,
+                variantID: variant.variantID,
+                artifact: nil,
+                posterPath: posterURL.path
+            )
+        }
+        return posterURL
     }
 
     /// 静态检测判定 + 结果回写 + 抽帧封面的组合入口（详情页等非伴生上下文使用）。
@@ -2095,9 +2561,13 @@ enum SceneOfflineBakeService {
         )
 
         let posterProperties = effectiveSceneProperties(contentRoot: contentRoot)
+        let activeTimeVariant = (record?.timeBakeBundle?.isEnabledAndActive == true)
+            ? record?.timeBakeBundle?.targetVariant(at: .now)
+            : nil
+        let timeVariantSuffix = activeTimeVariant.map { "-tv-\($0.spec.sanitizedFileToken)" } ?? ""
         let groupedTargets = Dictionary(grouping: targets, by: \.size)
         let variantKeys = Dictionary(uniqueKeysWithValues: groupedTargets.keys.map { size in
-            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties))
+            (size, realtimePosterVariantKey(eligibility: eligibility, size: size, userProperties: posterProperties) + timeVariantSuffix)
         })
         let orderedSizes = groupedTargets.keys.sorted {
             if $0.width != $1.width { return $0.width < $1.width }
@@ -2215,6 +2685,7 @@ enum SceneOfflineBakeService {
             itemID: itemID,
             postersBySize: postersBySize,
             primarySize: primarySize,
+            activeTimeVariant: activeTimeVariant,
             reason: reason,
             generation: generation
         )
@@ -2226,6 +2697,7 @@ enum SceneOfflineBakeService {
         itemID: String?,
         postersBySize: [WallpaperPosterPixelSize: URL],
         primarySize: WallpaperPosterPixelSize?,
+        activeTimeVariant: TimeBakeVariant? = nil,
         reason: String,
         generation: UInt?
     ) {
@@ -2236,6 +2708,14 @@ enum SceneOfflineBakeService {
         if let itemID,
            let primarySize,
            let primaryPoster = postersBySize[primarySize] {
+            if let activeTimeVariant {
+                MediaLibraryService.shared.attachTimeBakeVariant(
+                    itemID: itemID,
+                    variantID: activeTimeVariant.id,
+                    artifact: nil,
+                    posterPath: primaryPoster.path
+                )
+            }
             // 同路径覆盖写入后必须清 Kingfisher 缓存，否则详情页/列表继续命中旧帧。
             let processor = DownsamplingImageProcessor(size: CGSize(width: 512, height: 512))
             Task {
@@ -2348,6 +2828,8 @@ enum SceneOfflineBakeService {
 
         var isStatic: Bool?
         var reasons: [String] = []
+        var usesTimeOfDay = false
+        var usesWallClock = false
         for line in text.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("STATIC_SCENE:") else { continue }
@@ -2359,6 +2841,8 @@ enum SceneOfflineBakeService {
             }
             isStatic = staticFlag
             reasons = (dict["reasons"] as? [String]) ?? []
+            usesTimeOfDay = (dict["usesTimeOfDay"] as? Bool) ?? false
+            usesWallClock = (dict["usesWallClock"] as? Bool) ?? false
             break
         }
         guard let staticFlag = isStatic else {
@@ -2373,13 +2857,25 @@ enum SceneOfflineBakeService {
                 return conservativeFailure
             }
             print("[SceneStaticDetect] 结果 (\(reason)): 纯静态 ✓ frame=\(frameOutURL.lastPathComponent)")
-            return SceneStaticDetectionResult(isStatic: true, reasons: [], frameURL: frameOutURL)
+            return SceneStaticDetectionResult(
+                isStatic: true,
+                reasons: [],
+                frameURL: frameOutURL,
+                usesTimeOfDay: usesTimeOfDay,
+                usesWallClock: usesWallClock
+            )
         }
         print(
             "[SceneStaticDetect] 结果 (\(reason)): 动态（\(reasons.count) 项来源） "
                 + "\(reasons.prefix(6).joined(separator: " | "))"
         )
-        return SceneStaticDetectionResult(isStatic: false, reasons: reasons, frameURL: nil)
+        return SceneStaticDetectionResult(
+            isStatic: false,
+            reasons: reasons,
+            frameURL: nil,
+            usesTimeOfDay: usesTimeOfDay,
+            usesWallClock: usesWallClock
+        )
     }
 
     @MainActor
@@ -2408,10 +2904,21 @@ enum SceneOfflineBakeService {
             guard generation.map({ $0 == companionBakeGeneration }) ?? true else { return }
             print("[SceneOfflineBake] realtime companion bake synced lock screen (\(reason)): display=\(displayIDs) video=\(videoID)")
         } else {
-            guard let posterURL = await VideoThumbnailCache.shared.lockScreenPosterURL(
-                forLocalVideo: videoURL,
-                fallbackPosterURL: nil
-            ) else {
+            let inferredVariantID = VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: videoURL)
+            let resolvedPosterURL: URL?
+            if let itemID {
+                resolvedPosterURL = await ensureSceneBakePosterAndNotify(
+                    itemID: itemID,
+                    videoURL: videoURL,
+                    variantID: inferredVariantID
+                )
+            } else {
+                resolvedPosterURL = await VideoThumbnailCache.shared.lockScreenPosterURL(
+                    forLocalVideo: videoURL,
+                    fallbackPosterURL: nil
+                )
+            }
+            guard let posterURL = resolvedPosterURL else {
                 print("[SceneOfflineBake] realtime companion bake could not generate desktop poster (\(reason)): \(videoURL.path)")
                 return
             }
@@ -2428,6 +2935,21 @@ enum SceneOfflineBakeService {
 
     /// 将已抽出的静帧推送到当前可用的静态承载层。
     ///
+    /// 将实时抽帧静图推送至目标显示器的锁屏（动态锁屏开启时）或系统静态壁纸（系统同步开启时）。
+    @MainActor
+    static func pushRealtimeStaticPosterToDisplays(
+        _ posterURL: URL,
+        displayIDs: [UInt32],
+        reason: String
+    ) async {
+        await syncRealtimeStaticPoster(
+            posterURL,
+            displayIDs: displayIDs,
+            reason: reason,
+            generation: nil
+        )
+    }
+
     /// 动态锁屏开启时使用静态图片源，避免短暂的 1 秒 MP4 被删除后仍被扩展引用。
     @MainActor
     private static func syncRealtimeStaticPoster(
@@ -2605,19 +3127,21 @@ enum SceneOfflineBakeService {
         height: Int,
         fps: Int,
         durationSeconds: Double,
-        displayTitle: String?
+        displayTitle: String?,
+        timeVariant: TimeBakeVariantSpec? = nil
     ) -> URL {
         let dir = bakeDirectory(baseDir: baseDir, itemID: itemID)
         let titleSegment = sanitizedBakeFileTitle(displayTitle).map { "_\($0)" } ?? ""
+        let variantSegment = timeVariant.map { "_v-\($0.sanitizedFileToken)" } ?? ""
         // Scene 成片不再写入 wallpaperWgpu 段；Web 走 WebOfflineBakeService 自己的命名。
         let name: String
         switch renderer {
         case .wallpaperWgpu:
             name =
-                "\(analysisId.uuidString)\(titleSegment)_\(width)x\(height)_\(fps)fps_\(Int(durationSeconds))s.mp4"
+                "\(analysisId.uuidString)\(titleSegment)_\(width)x\(height)_\(fps)fps_\(Int(durationSeconds))s\(variantSegment).mp4"
         case .wallpaperEngineWeb:
             name =
-                "\(analysisId.uuidString)\(titleSegment)_\(renderer.rawValue)_\(width)x\(height)_\(fps)fps_\(Int(durationSeconds))s.mp4"
+                "\(analysisId.uuidString)\(titleSegment)_\(renderer.rawValue)_\(width)x\(height)_\(fps)fps_\(Int(durationSeconds))s\(variantSegment).mp4"
         }
         return dir.appendingPathComponent(name)
     }
@@ -2683,7 +3207,7 @@ enum SceneOfflineBakeService {
     /// Current Web products omit the renderer marker and FPS from their names.
     static func isNamedWebBakeProduct(_ name: String) -> Bool {
         parseLeadingAnalysisId(from: name) != nil
-            && name.range(of: #"_\d+x\d+_\d+s(?:_rebake-[0-9A-Fa-f-]{36})?\.(?:mp4|json)(?:\.reuse\.json)?$"#,
+            && name.range(of: #"_\d+x\d+_\d+s(?:_v-[A-Za-z0-9_-]+)?(?:_rebake-[0-9A-Fa-f-]{36})?\.(?:mp4|json)(?:\.reuse\.json)?$"#,
                           options: .regularExpression) != nil
     }
 
@@ -2765,20 +3289,28 @@ enum SceneOfflineBakeService {
         return nil
     }
 
-    /// 新产物落地后清理同 item 目录下其它 bake mp4 / bake sidecar，避免堆出「两组一样」的文件。
-    /// 优化履历已迁出媒体目录（Application Support），这里只顺带扫掉历史遗留的
-    /// `.waifux-optimization.json` 旁路文件。
+    /// 单文件保留入口（向后兼容）；内部委托至多变体零覆盖集合版本。
     static func cleanupStaleBakeFiles(
         inDirectory directory: URL,
         keeping keptURL: URL,
         preserving protectedPaths: Set<String> = []
     ) {
+        cleanupStaleBakeFiles(inDirectory: directory, keeping: [keptURL], preserving: protectedPaths)
+    }
+
+    /// 新产物落地后清理同 item 目录下其它过期 bake mp4 / sidecar，同时保留整套有效多变体文件（绝不互相覆盖或误删）。
+    static func cleanupStaleBakeFiles(
+        inDirectory directory: URL,
+        keeping keptURLs: Set<URL>,
+        preserving protectedPaths: Set<String> = []
+    ) {
         let fm = FileManager.default
-        let keptPath = keptURL.standardizedFileURL.path
-        var keptStems: Set<String> = [keptURL.deletingPathExtension().lastPathComponent]
         let directoryPath = directory.standardizedFileURL.path
+        var keptPaths = Set(keptURLs.map { $0.standardizedFileURL.path })
+        var keptStems = Set(keptURLs.map { $0.deletingPathExtension().lastPathComponent })
         for path in protectedPaths {
             let url = URL(fileURLWithPath: path).standardizedFileURL
+            keptPaths.insert(url.path)
             if url.deletingLastPathComponent().path == directoryPath {
                 keptStems.insert(url.deletingPathExtension().lastPathComponent)
             }
@@ -2793,7 +3325,7 @@ enum SceneOfflineBakeService {
 
         for url in entries {
             let path = url.standardizedFileURL.path
-            if path == keptPath || protectedPaths.contains(path) { continue }
+            if keptPaths.contains(path) || protectedPaths.contains(path) { continue }
 
             let name = url.lastPathComponent
             // Retain the metadata of the current output and any previous output still in use.
@@ -2896,6 +3428,7 @@ enum SceneOfflineBakeService {
         companionGeneration: UInt? = nil,
         outputSize: OfflineBakePixelSize? = nil,
         forceRebake: Bool = false,
+        timeVariant: TimeBakeVariantSpec? = nil,
         progress: (@MainActor (Double) -> Void)? = nil
     ) async throws -> SceneBakeArtifact {
         if BackgroundRuntimeRole.isRemoteUI {
@@ -2908,6 +3441,9 @@ enum SceneOfflineBakeService {
             values["width"] = outputSize?.width
             values["height"] = outputSize?.height
             values["forceRebake"] = forceRebake
+            if let timeVariant {
+                values["timeVariant"] = try JSONEncoder().encode(timeVariant)
+            }
             let artifact = try await BackgroundRuntimeBridge.requestCodable("bake.scene.wait", arguments: BackgroundPropertyList.encode(values), resultKey: "artifact", as: SceneBakeArtifact.self)
             await progress?(1)
             return artifact
@@ -2943,7 +3479,8 @@ enum SceneOfflineBakeService {
             progressItemID: trackedItemID,
             isCompanion: isCompanion,
             outputSize: targetSize,
-            forceRebake: forceRebake
+            forceRebake: forceRebake,
+            timeVariant: timeVariant
         )
         let enqueueResult = await MainActor.run {
             SceneOfflineBakeProgressTracker.shared.enqueue(
@@ -2985,6 +3522,7 @@ enum SceneOfflineBakeService {
                 companionGeneration: companionGeneration,
                 outputSize: targetSize,
                 rebakeID: forceRebake ? jobID : nil,
+                timeVariant: timeVariant,
                 progress: trackedProgress
             )
             guard companionGeneration.map({ $0 == companionBakeGeneration }) ?? true else {
@@ -3005,14 +3543,16 @@ enum SceneOfflineBakeService {
                     videoURL: bakedURL,
                     title: title
                 )
-                NotificationCenter.default.post(name: .sceneOfflineBakeDidComplete, object: result)
+                NotificationCenter.default.post(name: .sceneOfflineBakeDidComplete, object: result,
+                    userInfo: ["manualVariantRebake": forceRebake && timeVariant != nil])
             }
             await OfflineBakeSerialQueue.shared.leave(jobID: jobID)
             return result
         } catch {
             await MainActor.run {
                 SceneOfflineBakeProgressTracker.shared.finish(jobID: jobID, success: false)
-                NotificationCenter.default.post(name: .sceneOfflineBakeDidComplete, object: nil)
+                NotificationCenter.default.post(name: .sceneOfflineBakeDidComplete, object: nil,
+                    userInfo: ["manualVariantRebake": forceRebake && timeVariant != nil])
             }
             await OfflineBakeSerialQueue.shared.leave(jobID: jobID)
             throw error
@@ -3053,7 +3593,8 @@ enum SceneOfflineBakeService {
                         isCompanion: isCompanion,
                         companionGeneration: isCompanion ? companionBakeGeneration : nil,
                         outputSize: job.outputSize,
-                        forceRebake: job.forceRebake ?? false
+                        forceRebake: job.forceRebake ?? false,
+                        timeVariant: job.timeVariant
                     )
                 } catch {
                     SceneOfflineBakeProgressTracker.shared.discardPersistedJob(
@@ -3090,6 +3631,7 @@ enum SceneOfflineBakeService {
         companionGeneration: UInt?,
         outputSize: OfflineBakePixelSize,
         rebakeID: UUID?,
+        timeVariant: TimeBakeVariantSpec? = nil,
         progress: (@MainActor (Double) -> Void)?
     ) async throws -> SceneBakeArtifact {
         guard FileManager.default.fileExists(atPath: contentRoot.path) else {
@@ -3119,14 +3661,15 @@ enum SceneOfflineBakeService {
             height: evenH,
             fps: Int(fps),
             durationSeconds: cacheDurationSeconds,
-            displayTitle: titleForName
+            displayTitle: titleForName,
+            timeVariant: timeVariant
         )
         let outURL = rebakeID.map { rebakeOutputURL(for: canonicalURL, jobID: $0) } ?? canonicalURL
 
         try FileManager.default.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        // 兼容历史命名（含 `_wallpaperWgpu_` / 无标题段）：命中后迁移到当前规范名，不重烘。
-        let legacyCandidates = legacyCacheCandidateURLs(
+        // 兼容历史命名（含 `_wallpaperWgpu_` / 无标题段）：多变体模式不复用无变体后缀的历史旧片，避免把旧白天片误挂到夜晚变体。
+        let legacyCandidates = timeVariant == nil ? legacyCacheCandidateURLs(
             baseDir: sceneBakesRoot,
             itemID: cacheItemID,
             analysisId: eligibility.analysisId,
@@ -3137,7 +3680,7 @@ enum SceneOfflineBakeService {
             durationSeconds: cacheDurationSeconds,
             propertiesCacheKey: propertiesCacheKey(for: effectiveUserProperties),
             displayTitle: titleForName
-        ).filter { $0.path != outURL.path }
+        ).filter { $0.path != outURL.path } : []
 
         func matchingBake(_ url: URL) -> Bool {
             FileManager.default.fileExists(atPath: url.path)
@@ -3178,23 +3721,35 @@ enum SceneOfflineBakeService {
                 fps: Int(fps),
                 durationSeconds: durationSeconds,
                 bakedAt: (attrs[.creationDate] as? Date) ?? .now,
-                renderer: renderer
+                renderer: renderer,
+                timeVariantID: timeVariant?.variantID,
+                sampleMinuteOfDay: timeVariant?.sampleMinuteOfDay
             )
             guard companionGeneration.map({ $0 == companionBakeGeneration }) ?? true else {
                 return artifact
             }
             if let itemID = persistArtifactToItemID {
-                await MainActor.run {
-                    MediaLibraryService.shared.attachSceneBakeArtifact(
-                        itemID: itemID,
-                        artifact: artifact,
-                        regeneratePoster: false
-                    )
-                }
-                await ensureSceneBakePosterAndNotify(
+                let posterURL = await ensureSceneBakePosterAndNotify(
                     itemID: itemID,
-                    videoURL: URL(fileURLWithPath: artifact.videoPath)
+                    videoURL: URL(fileURLWithPath: artifact.videoPath),
+                    variantID: timeVariant?.variantID
                 )
+                await MainActor.run {
+                    if let timeVariant {
+                        MediaLibraryService.shared.attachTimeBakeVariant(
+                            itemID: itemID,
+                            variantID: timeVariant.variantID,
+                            artifact: artifact,
+                            posterPath: posterURL?.path
+                        )
+                    } else {
+                        MediaLibraryService.shared.attachSceneBakeArtifact(
+                            itemID: itemID,
+                            artifact: artifact,
+                            regeneratePoster: false
+                        )
+                    }
+                }
             } else {
                 cleanupStaleBakeFiles(inDirectory: resolvedCacheURL.deletingLastPathComponent(), keeping: resolvedCacheURL)
             }
@@ -3222,7 +3777,8 @@ enum SceneOfflineBakeService {
                 userProperties: effectiveUserProperties,
                 progress: progress,
                 isCompanion: isCompanion,
-                companionGeneration: companionGeneration
+                companionGeneration: companionGeneration,
+                timeVariant: timeVariant
             )
         case .wallpaperEngineWeb:
             throw SceneOfflineBakeError.ineligible
@@ -3231,17 +3787,29 @@ enum SceneOfflineBakeService {
             return artifact
         }
         if let itemID = persistArtifactToItemID {
-            await MainActor.run {
-                MediaLibraryService.shared.attachSceneBakeArtifact(
-                    itemID: itemID,
-                    artifact: artifact,
-                    regeneratePoster: false
-                )
-            }
-            await regenerateSceneBakePosterAndNotify(
+            let posterURL = await regenerateSceneBakePosterAndNotify(
                 itemID: itemID,
-                videoURL: URL(fileURLWithPath: artifact.videoPath)
+                videoURL: URL(fileURLWithPath: artifact.videoPath),
+                variantID: timeVariant?.variantID
             )
+            if timeVariant != nil, rebakeID != nil, posterURL == nil { throw CocoaError(.fileWriteUnknown) }
+            try Task.checkCancellation()
+            await MainActor.run {
+                if let timeVariant {
+                    MediaLibraryService.shared.attachTimeBakeVariant(
+                        itemID: itemID,
+                        variantID: timeVariant.variantID,
+                        artifact: artifact,
+                        posterPath: posterURL?.path
+                    )
+                } else {
+                    MediaLibraryService.shared.attachSceneBakeArtifact(
+                        itemID: itemID,
+                        artifact: artifact,
+                        regeneratePoster: false
+                    )
+                }
+            }
         } else {
             cleanupStaleBakeFiles(inDirectory: outURL.deletingLastPathComponent(), keeping: outURL)
         }
@@ -3276,6 +3844,7 @@ enum SceneOfflineBakeService {
         progress: (@MainActor (Double) -> Void)?,
         isCompanion: Bool,
         companionGeneration: UInt?,
+        timeVariant: TimeBakeVariantSpec? = nil,
         extraArguments: [String] = []
     ) async throws -> SceneBakeArtifact {
         // 使用 wallpaper-wgpu bake 子命令（GPU readback 直接编码，不需要屏幕录制）
@@ -3304,6 +3873,9 @@ enum SceneOfflineBakeService {
 
         if let userProperties, !userProperties.isEmpty {
             args += ["--user-properties", userProperties]
+        }
+        if let timeVariant {
+            args += ["--override-time", timeVariant.overrideTimeHHMM]
         }
 
         // 自动检测周期时不需要传 --duration，让 bake 自己检测
@@ -3617,8 +4189,10 @@ enum SceneOfflineBakeService {
         }
 
         // 用轮询替代 waitUntilExit，避免阻塞 cooperative thread pool
+        var cancelledByTask = false
         while process.isRunning {
             if Task.isCancelled {
+                cancelledByTask = true
                 await MainActor.run {
                     SceneBakeProcessController.shared.stop(pid: processID)
                 }
@@ -3639,10 +4213,15 @@ enum SceneOfflineBakeService {
             "[ScenePosterDiag] bake 进程退出: status=\(exitStatus) reason=\(exitReason) "
                 + "（.exit=自身退出, .uncaughtSignal=被信号杀死; status 9/15=SIGKILL/SIGTERM）"
         )
-        await MainActor.run {
+        let terminationCause = await MainActor.run { () -> SceneBakeProcessController.TerminationCause? in
             SceneBakeProcessController.shared.finish(pid: processID)
+            return SceneBakeProcessController.shared.consumeTerminationCause(pid: processID)
         }
 
+        if cancelledByTask || Task.isCancelled {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw CancellationError()
+        }
         guard companionGeneration.map({ $0 == companionBakeGeneration }) ?? true else {
             try? FileManager.default.removeItem(at: tempURL)
             throw CancellationError()
@@ -3662,9 +4241,24 @@ enum SceneOfflineBakeService {
                 }
                 .suffix(20)
                 .joined(separator: "\n")
+            let headerMessage: String
+            switch terminationCause {
+            case .memoryLimitExceeded(let footprintMB, let limitMB):
+                headerMessage = String(
+                    format: LocalizationService.shared.t("烘焙进程内存超限（%@MB > %@MB），已被安全终止 (exit=%@)"),
+                    String(footprintMB),
+                    String(limitMB),
+                    String(describing: process.terminationStatus)
+                )
+            case nil:
+                headerMessage = String(
+                    format: LocalizationService.shared.t("wallpaper-wgpu bake 执行失败 (exit=%@)"),
+                    String(describing: process.terminationStatus)
+                )
+            }
             let message = cleanStderr.isEmpty
-                ? String(format: LocalizationService.shared.t("wallpaper-wgpu bake 执行失败 (exit=%@)\n完整日志: %@"), String(describing: process.terminationStatus), String(describing: stderrCapture.logURL.path))
-                : String(format: LocalizationService.shared.t("wallpaper-wgpu bake 执行失败 (exit=%@)\n%@\n完整日志: %@"), String(describing: process.terminationStatus), String(describing: cleanStderr), String(describing: stderrCapture.logURL.path))
+                ? String(format: LocalizationService.shared.t("%@\n完整日志: %@"), headerMessage, String(describing: stderrCapture.logURL.path))
+                : String(format: LocalizationService.shared.t("%@\n%@\n完整日志: %@"), headerMessage, String(describing: cleanStderr), String(describing: stderrCapture.logURL.path))
             throw SceneOfflineBakeError.bakeProcessFailed(message)
         }
 
@@ -3700,7 +4294,9 @@ enum SceneOfflineBakeService {
             fps: Int(fps),
             durationSeconds: durationSeconds,
             bakedAt: .now,
-            renderer: .wallpaperWgpu
+            renderer: .wallpaperWgpu,
+            timeVariantID: timeVariant?.variantID,
+            sampleMinuteOfDay: timeVariant?.sampleMinuteOfDay
         )
     }
 
@@ -3724,6 +4320,7 @@ enum SceneOfflineBakeService {
         renderer: SceneBakeRenderer = .wallpaperWgpu,
         outputSize: OfflineBakePixelSize? = nil,
         forceRebake: Bool = false,
+        timeVariant: TimeBakeVariantSpec? = nil,
         progress: (@MainActor (Double) -> Void)? = nil
     ) async throws -> SceneBakeArtifact {
         if BackgroundRuntimeRole.isRemoteUI {
@@ -3733,6 +4330,9 @@ enum SceneOfflineBakeService {
             values["width"] = outputSize?.width
             values["height"] = outputSize?.height
             values["forceRebake"] = forceRebake
+            if let timeVariant {
+                values["timeVariant"] = try JSONEncoder().encode(timeVariant)
+            }
             let artifact = try await BackgroundRuntimeBridge.requestCodable("bake.record.wait", arguments: BackgroundPropertyList.encode(values), resultKey: "artifact", as: SceneBakeArtifact.self)
             await progress?(1)
             return artifact
@@ -3790,6 +4390,7 @@ enum SceneOfflineBakeService {
             displayTitle: record.item.title,
             outputSize: outputSize,
             forceRebake: forceRebake,
+            timeVariant: timeVariant,
             progress: progress
         )
     }
@@ -3980,7 +4581,11 @@ enum SceneOfflineBakeService {
         guard let primary = targets.first else { return nil }
         let size = primary.size
         let posterCacheID = itemID
+        let activeTimeVariant = (record.timeBakeBundle?.isEnabledAndActive == true)
+            ? record.timeBakeBundle?.targetVariant(at: .now)
+            : nil
         let variantKey = realtimePosterVariantKey(eligibility: eligibility, size: size)
+            + (activeTimeVariant.map { "-tv-\($0.spec.sanitizedFileToken)" } ?? "")
         if !forceRegenerate {
             if let cached = VideoThumbnailCache.shared.cachedSceneRealtimePosterFileURLIfExists(
                 itemID: posterCacheID, variantKey: variantKey
@@ -4058,7 +4663,8 @@ enum SceneOfflineBakeService {
                 userProperties: userProperties,
                 progress: nil,
                 isCompanion: false,
-                companionGeneration: nil
+                companionGeneration: nil,
+                timeVariant: activeTimeVariant?.spec
             ) else {
                 return nil
             }
@@ -4074,6 +4680,14 @@ enum SceneOfflineBakeService {
             )
         }()
         await OfflineBakeSerialQueue.shared.leave(jobID: queueJobID)
+        if let posterURL, let activeTimeVariant {
+            MediaLibraryService.shared.attachTimeBakeVariant(
+                itemID: itemID,
+                variantID: activeTimeVariant.id,
+                artifact: nil,
+                posterPath: posterURL.path
+            )
+        }
         return posterURL
     }
 

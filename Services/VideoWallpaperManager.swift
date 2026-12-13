@@ -4694,6 +4694,36 @@ final class VideoWallpaperManager: ObservableObject {
         videoSizes[screen.wallpaperScreenIdentifier]
     }
 
+    /// 换片复用窗口时异步加载新视频的真实像素尺寸并重算 crop。
+    /// 复用窗不经过 createWindow 的尺寸加载；缺了这一步会沿用上一个视频的尺寸
+    /// 计算 fill/fit crop，而 playerLayer 是 .resize 拉伸——两视频比例不同时
+    /// （如 16:9 → 2.36:1 超宽）画面会被明显挤压且不会自愈。
+    /// isCurrent 由调用方提供换片请求的身份守卫（player/window 或 readinessToken），
+    /// 请求被顶替后不得再提交布局。尺寸通常在隐藏层预热期就绪；万一晚于揭开，
+    /// 这里补一次 applyCropToScreen 兜底，把可见的错误几何窗口压到最短。
+    private func refreshVideoSizeForReplacement(
+        screenID: String,
+        videoURL: URL,
+        isCurrent: @escaping @MainActor () -> Bool
+    ) {
+        Task { [weak self, videoURL] in
+            let asset = AVURLAsset(url: videoURL)
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let size = await Self.orientedPixelSize(of: track) else { return }
+            await MainActor.run {
+                guard let self, isCurrent(),
+                      let screen = NSScreen.screens.first(where: {
+                          $0.wallpaperScreenIdentifier == screenID
+                      }),
+                      self.videoURL(for: screen)?.standardizedFileURL == videoURL.standardizedFileURL else {
+                    return
+                }
+                self.videoSizes[screenID] = size
+                self.applyCropToScreen(screen)
+            }
+        }
+    }
+
     private func scheduleVideoLetterboxAnalysis(screenID: String, videoURL: URL) {
         guard autoRemoveVideoLetterboxEnabled else { return }
         guard videoLetterboxAnalysisTasks[screenID] == nil else { return }
@@ -8823,6 +8853,22 @@ final class VideoWallpaperManager: ObservableObject {
                 }()
                 let readinessToken = UUID()
 
+                // 换片不重建窗口，必须自行加载新视频尺寸：沿用旧视频的 videoSizes
+                // 会让 fill/fit crop 按错误比例拉伸新画面（16:9 → 超宽片被纵向
+                // 拉长 ~33%）。动画路径以 readinessToken 守卫；立即替换路径以
+                // player/window 归属守卫，被顶替的请求不得再提交布局。
+                let replacementWindow = existingWindow
+                if animatedTransition {
+                    refreshVideoSizeForReplacement(screenID: targetScreenID, videoURL: playbackURL) { [weak self] in
+                        self?.playerItemObserverTokens[targetScreenID] == readinessToken
+                    }
+                } else {
+                    refreshVideoSizeForReplacement(screenID: targetScreenID, videoURL: playbackURL) { [weak self] in
+                        self?.players[targetScreenID] === components.player
+                            && self?.windows[targetScreenID] === replacementWindow
+                    }
+                }
+
                 let cancelReplacement: @MainActor @Sendable () -> Void = { [weak self] in
                     guard let self else { return }
                     // A newer replacement installs its token before canceling
@@ -8939,6 +8985,15 @@ final class VideoWallpaperManager: ObservableObject {
                             )
                         }
 
+                        // 揭开前按新视频真实尺寸重排：隐藏预热层与旧层/冻帧一起
+                        // 切到新几何，crossfade 第一帧就是正确比例；晚到的尺寸由
+                        // refreshVideoSizeForReplacement 的兜底重排修正。
+                        if let currentScreen = NSScreen.screens.first(where: {
+                            $0.wallpaperScreenIdentifier == targetScreenID
+                        }) {
+                            self.applyCropToScreen(currentScreen)
+                        }
+
                         containerView.crossfadePreparedPlayer(
                             components.player,
                             duration: self.automaticSwitchTransitionDuration
@@ -9014,6 +9069,21 @@ final class VideoWallpaperManager: ObservableObject {
                             self.videoURLByScreenFingerprint[rollback.fingerprint] = rollback.videoURL
                             self.posterURLByScreen[targetScreenID] = rollback.posterURL
                             self.posterURLByScreenFingerprint[rollback.fingerprint] = rollback.posterURL
+                            // 预热期可能已按新视频尺寸重排；回滚保留旧视频时
+                            // 必须恢复旧视频的真实尺寸，否则旧画面反过来被拉伸。
+                            self.videoSizes.removeValue(forKey: targetScreenID)
+                            if let currentScreen = NSScreen.screens.first(where: {
+                                $0.wallpaperScreenIdentifier == targetScreenID
+                            }) {
+                                self.applyCropToScreen(currentScreen)
+                            }
+                            self.refreshVideoSizeForReplacement(
+                                screenID: targetScreenID,
+                                videoURL: rollback.videoURL
+                            ) { [weak self, weak oldPlayer] in
+                                guard let self, let oldPlayer else { return false }
+                                return self.players[targetScreenID] === oldPlayer
+                            }
                             self.syncCurrentVideoURL()
                             self.persistState()
                         }

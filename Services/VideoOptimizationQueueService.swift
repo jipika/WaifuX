@@ -1074,6 +1074,12 @@ final class VideoOptimizationQueueService: ObservableObject {
     /// 库内媒体下载记录：优先 Scene 烘焙 MP4（纯 scene 工程目录本身没有可优化视频）。
     /// 与详情页 `currentOptimizationVideoURL` 一致，避免「详情可优化、列表右键没有」分叉。
     func optimizableVideoURL(forDownloadRecord record: MediaDownloadRecord) -> URL? {
+        if let activeArtifact = record.resolvedActiveBakeArtifact(at: .now) {
+            let bakeURL = URL(fileURLWithPath: activeArtifact.videoPath)
+            if let videoURL = optimizableVideoURL(from: bakeURL) {
+                return videoURL
+            }
+        }
         if let bakePath = record.sceneBakeArtifact?.videoPath, !bakePath.isEmpty {
             let bakeURL = URL(fileURLWithPath: bakePath)
             if let videoURL = optimizableVideoURL(from: bakeURL) {

@@ -818,27 +818,223 @@ final class MediaLibraryService: ObservableObject {
         syncDlIndex()
         downloadRecords = Array(downloadRecords)
 
-        // Re-baking is not a wallpaper apply: do not remove a previous output that is still playing.
+        // Re-baking is not a wallpaper apply: do not remove a previous output that is still playing
+        // or sibling variants belonging to the wallpaper's multi-variant bundle.
         let videoURL = URL(fileURLWithPath: artifact.videoPath)
         let assignedPaths = NSScreen.screens.compactMap {
             VideoWallpaperManager.shared.assignedVideoURL(for: $0)?.standardizedFileURL.path
         }
+        var keptURLs = downloadRecords[index].allProtectedBakeArtifactURLs
+        keptURLs.insert(videoURL.standardizedFileURL)
         SceneOfflineBakeService.cleanupStaleBakeFiles(
             inDirectory: videoURL.deletingLastPathComponent(),
-            keeping: videoURL,
+            keeping: keptURLs,
             preserving: CurrentWallpaperService.shared.activeFilePaths.union(assignedPaths)
         )
 
         // 确保烘焙视频有抽帧封面
         if regeneratePoster {
             let bakedVideoURL = videoURL
+            let variantID = artifact.timeVariantID
             Task { @MainActor in
                 await regenerateSceneBakePosterAndNotify(
                     itemID: itemID,
-                    videoURL: bakedVideoURL
+                    videoURL: bakedVideoURL,
+                    variantID: variantID
                 )
             }
         }
+    }
+
+    /// 更新指定下载记录的时间多变体配置包（不删除已有有效变体文件）。
+    func updateTimeBakeBundle(itemID: String, bundle: TimeBakeBundle?) {
+        if BackgroundRuntimeRole.isRemoteUI {
+            var payload: [String: Any] = ["itemID": itemID]
+            if let bundle, let data = try? JSONEncoder().encode(bundle) {
+                payload["bundle"] = data
+            }
+            BackgroundRuntimeBridge.send("library.media.updateTimeBakeBundle0", payload)
+            return
+        }
+
+        guard let index = downloadRecords.firstIndex(where: { $0.item.id == itemID && $0.isActive }) else {
+            return
+        }
+        objectWillChange.send()
+        downloadRecords[index].timeBakeBundle = bundle
+        if let bundle, bundle.isEnabledAndActive,
+           let playable = bundle.resolvedPlayableVariant(at: .now, isPlayable: { variant in
+               guard let art = variant.artifact else { return false }
+               return SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: art.videoPath))
+           }),
+           let art = playable.artifact {
+            downloadRecords[index].timeBakeBundle?.activeVariantID = playable.id
+            downloadRecords[index].sceneBakeArtifact = art
+        }
+        saveDlToCache(downloadRecords[index])
+        syncDlIndex()
+        downloadRecords = Array(downloadRecords)
+    }
+
+    /// 挂载单个时间变体的烘焙产物或静态抽帧（绝不覆盖或删除同壁纸其它变体）。
+    func attachTimeBakeVariant(
+        itemID: String,
+        variantID: String,
+        artifact: SceneBakeArtifact?,
+        posterPath: String? = nil,
+        posterSampleMinute: Int? = nil
+    ) {
+        if BackgroundRuntimeRole.isRemoteUI {
+            var payload: [String: Any] = ["itemID": itemID, "variantID": variantID]
+            if let artifact, let data = try? JSONEncoder().encode(artifact) {
+                payload["artifact"] = data
+            }
+            if let posterPath {
+                payload["posterPath"] = posterPath
+            }
+            BackgroundRuntimeBridge.send("library.media.attachTimeBakeVariant0", payload)
+            return
+        }
+
+        guard let index = downloadRecords.firstIndex(where: { $0.item.id == itemID && $0.isActive }) else {
+            return
+        }
+        let isBatch = WallpaperTimeVariantScheduler.shared.batchProgress[itemID] != nil
+        if isBatch {
+            guard let configured = downloadRecords[index].timeBakeBundle, configured.isEnabledAndActive,
+                  configured.variant(id: variantID) != nil else { return }
+        }
+        var bundle = downloadRecords[index].timeBakeBundle ?? TimeBakeBundle.fromPreset(.fourPhase, mode: .auto)
+        if let vIdx = bundle.variants.firstIndex(where: { $0.id == variantID }) {
+            if let artifact {
+                bundle.variants[vIdx].artifact = artifact
+            }
+            if let minute = artifact?.sampleMinuteOfDay ?? posterSampleMinute, bundle.mode == .auto {
+                bundle.variants[vIdx].sampleMinuteOfDay = minute
+            }
+            if let posterPath, !posterPath.isEmpty {
+                bundle.variants[vIdx].posterPath = posterPath
+            }
+            bundle.variants[vIdx].state = .ready
+            bundle.variants[vIdx].updatedAt = .now
+        } else {
+            let minute = artifact?.sampleMinuteOfDay ?? 12 * 60
+            bundle.variants.append(TimeBakeVariant(
+                id: variantID,
+                labelKey: "timeBake.slot.custom",
+                ranges: [TimeMinuteRange(startMinute: 0, endMinute: 0)],
+                sampleMinuteOfDay: minute,
+                artifact: artifact,
+                posterPath: posterPath,
+                state: .ready,
+                updatedAt: .now
+            ))
+        }
+        bundle.isTimeDependent = bundle.variants.count > 1 || bundle.isTimeDependent
+
+        let targetID = bundle.targetVariant(at: .now)?.id
+        let shouldActivate = (targetID == variantID)
+            || (bundle.lockedVariantID == variantID)
+            || (bundle.activeVariantID == nil)
+            || (downloadRecords[index].sceneBakeArtifact == nil && artifact != nil)
+
+        objectWillChange.send()
+        if shouldActivate {
+            bundle.activeVariantID = variantID
+            if let artifact {
+                downloadRecords[index].sceneBakeArtifact = artifact
+            }
+        }
+        downloadRecords[index].timeBakeBundle = bundle
+        saveDlToCache(downloadRecords[index])
+        syncDlIndex()
+        downloadRecords = Array(downloadRecords)
+
+        if isBatch, targetID == variantID, let variant = bundle.variant(id: variantID) {
+            publishTimeVariantThumbnail(itemID: itemID, variant: variant)
+        }
+        if let artifact {
+            let videoURL = URL(fileURLWithPath: artifact.videoPath)
+            let assignedPaths = NSScreen.screens.compactMap {
+                VideoWallpaperManager.shared.assignedVideoURL(for: $0)?.standardizedFileURL.path
+            }
+            var keptURLs = downloadRecords[index].allProtectedBakeArtifactURLs
+            keptURLs.insert(videoURL.standardizedFileURL)
+            SceneOfflineBakeService.cleanupStaleBakeFiles(
+                inDirectory: videoURL.deletingLastPathComponent(),
+                keeping: keptURLs,
+                preserving: CurrentWallpaperService.shared.activeFilePaths.union(assignedPaths)
+            )
+        }
+    }
+
+    /// 零覆盖切换当前激活的时间变体指针，并广播封面刷新通知。
+    @discardableResult
+    func activateTimeBakeVariant(itemID: String, variantID: String) -> SceneBakeArtifact? {
+        if BackgroundRuntimeRole.isRemoteUI {
+            BackgroundRuntimeBridge.send("library.media.activateTimeBakeVariant0", [
+                "itemID": itemID,
+                "variantID": variantID
+            ])
+            return downloadRecord(for: itemID)?.timeBakeBundle?.variant(id: variantID)?.artifact
+        }
+
+        guard let index = downloadRecords.firstIndex(where: { $0.item.id == itemID && $0.isActive }),
+              var bundle = downloadRecords[index].timeBakeBundle,
+              let variant = bundle.variant(id: variantID) else {
+            return nil
+        }
+        let changed = bundle.activeVariantID != variantID
+            || (variant.artifact != nil && downloadRecords[index].sceneBakeArtifact?.videoPath != variant.artifact?.videoPath)
+        bundle.activeVariantID = variantID
+        if let artifact = variant.artifact,
+           SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) {
+            downloadRecords[index].sceneBakeArtifact = artifact
+        }
+        downloadRecords[index].timeBakeBundle = bundle
+        if changed {
+            objectWillChange.send()
+            saveDlToCache(downloadRecords[index])
+            syncDlIndex()
+            downloadRecords = Array(downloadRecords)
+            publishTimeVariantThumbnail(itemID: itemID, variant: variant)
+        }
+        return variant.artifact
+    }
+
+    private func publishTimeVariantThumbnail(itemID: String, variant: TimeBakeVariant) {
+        var info: [AnyHashable: Any] = ["variantID": variant.id]
+        if let artifact = variant.artifact,
+           let list = VideoThumbnailCache.shared.cachedListThumbnailFileURLIfExists(forLocalVideo: URL(fileURLWithPath: artifact.videoPath)) {
+            info["thumbnailURL"] = list
+        } else if let poster = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: itemID, variant: variant) {
+            info["thumbnailURL"] = poster
+        }
+        NotificationCenter.default.post(name: .sceneOfflineBakeThumbnailDidUpdate, object: itemID, userInfo: info)
+    }
+
+    /// 标记指定时间变体的运行态（如 baking / failed / pending），供详情页实时呈现。
+    func setTimeBakeVariantState(itemID: String, variantID: String, state: TimeBakeVariantState) {
+        if BackgroundRuntimeRole.isRemoteUI {
+            BackgroundRuntimeBridge.send("library.media.setTimeBakeVariantState0", [
+                "itemID": itemID,
+                "variantID": variantID,
+                "state": state.rawValue
+            ])
+            return
+        }
+        guard let index = downloadRecords.firstIndex(where: { $0.item.id == itemID && $0.isActive }),
+              var bundle = downloadRecords[index].timeBakeBundle,
+              let vIdx = bundle.variants.firstIndex(where: { $0.id == variantID }) else {
+            return
+        }
+        guard bundle.variants[vIdx].state != state else { return }
+        bundle.variants[vIdx].state = state
+        objectWillChange.send()
+        downloadRecords[index].timeBakeBundle = bundle
+        saveDlToCache(downloadRecords[index])
+        syncDlIndex()
+        downloadRecords = Array(downloadRecords)
     }
 
     func upsert(_ item: MediaItem) {
@@ -924,6 +1120,24 @@ final class MediaLibraryService: ObservableObject {
                 artifact.videoPath = newPrefix + String(artifact.videoPath.dropFirst(oldPrefix.count))
                 downloadRecords[index].sceneBakeArtifact = artifact
                 changed = true
+            }
+            if var bundle = downloadRecords[index].timeBakeBundle {
+                var bundleChanged = false
+                for vIdx in bundle.variants.indices {
+                    if var art = bundle.variants[vIdx].artifact, art.videoPath.hasPrefix(oldPrefix) {
+                        art.videoPath = newPrefix + String(art.videoPath.dropFirst(oldPrefix.count))
+                        bundle.variants[vIdx].artifact = art
+                        bundleChanged = true
+                    }
+                    if let poster = bundle.variants[vIdx].posterPath, poster.hasPrefix(oldPrefix) {
+                        bundle.variants[vIdx].posterPath = newPrefix + String(poster.dropFirst(oldPrefix.count))
+                        bundleChanged = true
+                    }
+                }
+                if bundleChanged {
+                    downloadRecords[index].timeBakeBundle = bundle
+                    changed = true
+                }
             }
             if var eligibility = downloadRecords[index].sceneBakeEligibility,
                eligibility.contentRootPath.hasPrefix(oldPrefix) {
@@ -1076,6 +1290,16 @@ final class MediaLibraryService: ObservableObject {
         )
         objectWillChange.send()
         downloadRecords[index].sceneBakeArtifact = nil
+        if var bundle = downloadRecords[index].timeBakeBundle {
+            for vIdx in bundle.variants.indices {
+                bundle.variants[vIdx].artifact = nil
+                bundle.variants[vIdx].posterPath = nil
+                bundle.variants[vIdx].state = .pending
+                bundle.variants[vIdx].updatedAt = nil
+            }
+            bundle.activeVariantID = nil
+            downloadRecords[index].timeBakeBundle = bundle
+        }
         saveDlToCache(downloadRecords[index])
         syncDlIndex()
         downloadRecords = Array(downloadRecords)
@@ -1099,6 +1323,15 @@ final class MediaLibraryService: ObservableObject {
         // 保留 scene_bake_<itemID.md5>.jpg 供调用方用于锁屏/桌面重设
         objectWillChange.send()
         downloadRecords[index].sceneBakeArtifact = nil
+        if var bundle = downloadRecords[index].timeBakeBundle {
+            for vIdx in bundle.variants.indices {
+                bundle.variants[vIdx].artifact = nil
+                if !bundle.isStaticPosterOnly {
+                    bundle.variants[vIdx].state = .pending
+                }
+            }
+            downloadRecords[index].timeBakeBundle = bundle
+        }
         saveDlToCache(downloadRecords[index])
         syncDlIndex()
         downloadRecords = Array(downloadRecords)
@@ -1114,10 +1347,19 @@ final class MediaLibraryService: ObservableObject {
         let fm = FileManager.default
         let existenceCache = FileExistenceCache.shared
 
-        // 1. 删除烘焙视频文件（如果存在）
-        if let artifact = record.sceneBakeArtifact,
-           !artifact.videoPath.isEmpty {
-            let videoPath = artifact.videoPath
+        // 1. 删除全部烘焙视频文件（含主指针与多变体包下所有变体 MP4）
+        var videoPaths = Set<String>()
+        if let artifact = record.sceneBakeArtifact, !artifact.videoPath.isEmpty {
+            videoPaths.insert(artifact.videoPath)
+        }
+        if let bundle = record.timeBakeBundle {
+            for variant in bundle.variants {
+                if let path = variant.artifact?.videoPath, !path.isEmpty {
+                    videoPaths.insert(path)
+                }
+            }
+        }
+        for videoPath in videoPaths {
             if fm.fileExists(atPath: videoPath) {
                 do {
                     try fm.removeItem(atPath: videoPath)
@@ -1381,6 +1623,18 @@ final class MediaLibraryService: ObservableObject {
         if var artifact = downloadRecords[index].sceneBakeArtifact, artifact.videoPath.hasPrefix(oldPrefix) {
             artifact.videoPath = newPrefix + String(artifact.videoPath.dropFirst(oldPrefix.count))
             downloadRecords[index].sceneBakeArtifact = artifact
+        }
+        if var bundle = downloadRecords[index].timeBakeBundle {
+            for vIdx in bundle.variants.indices {
+                if var art = bundle.variants[vIdx].artifact, art.videoPath.hasPrefix(oldPrefix) {
+                    art.videoPath = newPrefix + String(art.videoPath.dropFirst(oldPrefix.count))
+                    bundle.variants[vIdx].artifact = art
+                }
+                if let poster = bundle.variants[vIdx].posterPath, poster.hasPrefix(oldPrefix) {
+                    bundle.variants[vIdx].posterPath = newPrefix + String(poster.dropFirst(oldPrefix.count))
+                }
+            }
+            downloadRecords[index].timeBakeBundle = bundle
         }
         if var eligibility = downloadRecords[index].sceneBakeEligibility, eligibility.contentRootPath.hasPrefix(oldPrefix) {
             eligibility.contentRootPath = newPrefix + String(eligibility.contentRootPath.dropFirst(oldPrefix.count))

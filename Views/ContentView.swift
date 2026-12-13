@@ -696,6 +696,7 @@ struct ContentView: View {
                 )
                 VideoOptimizationProgressToastHost()
                 BakeProgressToastHost()
+                TimeVariantProbeToastHost()
                 WallpaperSourceSwitchToast()
                     .padding(.horizontal, 24)
                     .padding(.bottom, 8)
@@ -1644,6 +1645,54 @@ private struct BakeProgressToastHost: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
+    }
+
+    private func remainingDetail(_ count: Int) -> String? {
+        count > 0 ? String(format: t("progress.remainingCount"), count) : nil
+    }
+}
+
+/// Compact time-variant probe status toast for scene/web time-of-day detection.
+private struct TimeVariantProbeToastHost: View {
+    @ObservedObject private var scheduler = WallpaperTimeVariantScheduler.shared
+
+    private var probingCount: Int {
+        scheduler.probingItemIDs.count
+    }
+
+    var body: some View {
+        Group {
+            if probingCount > 0 {
+                HStack(spacing: 10) {
+                    CustomProgressView(
+                        tint: .white,
+                        scale: 0.72,
+                        trackerTag: "ContentView.timeVariantProbeToast"
+                    )
+                    Text(t("timeBake.probingToast"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if let detail = remainingDetail(probingCount - 1) {
+                        Text(detail)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .monospacedDigit()
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .liquidGlassSurface(.prominent, tint: Color.white.opacity(0.06), in: Capsule(style: .continuous))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: probingCount > 0)
     }
 
     private func remainingDetail(_ count: Int) -> String? {

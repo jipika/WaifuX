@@ -8,8 +8,8 @@ import Foundation
 final class WorkshopLibraryPreviewCache: @unchecked Sendable {
     static let shared = WorkshopLibraryPreviewCache()
 
-    /// 解析策略变更时递增，避免旧版「有 pkg 就不找视频」等负结果永久卡住。
-    private static let videoLookupGeneration = 2
+    /// 解析策略变更时递增，避免旧版缓存结果永久卡住（v3：排除 Web 工程内部素材视频与 0 字节占位文件）。
+    private static let videoLookupGeneration = 3
 
     private let lock = NSLock()
     private var projectTypeByPath: [String: String?] = [:]
