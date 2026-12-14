@@ -201,7 +201,7 @@ class SettingsViewModel: ObservableObject {
 
     /// 超分辨率模式开关
     /// 开启后，动态壁纸将以低分辨率运行，利用 Apple MetalFX 超分辨率技术提升性能
-    @Published var upscalingEnabled = true {
+    @Published var upscalingEnabled = false {
         didSet { guard !isReloadingImportedSettings else { return }; WaifuXPreferences.shared.set(upscalingEnabled, forKey: "upscaling_enabled") }
     }
 
@@ -635,7 +635,7 @@ class SettingsViewModel: ObservableObject {
             let savedSceneMemoryLimit = (defaults.object(forKey: "scene_renderer_memory_limit_mb") as? Int).map(Double.init) ?? 4096
             sceneRendererMemoryLimitMB = savedSceneMemoryLimit.isFinite
                 ? max(512, min(16384, savedSceneMemoryLimit)) : 4096
-            upscalingEnabled = defaults.object(forKey: "upscaling_enabled") as? Bool ?? true
+            upscalingEnabled = defaults.object(forKey: "upscaling_enabled") as? Bool ?? false
             upscalingPercent = defaults.object(forKey: "upscaling_percent") as? Double ?? 70
             effectReductionEnabled = defaults.object(forKey: "effect_reduction_enabled") as? Bool ?? false
             let savedWallpaperFPS = defaults.object(forKey: "wallpaper_engine_fps") as? Double ?? 60.0
