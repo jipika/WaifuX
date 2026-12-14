@@ -915,7 +915,7 @@ enum SceneOfflineBakeService {
     }
 
     @MainActor
-    private static func downloadedRecord(forResolvedContentRoot contentRoot: URL) -> MediaDownloadRecord? {
+    static func downloadedRecord(forResolvedContentRoot contentRoot: URL) -> MediaDownloadRecord? {
         let resolvedContentRoot = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: contentRoot)
         let resolvedPath = resolvedContentRoot.path
         if let exact = MediaLibraryService.shared.downloadRecord(forLocalFilePath: resolvedPath) {
@@ -1554,8 +1554,9 @@ enum SceneOfflineBakeService {
             }
             return displayIDs.contains(n.uint32Value)
         }
-        let targetScreens = screens.isEmpty ? NSScreen.screens : screens
-        guard !targetScreens.isEmpty else { return nil }
+        // An unplug during preparation must never turn a targeted write into an all-screen write.
+        let targetScreens = displayIDs.isEmpty ? NSScreen.screens : screens
+        guard !targetScreens.isEmpty, displayIDs.isEmpty || targetScreens.count == displayIDs.count else { return nil }
 
         let fillOptions: [NSWorkspace.DesktopImageOptionKey: Any] = [
             .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
@@ -1585,6 +1586,7 @@ enum SceneOfflineBakeService {
         let expected = posterURL.resolvingSymlinksInPath().standardizedFileURL.path
         let deadline = Date().addingTimeInterval(2.0)
         while Date() < deadline {
+            guard !Task.isCancelled else { return nil }
             let allMatch = targetScreens.allSatisfy { screen in
                 guard let current = NSWorkspace.shared.desktopImageURL(for: screen) else { return false }
                 return current.resolvingSymlinksInPath().standardizedFileURL.path == expected
@@ -1592,6 +1594,9 @@ enum SceneOfflineBakeService {
             if allMatch {
                 // 再等一个合成节拍，让 WindowServer 真正画出来。
                 try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, targetScreens.allSatisfy({
+                    NSWorkspace.shared.desktopImageURL(for: $0)?.resolvingSymlinksInPath().standardizedFileURL.path == expected
+                }) else { return nil }
                 print("[ScenePosterDiag] 前置底图已确认生效(\(reason)): \(posterURL.lastPathComponent)")
                 return posterURL
             }

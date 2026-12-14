@@ -370,6 +370,9 @@ final class WallpaperExtensionSocketServer: @unchecked Sendable {
 
     func reportSourceReady(displayID: UInt32, requestID: String, success: Bool = true) {
         sourceReady.report(displayID: displayID, requestID: requestID, result: success ? .ready : .failed)
+        // A late ready can follow source_pending long after the original waiter returned.
+        NotificationCenter.default.post(name: Notification.Name("WaifuX.variantSourceReceipt"), object: nil,
+                                        userInfo: ["displayID": displayID, "requestID": requestID])
     }
 
     private init() {}

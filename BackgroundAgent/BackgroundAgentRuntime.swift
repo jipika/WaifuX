@@ -1540,6 +1540,9 @@ final class BackgroundAgentRuntime {
             VideoWallpaperManager.shared.publishSystemWallpaperSyncControlToWebDaemon()
             StaticWallpaperApplyService.systemSyncModeChanged(WaifuXPreferences.shared.object(forKey: "system_wallpaper_sync_enabled") as? Bool ?? true)
         }
+        if key == "dynamic_lock_screen_enabled" || key == "system_wallpaper_sync_enabled" {
+            WallpaperTimeVariantScheduler.shared.refreshPresentationRoutes()
+        }
     }
 
     func completeAcknowledgedCommand() {

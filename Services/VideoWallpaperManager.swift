@@ -1844,6 +1844,7 @@ final class VideoWallpaperManager: ObservableObject {
             return
         }
 
+        let previousExtensionOwner = extensionSyncOwner
         if let pid = heartbeat.pid, pid > 0 {
             if let birth = OwnedProcessIdentity.capture(pid) {
                 extensionSyncOwner = "pid:\(pid):\(birth.startedSeconds):\(birth.startedMicroseconds)"
@@ -1875,6 +1876,12 @@ final class VideoWallpaperManager: ObservableObject {
 
         let wasActive = isLockScreenExtensionActive
         isLockScreenExtensionActive = isActive
+        if isActive && (!wasActive || previousExtensionOwner != extensionSyncOwner) {
+            let replaced = previousExtensionOwner != extensionSyncOwner
+            DispatchQueue.main.async {
+                WallpaperTimeVariantScheduler.shared.extensionActivated(replaced: replaced)
+            }
+        }
 
         if !wasActive {
             print("[VideoWallpaperManager] Wallpaper extension context became active")

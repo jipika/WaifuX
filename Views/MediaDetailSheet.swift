@@ -1881,9 +1881,9 @@ struct MediaDetailSheet: View {
     @ViewBuilder
     private func timeBakeVariantStateIcon(_ state: TimeBakeVariantState, isLocked: Bool) -> some View {
         if isLocked {
-            Image(systemName: "lock.fill")
+            Image(systemName: "lock")
+                .symbolRenderingMode(.monochrome)
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.yellow)
         } else {
             switch state {
             case .ready:

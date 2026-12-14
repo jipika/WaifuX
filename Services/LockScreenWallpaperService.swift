@@ -563,6 +563,7 @@ final class LockScreenWallpaperService: ObservableObject {
     func publishStaticImageSource(
         imageURL: URL, displayIDs: [UInt32], alreadyCropped: Bool = false,
         waitForReady: Bool = false, readyTimeout: TimeInterval = 12,
+        onEnqueued: (@MainActor (String) -> Void)? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true }
     ) async throws -> [UInt32: WallpaperSourceReadiness] {
         if BackgroundRuntimeRole.isRemoteUI {
@@ -677,6 +678,7 @@ final class LockScreenWallpaperService: ObservableObject {
                 IPCCommand(action: "switch_image", videoID: Self.displayInstanceID(displayID),
                            displayID: displayID, requestID: readyRequestID))
         }
+        onEnqueued?(readyRequestID)
         notifyExtensionPrefsChanged()
         var results = Dictionary(uniqueKeysWithValues: targetDisplayIDs.map { ($0, WallpaperSourceReadiness.pending) })
         if waitForReady {
@@ -724,6 +726,7 @@ final class LockScreenWallpaperService: ObservableObject {
     func publishLocalDecodeSource(
         videoURL: URL, videoID: String, displayIDs: [UInt32], generation: UInt64 = 0,
         waitForReady: Bool = false, readyTimeout: TimeInterval = 12,
+        onEnqueued: (@MainActor (String) -> Void)? = nil,
         isCurrent: @escaping @MainActor () -> Bool = { true }
     ) async -> [UInt32: WallpaperSourceReadiness]? {
         guard isCurrent(), !Task.isCancelled, !displayIDs.isEmpty,
@@ -764,6 +767,7 @@ final class LockScreenWallpaperService: ObservableObject {
                 IPCCommand(action: "switch_video", videoID: sourceID,
                            displayID: displayID, requestID: requestID), generation: generation)
         }
+        onEnqueued?(requestID)
         notifyExtensionPrefsChanged()
         var results = Dictionary(uniqueKeysWithValues: targetDisplayIDs.map { ($0, WallpaperSourceReadiness.pending) })
         if waitForReady {

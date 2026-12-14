@@ -29,9 +29,25 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
     private var localProbingItemIDs: Set<String> = []
     /// 最近一次 Helper 快照上报的探测集合。
     private var remoteProbingItemIDs: Set<String> = []
-    private var switchGeneration: UInt64 = 0
-    /// 记录每个壁纸最近推送给锁屏/静态桌面的抽帧路径，避免重复推送且保证首次切换必推。
-    private var lastPushedPosterPathByItemID: [String: String] = [:]
+    /// Each display owns its publication, retry budget and exposure independently.
+    @MainActor private final class Delivery {
+        let key: VariantPresentationKey
+        let variant: TimeBakeVariant
+        var sourceReady = false
+        var desktopURL: URL?
+        var requestID: String?
+        var finished = false
+        var attempts = 0
+        var task: Task<Void, Never>?
+        var retry: Task<Void, Never>?
+
+        init(_ key: VariantPresentationKey, _ variant: TimeBakeVariant) {
+            self.key = key
+            self.variant = variant
+        }
+        func cancel() { task?.cancel(); retry?.cancel() }
+    }
+    private var deliveries: [String: Delivery] = [:]
     /// 锁屏期间推迟的 Web 变体补烘集合，解锁后自动补跑。
     private var deferredWebBakeItemIDs = Set<String>()
 
@@ -87,6 +103,8 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
 
     func stop() {
         isStarted = false
+        for delivery in deliveries.values { delivery.cancel() }
+        deliveries.removeAll()
         boundaryTimer?.cancel()
         boundaryTimer = nil
         for task in variantBakeTasks.values { task.cancel() }
@@ -490,14 +508,15 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
         }
 
         let now = Date()
-        switchGeneration &+= 1
-        let generation = switchGeneration
-
+        var bound = Set<String>()
         let activeDisplaysByItemID = resolveActiveDisplayBindings()
 
         // 1. 活跃壁纸：四端（桌面烘焙视频 / 锁屏 / 屏保 / 封面）智能切换 + 缺失变体错峰补烘/抽帧
         for (itemID, binding) in activeDisplaysByItemID {
-            if batchProgress[itemID] != nil && reason == "bakeCompleted" { continue }
+            if batchProgress[itemID] != nil && reason == "bakeCompleted" {
+                bound.formUnion(binding.screens.map(\.wallpaperScreenIdentifier))
+                continue
+            }
             guard let record = MediaLibraryService.shared.downloadRecord(for: itemID),
                   record.isActive else {
                 continue
@@ -530,36 +549,19 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
             if let playable {
                 let needsMirrorSwitch = (bundle.activeVariantID != playable.id)
                     || (!posterOnly && playable.artifact != nil && record.sceneBakeArtifact?.videoPath != playable.artifact?.videoPath)
-                let resolvedPlayablePosterPath = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: itemID, variant: playable)?.path
-                let needsPosterPush = (posterOnly || (binding.isRealtimeDesktop && VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled))
-                    && resolvedPlayablePosterPath != nil
-                    && lastPushedPosterPathByItemID[itemID] != resolvedPlayablePosterPath
-                let needsDesktopVideoSwitch = !posterOnly
-                    && binding.isDesktopPlayingBakedVideo
-                    && playable.artifact != nil
-                    && !binding.desktopBakedVideoScreens.allSatisfy { screen in
-                        VideoWallpaperManager.shared.assignedVideoURL(for: screen)?.standardizedFileURL.path
-                            == playable.artifact.map { URL(fileURLWithPath: $0.videoPath).standardizedFileURL.path }
-                    }
-
-                if needsMirrorSwitch || needsPosterPush || needsDesktopVideoSwitch {
+                if needsMirrorSwitch {
                     MediaLibraryService.shared.activateTimeBakeVariant(itemID: itemID, variantID: playable.id)
-                    let displayIDs = binding.displayIDs
-                    let desktopVideoScreens = binding.desktopBakedVideoScreens
-                    let isRealtimeDesktop = binding.isRealtimeDesktop
-                    Task { @MainActor [weak self] in
-                        await self?.applySwitchedVariant(
-                            itemID: itemID,
-                            variant: playable,
-                            bundle: bundle,
-                            posterOnly: posterOnly,
-                            displayIDs: displayIDs,
-                            desktopVideoScreens: desktopVideoScreens,
-                            isRealtimeDesktop: isRealtimeDesktop,
-                            generation: generation,
-                            reason: reason
-                        )
+                    _ = ScreenSaverService.shared.syncFromDesktop(reason: "timeVariantSwitch:\(playable.id)", force: true)
+                }
+                for screen in binding.screens {
+                    let id = screen.wallpaperScreenIdentifier
+                    guard let key = presentationKey(on: screen, itemID: itemID, variant: playable) else { continue }
+                    bound.insert(id)
+                    if deliveries[id]?.key != key {
+                        deliveries[id]?.cancel()
+                        deliveries[id] = Delivery(key, playable)
                     }
+                    startDelivery(id, reason: reason)
                 }
             }
 
@@ -572,6 +574,10 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
                       !isVariantPlayable(upcoming, bundle: bundle, posterOnly: posterOnly) {
                 bakeMissingVariants(itemID: itemID, onlyVariantID: upcoming.id, respectBatteryGate: true)
             }
+        }
+
+        for id in Set(deliveries.keys).subtracting(bound) {
+            deliveries.removeValue(forKey: id)?.cancel()
         }
 
         // 2. 非活跃库条目：零文件覆盖，仅刷新当前时间对应的已就绪封面/镜像指针，使资料库网格随昼夜同步
@@ -658,107 +664,230 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
 
     // MARK: - 四端联动执行
 
-    private func applySwitchedVariant(
-        itemID: String,
-        variant: TimeBakeVariant,
-        bundle: TimeBakeBundle,
-        posterOnly: Bool,
-        displayIDs: [UInt32],
-        desktopVideoScreens: [NSScreen],
-        isRealtimeDesktop: Bool,
-        generation: UInt64,
-        reason: String
-    ) async {
-        guard generation == switchGeneration, !isTerminating else { return }
+    private func videoSource(_ variant: TimeBakeVariant) -> URL? {
+        guard let path = variant.artifact?.videoPath else { return nil }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        return SceneOfflineBakeService.isUsableBakedVideo(at: url) ? url : nil
+    }
 
-        if posterOnly || bundle.isStaticPosterOnly || variant.artifact == nil {
-            if let posterURL = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: itemID, variant: variant) {
-                await SceneOfflineBakeService.pushRealtimeStaticPosterToDisplays(
-                    posterURL,
-                    displayIDs: displayIDs,
-                    reason: "timeVariantSwitch:\(variant.id):\(reason)"
-                )
-                lastPushedPosterPathByItemID[itemID] = posterURL.path
+    private func presentationKey(on screen: NSScreen, itemID: String, variant: TimeBakeVariant) -> VariantPresentationKey? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              number.uint32Value != 0 else { return nil }
+        let bridge = WallpaperEngineXBridge.shared
+        let manager = VideoWallpaperManager.shared
+        let display = number.uint32Value
+        let owner: String
+        if bridge.currentWallpaperPath(for: screen) != nil {
+            guard let current = bridge.variantOwner(on: screen) else { return nil }
+            owner = current
+        } else {
+            guard let assigned = manager.assignedVideoURL(for: screen),
+                  let record = MediaLibraryService.shared.downloadRecord(for: itemID),
+                  record.allProtectedBakeArtifactURLs.contains(where: { $0.standardizedFileURL == assigned.standardizedFileURL }) else { return nil }
+            owner = "native"
+        }
+        var preserve = false
+        if #available(macOS 26.0, *), manager.isLockScreenEnabled {
+            if let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() {
+                preserve = WallpaperStoreSelectionProbe.currentSelection(displayUUIDs: [CFUUIDCreateString(nil, uuid) as String]) != .notSelected
+            } else { preserve = true }
+        }
+        let route = VariantSourceRoute.resolve(sync: manager.isSystemWallpaperSyncEnabled,
+            preserveExtension: preserve, hasVideo: videoSource(variant) != nil)
+        return .init(display: display, fingerprint: screen.wallpaperScreenFingerprint, owner: owner,
+                     item: itemID, variant: variant.id, version: variant.transitionSourceVersion, route: route)
+    }
+
+    /// A successful manual handoff already exposed this exact desktop. Never
+    /// make the freshly launched renderer disappear a second time.
+    func notePresentedScene(screenID: String, variant: TimeBakeVariant, viaExtension: Bool) {
+        guard isStarted, let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
+              let path = WallpaperEngineXBridge.shared.currentWallpaperPath(for: screen),
+              let record = SceneOfflineBakeService.downloadedRecord(forResolvedContentRoot: URL(fileURLWithPath: path)),
+              let key = presentationKey(on: screen, itemID: record.item.id, variant: variant),
+              viaExtension ? (key.route == .extensionVideo || key.route == .extensionImage) : key.route == .desktop else { return }
+        deliveries[screenID]?.cancel()
+        let entry = Delivery(key, variant)
+        entry.sourceReady = true
+        entry.finished = true
+        deliveries[screenID] = entry
+    }
+
+    func refreshPresentationRoutes() {
+        guard isStarted else { return }
+        reconcileActiveWallpapers(reason: "routeChanged")
+    }
+
+    func extensionActivated(replaced: Bool) {
+        guard isStarted else { return }
+        for (id, entry) in deliveries where entry.key.route == .extensionImage || entry.key.route == .extensionVideo {
+            if replaced && entry.finished {
+                deliveries[id] = nil
+            } else if !entry.finished {
+                entry.retry?.cancel()
+                entry.retry = nil
+                entry.attempts = 0
             }
-            _ = ScreenSaverService.shared.syncFromDesktop(reason: "timeVariantSwitch:\(variant.id)", force: true)
-            logger.info("switched poster time variant item=\(itemID, privacy: .public) variant=\(variant.id, privacy: .public) reason=\(reason, privacy: .public)")
+        }
+        refreshPresentationRoutes()
+    }
+
+    func resumePendingSamples() {
+        guard isStarted, deliveries.values.contains(where: { !$0.finished && $0.key.isScene && $0.sourceReady }) else { return }
+        // Foreground pause changes can be frequent. Do not rescan the library
+        // or republish media on each resume. Recheck ownership before sampling.
+        for (id, entry) in deliveries where entry.key.isScene && entry.sourceReady && !entry.finished {
+            startDelivery(id, reason: "sceneResumed")
+        }
+    }
+
+    private func startDelivery(_ id: String, reason: String) {
+        guard let entry = deliveries[id], !entry.finished, entry.task == nil, entry.retry == nil else { return }
+        entry.task = Task { @MainActor [weak self] in
+            defer { entry.task = nil }
+            guard let self, let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == id }) else { return }
+            await self.applySwitchedVariant(entry, on: screen, reason: reason)
+        }
+    }
+
+    private func retry(_ entry: Delivery, screenID: String, reason: String) {
+        let delays = [2, 8, 30]
+        guard entry.attempts < delays.count, deliveries[screenID] === entry else { return }
+        let delay = delays[entry.attempts]
+        entry.attempts += 1
+        entry.retry = Task { @MainActor [weak self, weak entry] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, let entry, self.deliveries[screenID] === entry else { return }
+            entry.retry = nil
+            self.startDelivery(screenID, reason: reason)
+        }
+    }
+
+    private func applySwitchedVariant(_ entry: Delivery, on screen: NSScreen, reason: String) async {
+        let id = screen.wallpaperScreenIdentifier
+        let key = entry.key, variant = entry.variant
+        let bridge = WallpaperEngineXBridge.shared, manager = VideoWallpaperManager.shared
+        let isCurrent: @MainActor () -> Bool = { [weak self] in
+            guard let self, self.isStarted, !self.isTerminating, !Task.isCancelled, self.deliveries[id] === entry,
+                  let live = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == id }),
+                  live.wallpaperScreenFingerprint == key.fingerprint,
+                  let record = MediaLibraryService.shared.downloadRecord(for: key.item), record.isActive,
+                  let bundle = record.timeBakeBundle, bundle.isEnabledAndActive,
+                  bundle.variant(id: key.variant)?.transitionSourceVersion == key.version else { return false }
+            return self.presentationKey(on: live, itemID: key.item, variant: variant) == key
+        }
+        guard isCurrent() else { return }
+        let video = videoSource(variant)
+        if key.owner == "native" {
+            // Native video owns its own extension sync/ack and sampling hold.
+            // Publishing from here as well would race its per-video generation.
+            guard let video else { return }
+            if manager.assignedVideoURL(for: screen)?.standardizedFileURL != video {
+                let poster = await ensureSceneBakePosterAndNotify(itemID: key.item, videoURL: video, variantID: key.variant)
+                guard isCurrent() else { return }
+                do {
+                    try await manager.applyVideoWallpaper(from: video, posterURL: poster, muted: manager.isMuted,
+                                                          targetScreens: [screen], animatedTransition: true)
+                } catch {
+                    if isCurrent() { retry(entry, screenID: id, reason: "videoRetry") }
+                    return
+                }
+            }
+            guard isCurrent(), manager.assignedVideoURL(for: screen)?.standardizedFileURL == video else { return }
+            entry.finished = true
+            _ = ScreenSaverService.shared.syncFromDesktop(reason: "timeVariantSwitch:\(key.variant)", force: true)
             return
         }
-
-        guard let artifact = variant.artifact else { return }
-        let videoURL = URL(fileURLWithPath: artifact.videoPath)
-        guard SceneOfflineBakeService.isUsableBakedVideo(at: videoURL) else { return }
-
-        let posterURL = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: itemID, variant: variant)
-
-        let resolvedPosterURL: URL?
-        if let posterURL {
-            resolvedPosterURL = posterURL
-        } else {
-            resolvedPosterURL = await ensureSceneBakePosterAndNotify(
-                itemID: itemID,
-                videoURL: videoURL,
-                variantID: variant.id
-            )
+        guard key.route != .disabled else { entry.finished = true; return }
+        if let expected = entry.desktopURL,
+           NSWorkspace.shared.desktopImageURL(for: screen)?.resolvingSymlinksInPath().standardizedFileURL != expected {
+            entry.sourceReady = false
         }
-
-        guard generation == switchGeneration, !isTerminating else { return }
-        // 1. 桌面端：实时渲染器本身跟随系统时间，绝不重启桌面进程；仅在桌面播放烘焙视频时平滑切源。
-        if !isRealtimeDesktop, !desktopVideoScreens.isEmpty {
-            do {
-                try await VideoWallpaperManager.shared.applyVideoWallpaper(
-                    from: videoURL,
-                    posterURL: resolvedPosterURL,
-                    muted: VideoWallpaperManager.shared.isMuted,
-                    targetScreens: desktopVideoScreens,
-                    animatedTransition: true
-                )
-            } catch {
-                logger.error("desktop baked video variant switch failed item=\(itemID, privacy: .public) err=\(error.localizedDescription, privacy: .public)")
+        let server = WallpaperExtensionSocketServer.shared
+        if let request = entry.requestID {
+            let status = server.contextRecoveryStatus(displayID: key.display, requestID: request)
+            guard status.current else { return } // newer source owns this screen
+            if status.failed { entry.requestID = nil; entry.sourceReady = false }
+            else if status.ready { entry.sourceReady = true }
+            else {
+                _ = server.replaySourceAfterContextRecovery(displayID: key.display, requestID: request)
+                retry(entry, screenID: id, reason: "awaitingReceipt")
+                return
             }
-        } else if isRealtimeDesktop,
-                  let resolvedPosterURL,
-                  !VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection,
-                  VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled,
-                  !displayIDs.isEmpty {
-            // 实时渲染桌面且未由动态锁屏接管时，同步更新系统静态桌面底图，让 macOS 菜单栏采样跟随当前昼夜时段。
-            await SceneOfflineBakeService.pushRealtimeStaticPosterToDisplays(
-                resolvedPosterURL,
-                displayIDs: displayIDs,
-                reason: "timeVariantSwitch:\(variant.id):\(reason)"
-            )
-            lastPushedPosterPathByItemID[itemID] = resolvedPosterURL.path
         }
-
-        guard generation == switchGeneration, !isTerminating else { return }
-
-        // 2. 动态锁屏端：无缝切到本地解码源
-        if #available(macOS 26.0, *),
-           VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection,
-           !displayIDs.isEmpty {
-            _ = await LockScreenWallpaperService.shared.switchActiveInstancesToLocalDecode(
-                videoURL: videoURL,
-                videoID: "\(itemID)_\(variant.id)",
-                displayIDs: displayIDs,
-                waitForReady: true
-            )
+        if !entry.sourceReady {
+            let result = await publish(entry, video: video, on: screen, isCurrent: isCurrent)
+            guard isCurrent() else { return }
+            AppLogger.info(.wallpaper, "[TimeVariant] 时段源回执", metadata: ["screenID": id, "variant": key.variant,
+                "route": key.route.rawValue, "result": String(describing: result), "reason": reason])
+            guard result == .ready else {
+                if result == .failed { entry.requestID = nil }
+                retry(entry, screenID: id, reason: "sourceRetry")
+                return
+            }
+            entry.sourceReady = true
+            entry.attempts = 0
         }
+        guard key.isScene else { entry.finished = true; return }
+        let canExpose: @MainActor () -> Bool = {
+            guard isCurrent() else { return false }
+            if let request = entry.requestID {
+                return server.contextRecoveryStatus(displayID: key.display, requestID: request).ready
+            }
+            guard let expected = entry.desktopURL else { return false }
+            return NSWorkspace.shared.desktopImageURL(for: screen)?.resolvingSymlinksInPath().standardizedFileURL == expected
+        }
+        let outcome = await bridge.sampleTimeVariant(on: screen, isCurrent: canExpose)
+        guard isCurrent() else { return }
+        AppLogger.info(.wallpaper, "[TimeVariant] 菜单栏采样窗口", metadata: ["screenID": id, "variant": key.variant,
+            "result": String(describing: outcome), "reason": reason])
+        switch outcome {
+        case .restored: entry.finished = true
+        case .unsupported: entry.finished = true // keep the old opaque window, never issue a hide command
+        case .deferred: break // resume / wake / unlock
+        case .failed: retry(entry, screenID: id, reason: "sampleRetry")
+        }
+    }
 
-        // 3. 动态屏保端：同步 screensaver.json
-        _ = ScreenSaverService.shared.syncFromDesktop(reason: "timeVariantSwitch:\(variant.id)", force: true)
-        logger.info("switched time variant item=\(itemID, privacy: .public) variant=\(variant.id, privacy: .public) realtimeDesktop=\(isRealtimeDesktop) reason=\(reason, privacy: .public)")
+    private func publish(_ entry: Delivery, video: URL?, on screen: NSScreen,
+                         isCurrent: @escaping @MainActor () -> Bool) async -> WallpaperSourceReadiness {
+        let key = entry.key
+        let timeout: TimeInterval = VideoWallpaperManager.shared.isLockScreenExtensionActive
+            || WallpaperExtensionSocketServer.shared.hasActivePipeline(for: key.display) ? 12 : 1
+        let onEnqueued: @MainActor (String) -> Void = { entry.requestID = $0 }
+        if key.route == .extensionVideo {
+            guard let video else { return .failed }
+            let results = await LockScreenWallpaperService.shared.publishLocalDecodeSource(
+                videoURL: video, videoID: "\(key.item)_\(key.variant)", displayIDs: [key.display],
+                waitForReady: true, readyTimeout: timeout, onEnqueued: onEnqueued, isCurrent: isCurrent)
+            return results?[key.display] ?? .failed
+        }
+        var poster = VideoThumbnailCache.shared.timeVariantHDPoster(itemID: key.item, variant: entry.variant)
+        if poster == nil, let video {
+            poster = await ensureSceneBakePosterAndNotify(itemID: key.item, videoURL: video, variantID: key.variant)
+        }
+        guard isCurrent(), let poster,
+              let image = WallpaperEngineXBridge.shared.adaptedTimePoster(poster, on: screen, itemID: key.item, variant: entry.variant),
+              isCurrent() else { return .failed }
+        if key.route == .extensionImage {
+            do {
+                let results = try await LockScreenWallpaperService.shared.publishStaticImageSource(
+                    imageURL: image, displayIDs: [key.display], alreadyCropped: key.isScene,
+                    waitForReady: true, readyTimeout: timeout, onEnqueued: onEnqueued, isCurrent: isCurrent)
+                return results[key.display] ?? .failed
+            } catch { return .failed }
+        }
+        guard key.route == .desktop, await SceneOfflineBakeService.applyTransitionPosterAsSystemDesktop(
+            image, screens: [screen], reason: "timeVariantSwitch:\(key.variant)"), isCurrent() else { return .failed }
+        entry.desktopURL = image.resolvingSymlinksInPath().standardizedFileURL
+        return .ready
     }
 
     // MARK: - 活跃壁纸解析与优先级排序
 
     private struct ActiveDisplayBinding {
-        var displayIDs: [UInt32] = []
-        var desktopBakedVideoScreens: [NSScreen] = []
+        var screens: [NSScreen] = []
         var isRealtimeDesktop: Bool = false
-
-        var isDesktopPlayingBakedVideo: Bool {
-            !desktopBakedVideoScreens.isEmpty
-        }
     }
 
     private func resolveActiveDisplayBindings() -> [String: ActiveDisplayBinding] {
@@ -767,8 +896,6 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
         guard !records.isEmpty else { return map }
 
         for screen in NSScreen.screens {
-            let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
-
             // 路径 A：实时 Scene / Web 渲染器
             if let livePath = WallpaperEngineXBridge.shared.currentWallpaperPath(for: screen),
                !livePath.isEmpty {
@@ -779,9 +906,7 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
                 }) {
                     var binding = map[record.item.id] ?? ActiveDisplayBinding()
                     binding.isRealtimeDesktop = true
-                    if let displayID, !binding.displayIDs.contains(displayID) {
-                        binding.displayIDs.append(displayID)
-                    }
+                    binding.screens.append(screen)
                     map[record.item.id] = binding
                     continue
                 }
@@ -794,10 +919,7 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
                     rec.allProtectedBakeArtifactURLs.contains(where: { $0.standardizedFileURL.path == stdPath })
                 }) {
                     var binding = map[record.item.id] ?? ActiveDisplayBinding()
-                    binding.desktopBakedVideoScreens.append(screen)
-                    if let displayID, !binding.displayIDs.contains(displayID) {
-                        binding.displayIDs.append(displayID)
-                    }
+                    binding.screens.append(screen)
                     map[record.item.id] = binding
                 }
             }
@@ -929,6 +1051,19 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
         }
 
         let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: Notification.Name("WaifuX.variantSourceReceipt"), object: nil, queue: nil) { [weak self] note in
+            guard let display = note.userInfo?["displayID"] as? UInt32,
+                  let request = note.userInfo?["requestID"] as? String else { return }
+            Task { @MainActor in
+                guard let self, let (id, entry) = self.deliveries.first(where: { $0.value.key.display == display }),
+                      entry.requestID == request, entry.task == nil, !entry.finished,
+                      WallpaperExtensionSocketServer.shared.contextRecoveryStatus(displayID: display, requestID: request).ready else { return }
+                entry.retry?.cancel()
+                entry.retry = nil
+                entry.attempts = 0
+                self.startDelivery(id, reason: "lateSourceReady")
+            }
+        })
         for name in [Notification.Name.NSSystemClockDidChange, Notification.Name.NSSystemTimeZoneDidChange] {
             observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in

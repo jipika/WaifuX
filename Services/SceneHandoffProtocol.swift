@@ -68,6 +68,7 @@ struct SceneHandoffStatus: Decodable, Equatable, Sendable {
     let generation: UInt64?
     let contentIdentity: String?
     let acceptedSeq: UInt64?
+    let restoredSampleSeq: UInt64?
     let phase: String
     let contentPrepared: Bool?
     let windowOrdered: Bool?
@@ -182,6 +183,65 @@ struct SceneHandoffCommand: Equatable, Sendable {
             minimumAcceptedSeq: commandSeq
         )
     }
+}
+
+/// One expiring sidecar request for an already presented scene. Unlike a show
+/// command it cannot reload content or replace a pending control file.
+struct SceneDesktopSample: Codable, Equatable, Sendable {
+    let sessionId: String
+    let pid: Int32
+    let requestId: String
+    let generation: UInt64
+    let contentIdentity: String
+    let acceptedSeq: UInt64
+    let sampleSeq: UInt64
+    let expiresAtMs: UInt64
+
+    init?(status: SceneHandoffStatus, session: String, pid: Int32,
+          owner: SceneScreenOwnershipTable.Token, accepted: UInt64, sequence: UInt64, now: Date) {
+        guard status.capabilities.contains("desktop-sample-v1"), status.pid == pid,
+              let identity = status.contentIdentity, !identity.isEmpty,
+              accepted > 0, status.acceptedSeq == accepted, sequence > (status.restoredSampleSeq ?? 0),
+              SceneHandoffProtocol.evaluate(status, expected: .init(
+                sessionID: session, requestID: owner.requestID, generation: owner.generation,
+                contentIdentity: identity, minimumAcceptedSeq: accepted)) == .ready else { return nil }
+        self.pid = pid
+        sessionId = session
+        requestId = owner.requestID
+        generation = owner.generation
+        contentIdentity = identity
+        acceptedSeq = accepted
+        sampleSeq = sequence
+        expiresAtMs = UInt64(now.timeIntervalSince1970 * 1000) + 1600
+    }
+
+    func restored(by status: SceneHandoffStatus) -> Bool {
+        status.pid == pid && status.acceptedSeq == acceptedSeq && status.restoredSampleSeq == sampleSeq
+            && SceneHandoffProtocol.evaluate(status, expected: .init(
+                sessionID: sessionId, requestID: requestId, generation: generation,
+                contentIdentity: contentIdentity, minimumAcceptedSeq: acceptedSeq)) == .ready
+    }
+}
+
+/// Publication and desktop exposure have different completion evidence.
+enum VariantSourceRoute: String, Sendable {
+    case disabled, desktop, extensionImage, extensionVideo
+
+    static func resolve(sync: Bool, preserveExtension: Bool, hasVideo: Bool) -> Self {
+        if preserveExtension { return hasVideo ? .extensionVideo : .extensionImage }
+        return sync ? .desktop : .disabled
+    }
+}
+
+struct VariantPresentationKey: Equatable, Sendable {
+    let display: UInt32
+    let fingerprint: String
+    let owner: String
+    let item: String
+    let variant: String
+    let version: String
+    let route: VariantSourceRoute
+    var isScene: Bool { owner.hasPrefix("scene:") }
 }
 
 // MARK: - 内容 / 属性 / 几何身份

@@ -432,6 +432,9 @@ final class WallpaperEngineXBridge: ObservableObject {
         var nextSeq: UInt64
     }
     fileprivate var sceneHandoffSessions: [String: SceneHandoffSession] = [:]
+    private var activeDesktopSamples: [String: pid_t] = [:]
+    private var nextDesktopSample: UInt64 = 0
+    private var presentedSceneOwners: [String: WallpaperCrossTypeTransitionCoordinator.RequestToken] = [:]
     /// 每屏请求所有权：同屏最新请求胜出，不相交屏互不取消。
     fileprivate var sceneOwnership = SceneScreenOwnershipTable()
     /// 正在进行 Scene 交接的屏（判断新请求与旧请求是否相交）。
@@ -1866,6 +1869,13 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             sceneHandoffSettled = true
             endSceneHandoff(tx)
+            for id in readyIDs {
+                presentedSceneOwners[id] = tx.crossTypeRequest
+                if tx.desktopScreenIDs.contains(id), let variant = tx.initialVariant {
+                    WallpaperTimeVariantScheduler.shared.notePresentedScene(
+                        screenID: id, variant: variant, viaExtension: tx.publishedSourceScreenIDs.contains(id))
+                }
+            }
         }
 
         // 全局同步不能把“一块屏成功”当成成功：必须让全局协调器回滚到上一张，
@@ -2401,6 +2411,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         // 启动了新进程，延迟闭包中的 self.screenProcesses 可能包含新进程，导致新进程被错误暂停。
         let currentPIDs = screenProcesses.mapValues { $0.pid }
         for (screenID, pid) in currentPIDs {
+            if activeDesktopSamples[screenID] == pid { continue }
             let result = kill(pid, SIGSTOP)
             print("[WallpaperEngineXBridge] 暂停渲染 屏幕 \(screenID) (pid=\(pid))")
             logRendererSignal(
@@ -2440,6 +2451,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
         perScreenPausedScreenIDs.removeAll()
         isExternalPaused = false
+        WallpaperTimeVariantScheduler.shared.resumePendingSamples()
         updateRendererAudioControls(paused: false)
         // 恢复前是否启用过 relay → 根据当前壁纸的 project.json 重新检测启动
         if wasAudioRelayActiveBeforePause || wasMediaRelayActiveBeforePause, let path = lastWallpaperPath {
@@ -2555,6 +2567,13 @@ final class WallpaperEngineXBridge: ObservableObject {
 
         // scene：有独立 wallpaper-wgpu 进程，按屏 SIGSTOP
         if let info = screenProcesses[screenID] {
+            if activeDesktopSamples[screenID] == info.pid {
+                // Freeze only after this same window has returned. A resume
+                // during the hold removes the intent before it can fire.
+                perScreenPausedScreenIDs.insert(screenID)
+                updateExternalPausedStateFromPerScreenPauses()
+                return
+            }
             let result = kill(info.pid, SIGSTOP)
             perScreenPausedScreenIDs.insert(screenID)
             print("[WallpaperEngineXBridge] 暂停渲染 屏幕 \(screenID) (pid=\(info.pid))")
@@ -2605,6 +2624,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 result: result
             )
             updateExternalPausedStateFromPerScreenPauses()
+            WallpaperTimeVariantScheduler.shared.resumePendingSamples()
             return
         }
 
@@ -2770,6 +2790,7 @@ final class WallpaperEngineXBridge: ObservableObject {
     /// 热切换所有在线 Scene（wallpaper-wgpu）与 Web（wallpaperengine-cli）窗口的沉浸层级。
     func setImmersionMode(_ enabled: Bool) {
         isImmersionModeActive = enabled
+        if !enabled { WallpaperTimeVariantScheduler.shared.resumePendingSamples() }
         for info in screenProcesses.values where info.process.isRunning {
             if let immersionURL = info.immersionControlURL {
                 writeImmersionControl(url: immersionURL, enabled: enabled)
@@ -6351,6 +6372,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         // 27.2 公开的多屏桌面层回归集中在后者，所以只在窗口确实不在当前 Space 时记下这个开关。
         let separateSpaces = WaifuXPreferences.shared.bool(forKey: "spans-displays") == false
         for info in screenProcesses.values {
+            guard activeDesktopSamples[info.screenID] != info.pid else { continue }
             let visible = Self.rendererProcessHasOnscreenWindow(pid: info.pid)
             if !visible {
                 AppLogger.error(.wallpaper, "Renderer reassert on space change", metadata: [
@@ -6376,6 +6398,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 guard let self else { return }
                 // 该 pid 已不再是此屏的活跃进程（被热切换/重启替换）就停止
                 guard self.screenProcesses[screenID]?.pid == pid else { return }
+                guard self.activeDesktopSamples[screenID] != pid else { continue }
                 guard !Self.rendererProcessHasOnscreenWindow(pid: pid) else { continue }
                 Self.raiseRendererProcessWindowsIfNeeded(pid: pid)
             }
@@ -7419,6 +7442,7 @@ struct SceneHandoffTransaction {
     var publishedSourceScreenIDs: Set<String> = []
     var samplingScreenIDs: Set<String> { desktopScreenIDs }
     var desktopConfirmedAt: Date?
+    var initialVariant: TimeBakeVariant?
     let startedAt: Date
 
     func owner(for screenID: String) -> SceneTransitionPosterPresenter.Owner? {
@@ -7433,6 +7457,85 @@ enum SceneHandoffScreenResult: Equatable {
 }
 
 extension WallpaperEngineXBridge {
+    /// Read-only ownership check: a time change must never claim a new
+    /// cross-type request, supersede a manual switch or restart a renderer.
+    func variantOwner(on screen: NSScreen) -> String? {
+        let id = screen.wallpaperScreenIdentifier
+        guard !sceneHandoffInFlightScreenIDs.contains(id), let state = screenRenderStates[id] else { return nil }
+        switch state.renderKind {
+        case .web:
+            guard let owner = webCrossTypeRequests[id],
+                  WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(owner, screenID: id) else { return nil }
+            return "web:\(owner.generationsByScreen[id] ?? 0)"
+        case .scene:
+            guard let owner = presentedSceneOwners[id],
+                  WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(owner, screenID: id),
+                  let session = sceneHandoffSessions[id], let request = sceneOwnership.owners[id],
+                  let process = screenProcesses[id], process.pid == session.pid, process.process.isRunning else { return nil }
+            return "scene:\(session.sessionID):\(request)"
+        }
+    }
+
+    func adaptedTimePoster(_ poster: URL, on screen: NSScreen, itemID: String, variant: TimeBakeVariant) -> URL? {
+        guard let state = renderState(for: screen) else { return nil }
+        guard state.renderKind == .scene else { return poster }
+        let crop = Self.cropArguments(sceneInitialCropLayout(screen: screen, path: state.path),
+                                      colorHex: DisplayCropSettingsStore.shared.settings(for: screen).letterboxColorHex)
+        let size = WallpaperPosterGeometry.evenPixelSize(widthPoints: screen.frame.width,
+            heightPoints: screen.frame.height, scale: screen.backingScaleFactor)
+        let spec = SceneTransitionPosterSpec(itemID: itemID, pixelWidth: size.width, pixelHeight: size.height,
+            backingScale: Double(screen.backingScaleFactor), cropSignature: crop.signature,
+            timeVariantID: variant.id, timeVariantSourceVersion: variant.transitionSourceVersion)
+        return VideoThumbnailCache.shared.adoptSceneTransitionPoster(fromExistingPoster: poster, spec: spec)
+    }
+
+    enum SampleResult { case restored, deferred, unsupported, failed }
+
+    func sampleTimeVariant(on screen: NSScreen, isCurrent: @escaping @MainActor () -> Bool) async -> SampleResult {
+        let id = screen.wallpaperScreenIdentifier
+        guard isCurrent(), let session = sceneHandoffSessions[id], let request = sceneOwnership.owners[id],
+              let generation = sceneOwnership.generations[id], screenProcesses[id]?.pid == session.pid,
+              activeDesktopSamples[id] == nil else { return .failed }
+        guard !isDisplayAsleep, !isImmersionModeActive, !isPaused(screenID: id),
+              !VideoWallpaperManager.shared.isScreenLocked, !Self.isProcessStopped(pid: session.pid) else { return .deferred }
+        guard let status = SceneHandoffStatus.read(from: session.statusURL) else { return .failed }
+        guard status.capabilities.contains("desktop-sample-v1") else { return .unsupported }
+        nextDesktopSample &+= 1
+        guard let sample = SceneDesktopSample(status: status, session: session.sessionID, pid: session.pid,
+            owner: .init(requestID: request, screenID: id, generation: generation),
+            accepted: session.nextSeq - 1, sequence: nextDesktopSample, now: Date()) else { return .failed }
+        let url = session.statusURL.appendingPathExtension("sample")
+        do { try JSONEncoder().encode(sample).write(to: url, options: .atomic) }
+        catch { return .failed }
+        activeDesktopSamples[id] = session.pid
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            activeDesktopSamples[id] = nil
+            if screenProcesses[id]?.pid == session.pid, sceneHandoffSessions[id]?.sessionID == session.sessionID,
+               perScreenPausedScreenIDs.contains(id), !isSettingWallpaper, !isTerminating {
+                pauseWallpaper(for: id, reason: "deferredUntilDesktopRestore")
+            }
+        }
+        // Keep the pause barrier even when a newer request cancels the caller.
+        // Sidecar validity is 1.6s; the renderer restores itself after 400ms.
+        let deadline = ContinuousClock.now + .milliseconds(2400)
+        var revoked = false
+        while ContinuousClock.now < deadline {
+            if !revoked && (!isCurrent() || isDisplayAsleep || isImmersionModeActive || VideoWallpaperManager.shared.isScreenLocked) {
+                revoked = true
+                try? FileManager.default.removeItem(at: url)
+            }
+            if let reply = SceneHandoffStatus.read(from: session.statusURL), sample.restored(by: reply) {
+                return revoked ? .deferred : .restored
+            }
+            if screenProcesses[id]?.pid != session.pid { return .failed }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { continuation.resume() }
+            }
+        }
+        return revoked || isPaused(screenID: id) ? .deferred : .failed
+    }
+
     /// 初始裁剪：与实时启动传给渲染器的 `--crop` / `--crop-viewport` 完全一致。
     fileprivate func sceneInitialCropLayout(screen: NSScreen, path: String) -> (crop: UnitRect, viewport: UnitRect, presentation: Bool, tiled: Bool)? {
         let cropSettings = DisplayCropSettingsStore.shared.settings(for: screen)
@@ -7506,7 +7609,10 @@ extension WallpaperEngineXBridge {
 
     /// 视频 / 静态图 / Web 接管或停止某屏时：该屏 Scene 请求作废，过渡图收掉。
     func releaseSceneHandoff(screenIDs: [String], reason: String) {
-        for id in screenIDs { sceneOwnership.invalidate(screenID: id) }
+        for id in screenIDs {
+            sceneOwnership.invalidate(screenID: id)
+            presentedSceneOwners[id] = nil
+        }
         SceneTransitionPosterPresenter.shared.releaseScreens(screenIDs, reason: reason)
     }
 
@@ -7565,6 +7671,8 @@ extension WallpaperEngineXBridge {
         }
 
         let prepareStarted = Date()
+        if let bundle = SceneOfflineBakeService.downloadedRecord(forResolvedContentRoot: URL(fileURLWithPath: resolvedPath))?.timeBakeBundle,
+           bundle.isEnabledAndActive { tx.initialVariant = bundle.targetVariant(at: .now) }
         let outcomes = await SceneOfflineBakeService.prepareTransitionPosters(
             contentRoot: URL(fileURLWithPath: resolvedPath),
             effectiveProperties: effective,
