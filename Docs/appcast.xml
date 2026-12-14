@@ -6,15 +6,15 @@
     <description>WaifuX Updates</description>
     <language>zh</language>
     <item>
-      <title>Version 38.0.166</title>
-      <sparkle:version>38.0.166</sparkle:version>
-      <sparkle:shortVersionString>38.0.166</sparkle:shortVersionString>
-      <pubDate>Thu, 10 Dec 2026 18:17:32 +0800</pubDate>
+      <title>Version 38.0.167</title>
+      <sparkle:version>38.0.167</sparkle:version>
+      <sparkle:shortVersionString>38.0.167</sparkle:shortVersionString>
+      <pubDate>Mon, 14 Dec 2026 16:10:00 +0800</pubDate>
       <description><![CDATA[
-<h3>WaifuX 38.0.166</h3><ul><li><strong>🐛 fix(窗口): 修复非主窗口请求误弹主窗口与 Dock 图标闪现 (4843d4f5)</strong><ul><li>菜单栏或 URL scheme 冷启动时先按请求类型切到 accessory，并在 didFinishLaunching 同步解析 GURL 事件、1.5 秒内屏蔽系统顺带发出的 reopen，避免打开设置/调度器/检查更新把主界面连带拉起。</li><li>设置窗口只以 orderFrontRegardless 提到最前，配合后台 Helper 让出 activation，不再翻出压在其他应用之后的主窗口。</li><li>库、番剧、下载等重数据延后到首次打开主窗口才恢复以缩短冷启动耗时，壁纸缓存清理随之挪进主窗口路径。</li><li>另补充动漫规则校验：api 号去除首尾空白且不再封顶 9，请求模板中的变量按白名单拦截未知引用。</li></ul></li></ul>
+<h3>WaifuX 38.0.167</h3><ul><li>🐛 fix(设置): 将超分辨率模式默认值改为关闭 (2a479862)</li><li><strong>✨ feat(烘焙): 支持壁纸按昼夜时段多版本烘焙与自动切换 (4b7cead3)</strong><ul><li>原烘焙链路一个壁纸只产出一份 MP4，时段变化时画面无法跟随切换。引入 WallpaperTimeVariantScheduler 与 TimeBakeBundle，按 day/night/dawn/dusk 等变体分别烘焙并零覆盖保留各产物，sceneBakeArtifact 退化为当前活跃变体的兼容镜像指针。后台代理注册 probe、setMode、锁定变体、补烘等 IPC 通道，并在 helper 启停与状态快照中接入调度器生命周期。</li><li>同时修正 Workshop 工程的视频解析：project.json 的 type 为空时按 file/preset 判定 web 工程，且 web 工程内的页面素材视频不再被误当主视频；主视频解析优先 mp4/mov/m4v 并跳过 0 字节占位文件。另新增 .openidea 忽略项排除 IDE 用户态文件。</li></ul></li></ul>
       ]]></description>
       <enclosure
-        url="https://github.com/jipika/WaifuX/releases/download/v38.0.166/WaifuX.dmg"
+        url="https://github.com/jipika/WaifuX/releases/download/v38.0.167/WaifuX.dmg"
         type="application/octet-stream"
         length="0"
       />
