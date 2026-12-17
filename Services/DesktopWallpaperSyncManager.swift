@@ -4,7 +4,8 @@ import AppKit
 /// 桌面壁纸跨 Space 同步管理器
 ///
 /// macOS 的 `NSWorkspace.setDesktopImageURL` 默认只更新当前 active Space 的壁纸。
-/// 即使在 options 中传入 `allSpaces: true`，已有 Spaces 仍可能不同步。
+/// 即使传入 `NSWorkspaceDesktopImageAllSpacesKey: true` 写入所有已有 Spaces，
+/// 用户后续新建的 Space 或异常状态下的 Space 仍可能不同步。
 ///
 /// 解决思路：
 /// 1. 监听 `activeSpaceDidChangeNotification`，当用户切换到另一个 Space 时，
@@ -648,13 +649,21 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
 
-            // 如果该屏幕属于视频壁纸目标，同步其 poster（不再跳过，确保所有 Spaces 都正确）
+            // 如果该屏幕属于视频壁纸目标，同步其本地 poster（不再跳过，确保所有 Spaces 都正确）
             if videoManager.hasActiveWallpaper(on: screen),
-               let posterURL = videoManager.posterURL(for: screen),
-               videoManager.isVideoWallpaperActive {
+               videoManager.isVideoWallpaperActive,
+               let posterURL = resolvedLocalVideoPosterURL(
+                   for: screen,
+                   screenID: screenID,
+                   fingerprint: fingerprint,
+                   videoManager: videoManager
+               ) {
                 // ⚠️ 动态锁屏启用时跳过 poster 同步，避免触发 setDesktopImageURL 导致系统重置扩展选择
                 if shouldSkipStaticDesktopWrites {
                     print("[DesktopWallpaperSyncManager] [\(source)] 🔒 动态锁屏已启用，跳过 poster 同步 for screen \(screen.localizedName)")
+                } else if source == "spaceChange",
+                          Self.desktopPathsMatch(workspace.desktopImageURL(for: screen), posterURL) {
+                    // 当前 Space 已与目标底图一致（NSWorkspaceDesktopImageAllSpacesKey 已生效），避免切 Space 重复写入。
                 } else {
                     do {
                         let writeStart = Date()
@@ -676,6 +685,13 @@ final class DesktopWallpaperSyncManager {
                         }
                         print("[DesktopWallpaperSyncManager] [\(source)] Synced video poster for screen \(screen.localizedName)")
                     } catch {
+                        AppLogger.error(.wallpaper, "Desktop wallpaper sync failed", metadata: [
+                            "source": source,
+                            "screen": screen.localizedName,
+                            "kind": "videoPoster",
+                            "url": posterURL.lastPathComponent,
+                            "error": error.localizedDescription
+                        ])
                         print("[DesktopWallpaperSyncManager] [\(source)] Failed to sync poster for screen \(screen.localizedName): \(error)")
                     }
                 }
@@ -748,6 +764,15 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
 
+            guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
+                continue
+            }
+
+            if source == "spaceChange",
+               Self.desktopPathsMatch(workspace.desktopImageURL(for: screen), url) {
+                continue
+            }
+
             do {
                 let writeStart = Date()
                 // 使用 setDesktopImageURLForAllSpaces 确保所有 Spaces 同步，
@@ -772,6 +797,13 @@ final class DesktopWallpaperSyncManager {
                 }
                 print("[DesktopWallpaperSyncManager] [\(source)] Synced static wallpaper for screen \(screen.localizedName)")
             } catch {
+                AppLogger.error(.wallpaper, "Desktop wallpaper sync failed", metadata: [
+                    "source": source,
+                    "screen": screen.localizedName,
+                    "kind": "staticWallpaper",
+                    "url": url.lastPathComponent,
+                    "error": error.localizedDescription
+                ])
                 print("[DesktopWallpaperSyncManager] [\(source)] Failed to sync wallpaper for screen \(screen.localizedName): \(error)")
             }
         }
@@ -789,5 +821,31 @@ final class DesktopWallpaperSyncManager {
         } else {
             AppLogger.debug(.ui, "Desktop wallpaper sync completed", metadata: logMetadata)
         }
+    }
+
+    private static func desktopPathsMatch(_ current: URL?, _ expected: URL) -> Bool {
+        guard let current else { return false }
+        return current.resolvingSymlinksInPath().standardizedFileURL.path
+            == expected.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func resolvedLocalVideoPosterURL(
+        for screen: NSScreen,
+        screenID: String,
+        fingerprint: String,
+        videoManager: VideoWallpaperManager
+    ) -> URL? {
+        let candidates: [URL?] = [
+            lastSetImageURLByScreen[screenID],
+            WallpaperScreenIdentity.value(in: lastSetImageURLByFingerprint, forFingerprint: fingerprint),
+            videoManager.posterURL(for: screen)
+        ]
+        for candidate in candidates {
+            guard let url = candidate,
+                  url.isFileURL,
+                  FileManager.default.fileExists(atPath: url.path) else { continue }
+            return url
+        }
+        return nil
     }
 }

@@ -73,8 +73,18 @@ final class WallpaperPrefs: @unchecked Sendable {
     /// 上次已写入日志的 videoID，用于 `updateCurrentVideo` 只记录真实变化。
     private let lastLoggedVideoIDLock = OSAllocatedUnfairLock<String?>(initialState: nil)
 
-    private static var sharedContainerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.waifux.app")
+    private static let cachedContainerURL = OSAllocatedUnfairLock<URL?>(initialState: nil)
+
+    /// 进程级缓存 App Group 容器路径：避免每次日志写入/命令轮询都发起 containermanagerd XPC。
+    static var sharedContainerURL: URL? {
+        if let cached = cachedContainerURL.withLock({ $0 }) {
+            return cached
+        }
+        guard let resolved = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.waifux.app") else {
+            return nil
+        }
+        cachedContainerURL.withLock { if $0 == nil { $0 = resolved } }
+        return resolved
     }
 
     private static var prefsURL: URL? {

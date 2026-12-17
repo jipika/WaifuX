@@ -858,7 +858,8 @@ final class StaticImageWallpaperOverlayManager {
                 }
                 // 锁屏期间维持旧行为：动态锁屏镜像依赖静态 overlay 展示锁屏壁纸。
                 if VideoWallpaperManager.shared.isScreenLocked {
-                    window.orderFront(nil)
+                    window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+                    window.orderFrontRegardless()
                     continue
                 }
                 // 动态壁纸在播时静态 overlay 不得抢前台：跨类型切换遗漏清理的残留
@@ -877,7 +878,8 @@ final class StaticImageWallpaperOverlayManager {
                     ])
                     continue
                 }
-                window.orderFront(nil)
+                window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+                window.orderFrontRegardless()
             }
         }
     }

@@ -118,7 +118,15 @@ class LocalizationService: ObservableObject {
 
     // 本地化字符串
     func t(_ key: String) -> String {
-        AnimeFeatureLocalization.value(key, language: currentLanguage)
+        #if !WAIFUX_HELPER
+        if let value = DeskStudioLocalization.value(key, language: currentLanguage) {
+            return value
+        }
+        #else
+        // 桌搭工坊只在主程序 UI 进程呈现，Helper 不编入其文案表。
+        _ = currentLanguage
+        #endif
+        return AnimeFeatureLocalization.value(key, language: currentLanguage)
             ?? translations[currentLanguage]?[key] ?? translations[.english]?[key] ?? key
     }
 }
@@ -1208,6 +1216,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "nav.myMedia": "MI BIBLIOTECA",
         "nav.messages": "MENSAJES",
         "statusbar.showWindow": "Mostrar ventana",
+        "desk.statusbar.open": "Estudio de escritorio",
         "statusbar.releaseMemory": "Liberar memoria del navegador",
         "statusbar.pauseWallpaper": "Pausar fondo",
         "statusbar.resumeWallpaper": "Reanudar fondo",
@@ -2865,7 +2874,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "iconStudio.empty.noRemoteResults": "No se encontraron iconos; prueba editar el alias o usar el creador local.",
         "iconStudio.empty.noBundled": "No hay iconos .icns integrados en esta app.",
         "iconStudio.empty.noFavorites": "Todavía no tienes iconos favoritos.",
-        "iconStudio.empty.noHistory": "El historial de aplicaciones está vacío.",
+        "iconStudio.empty.noHistory": "Todavía no hay historial de iconos para esta app.",
         "iconStudio.creator.dropReplace": "Suelta otra imagen para reemplazar",
         "iconStudio.creator.dropHint": "Arrastra cualquier imagen PNG, JPG o WEBP",
         "iconStudio.creator.formats": "Se ajustará automáticamente a Squircle 1024px",
@@ -3191,6 +3200,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "nav.messages": "MESSAGES",
         // Status bar
         "statusbar.showWindow": "Show Window",
+        "desk.statusbar.open": "Desk Studio",
         "statusbar.releaseMemory": "Release Browser Memory",
         "statusbar.pauseWallpaper": "Pause Wallpaper",
         "statusbar.resumeWallpaper": "Resume Wallpaper",
@@ -4920,7 +4930,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "iconStudio.empty.noRemoteResults": "No matching icons found; try editing the search alias or use Local Creator.",
         "iconStudio.empty.noBundled": "No bundled .icns icons found in this app.",
         "iconStudio.empty.noFavorites": "No favorite icons saved yet.",
-        "iconStudio.empty.noHistory": "Application icon history is empty.",
+        "iconStudio.empty.noHistory": "No icon history for this app yet.",
         "iconStudio.creator.dropReplace": "Drop another image to replace",
         "iconStudio.creator.dropHint": "Drop any PNG, JPG, or WEBP image",
         "iconStudio.creator.formats": "Auto-framed into a 1024px macOS squircle",
@@ -5220,6 +5230,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "nav.messages": "消息",
         // Status bar
         "statusbar.showWindow": "显示主窗口",
+        "desk.statusbar.open": "桌搭工坊",
         "statusbar.releaseMemory": "释放浏览内存",
         "statusbar.pauseWallpaper": "暂停动态壁纸",
         "statusbar.resumeWallpaper": "继续动态壁纸",
@@ -6950,7 +6961,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "iconStudio.empty.noRemoteResults": "未搜到对应在线图标，可尝试修改「搜索别名」或切换到「本地制标」。",
         "iconStudio.empty.noBundled": "该应用内未找到额外的 .icns 备用图标。",
         "iconStudio.empty.noFavorites": "暂无收藏图标，悬停任意在线或自制图标即可收藏。",
-        "iconStudio.empty.noHistory": "暂无应用替换历史记录。",
+        "iconStudio.empty.noHistory": "该应用暂无图标替换历史记录。",
         "iconStudio.creator.dropReplace": "拖入新图片可替换素材",
         "iconStudio.creator.dropHint": "拖入任意 PNG、JPG 或 WEBP 图片",
         "iconStudio.creator.formats": "自动生成 1024px macOS Squircle 规范图标",
@@ -7251,6 +7262,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "nav.messages": "メッセージ",
         // Status bar
         "statusbar.showWindow": "メインウィンドウを表示",
+        "desk.statusbar.open": "デスクスタジオ",
         "statusbar.releaseMemory": "ブラウズメモリを解放",
         "statusbar.pauseWallpaper": "動的壁紙を一時停止",
         "statusbar.resumeWallpaper": "動的壁紙を再開",
@@ -8980,7 +8992,7 @@ private let translations: [LocalizationService.Language: [String: String]] = [
         "iconStudio.empty.noRemoteResults": "一致するアイコンがありません。エイリアス変更かローカル作成をお試しください。",
         "iconStudio.empty.noBundled": "このアプリには追加の .icns アイコンが含まれていません。",
         "iconStudio.empty.noFavorites": "お気に入りアイコンはまだありません。",
-        "iconStudio.empty.noHistory": "変更履歴はまだありません。",
+        "iconStudio.empty.noHistory": "このアプリのアイコン変更履歴はまだありません。",
         "iconStudio.creator.dropReplace": "新しい画像をドロップして差し替え",
         "iconStudio.creator.dropHint": "PNG / JPG / WEBP 画像をドロップ",
         "iconStudio.creator.formats": "1024px macOS Squircle 形式で自動生成",

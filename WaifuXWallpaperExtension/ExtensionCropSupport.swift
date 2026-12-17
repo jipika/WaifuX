@@ -274,9 +274,38 @@ enum ExtCropLayers {
             return false
         }
         let fullRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        var changed = viewportLayer.frame != viewportFrame
-            || rootLayer.backgroundColor != layout.letterboxColor
-            || contentLayers.contains { $0.contentsScale != contentsScale || $0.contentsGravity != .resize }
+        let viewportBounds = CGRect(origin: .zero, size: geometry.viewportRect.size)
+        var changed = !rectsApproximatelyEqual(viewportLayer.frame, viewportFrame)
+            || !rectsApproximatelyEqual(viewportLayer.bounds, viewportBounds)
+            || !colorsEqual(rootLayer.backgroundColor, layout.letterboxColor)
+            || !rootLayer.masksToBounds
+            || rootLayer.contentsGravity != .resize
+            || rootLayer.contentsRect != fullRect
+            || rootLayer.contentsCenter != fullRect
+            || !viewportLayer.masksToBounds
+            || abs(viewportLayer.contentsScale - contentsScale) > 0.001
+            || contentLayers.contains {
+                abs($0.contentsScale - contentsScale) > 0.001
+                    || $0.contentsGravity != .resize
+                    || $0.contentsRect != fullRect
+                    || $0.contentsCenter != fullRect
+            }
+        let existingTileWrappers = viewportLayer.sublayers?.filter { $0.name == tileWrapperName } ?? []
+        if let tilePlan {
+            let existingRows = existingTileWrappers.first as? CAReplicatorLayer
+            let existingCols = existingRows?.sublayers?.first { $0.name == tileColumnsName } as? CAReplicatorLayer
+            let existingMedia = existingCols?.sublayers?.first { $0.name == tileMediaName }
+            let tileMediaFrame = CGRect(origin: .zero, size: contentFrame.size)
+            changed = changed || existingRows == nil || existingCols == nil || existingMedia == nil
+                || existingRows?.instanceCount != tilePlan.rows
+                || existingCols?.instanceCount != tilePlan.columns
+                || existingMedia.map({ !rectsApproximatelyEqual($0.frame, tilePlan.frame) }) ?? true
+                || contentLayers.contains { $0.superlayer !== existingMedia || !rectsApproximatelyEqual($0.frame, tileMediaFrame) }
+        } else {
+            changed = changed || !existingTileWrappers.isEmpty
+                || contentLayers.contains { $0.superlayer !== viewportLayer || !rectsApproximatelyEqual($0.frame, contentFrame) }
+        }
+        guard changed else { return false }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -286,7 +315,7 @@ enum ExtCropLayers {
         rootLayer.contentsCenter = fullRect
         rootLayer.backgroundColor = layout.letterboxColor
         viewportLayer.frame = viewportFrame
-        viewportLayer.bounds = CGRect(origin: .zero, size: geometry.viewportRect.size)
+        viewportLayer.bounds = viewportBounds
         viewportLayer.contentsScale = contentsScale
         viewportLayer.masksToBounds = true
         let mediaParent: CALayer
@@ -295,8 +324,6 @@ enum ExtCropLayers {
             let rows = (viewportLayer.sublayers?.first { $0.name == tileWrapperName } as? CAReplicatorLayer) ?? CAReplicatorLayer()
             let columns = (rows.sublayers?.first { $0.name == tileColumnsName } as? CAReplicatorLayer) ?? CAReplicatorLayer()
             let media = columns.sublayers?.first { $0.name == tileMediaName } ?? CALayer()
-            changed = changed || rows.superlayer == nil || rows.instanceCount != tilePlan.rows
-                || columns.instanceCount != tilePlan.columns || media.frame != tilePlan.frame
             rows.name = tileWrapperName
             columns.name = tileColumnsName
             media.name = tileMediaName
@@ -323,7 +350,6 @@ enum ExtCropLayers {
             mediaFrame = contentFrame
         }
         for layer in contentLayers {
-            changed = changed || layer.superlayer !== mediaParent || layer.frame != mediaFrame
             if layer.superlayer !== mediaParent { mediaParent.addSublayer(layer) }
             layer.frame = mediaFrame
             // The geometry already supplies proportional frames for every mode
@@ -334,12 +360,24 @@ enum ExtCropLayers {
             layer.contentsScale = contentsScale
         }
         if !layout.isTiled {
-            let wrappers = viewportLayer.sublayers?.filter { $0.name == tileWrapperName } ?? []
-            changed = changed || !wrappers.isEmpty
-            wrappers.forEach { $0.removeFromSuperlayer() }
+            existingTileWrappers.forEach { $0.removeFromSuperlayer() }
         }
         CATransaction.commit()
-        return changed
+        return true
+    }
+
+    private static func rectsApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 0.001) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.size.width - rhs.size.width) <= tolerance
+            && abs(lhs.size.height - rhs.size.height) <= tolerance
+    }
+
+    private static func colorsEqual(_ lhs: CGColor?, _ rhs: CGColor) -> Bool {
+        guard let lhs else { return false }
+        if lhs == rhs { return true }
+        guard let lc = lhs.components, let rc = rhs.components, lc.count == rc.count else { return false }
+        return zip(lc, rc).allSatisfy { abs($0 - $1) <= 0.001 }
     }
 
     private static func isValidGeometry(_ geometry: ExtLayerCropGeometry) -> Bool {
@@ -481,10 +519,27 @@ enum ExtDisplayGeometry {
 enum ExtCropPrefs {
     private static let appGroupID = "group.com.waifux.app"
     private static let jsonName = "waifux-crop-prefs.json"
+    private static let containerLock = NSLock()
+    private nonisolated(unsafe) static var cachedContainer: URL?
+
+    private static var containerURL: URL? {
+        containerLock.lock()
+        if let cached = cachedContainer {
+            containerLock.unlock()
+            return cached
+        }
+        containerLock.unlock()
+        guard let resolved = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
+            return nil
+        }
+        containerLock.lock()
+        if cachedContainer == nil { cachedContainer = resolved }
+        containerLock.unlock()
+        return resolved
+    }
 
     static func settings(forDisplayID displayID: UInt32) -> ExtCropSettings {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupID) else {
+        guard let container = containerURL else {
             return .default
         }
         let url = container.appendingPathComponent(jsonName)

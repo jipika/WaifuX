@@ -3307,6 +3307,45 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
     private var screenStates: [Int: ScreenState] = [:]
     private var isImmersionModeActive: Bool = false
     private let mouseMoveThrottle: TimeInterval = 1.0 / 30.0
+    private var spaceChangeObserver: NSObjectProtocol?
+    private var pendingSpaceReassertWorkItem: DispatchWorkItem?
+
+    /// 监听 macOS Space 切换：macOS 27 WindowManager 切桌面时可能把 `.desktopWindow` 级窗口
+    /// 留在原 Space，daemon 进程自身需要在切 Space 后立刻与动画落定后重新声明归属并置前。
+    func installSpaceChangeObserverIfNeeded() {
+        guard spaceChangeObserver == nil else { return }
+        spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.reassertLiveWindowsOnCurrentSpace(reason: "spaceChange")
+            self.pendingSpaceReassertWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.reassertLiveWindowsOnCurrentSpace(reason: "spaceChangeSettle")
+            }
+            self.pendingSpaceReassertWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+        }
+    }
+
+    func reassertLiveWindowsOnCurrentSpace(reason: String) {
+        let targetLevel = liveWindowLevel
+        var count = 0
+        for (_, state) in screenStates {
+            guard !state.isOffscreen, let window = state.window else { continue }
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            window.level = targetLevel
+            window.orderFrontRegardless()
+            window.displayIfNeeded()
+            count += 1
+        }
+        if count > 0 {
+            CATransaction.flush()
+            dlog("[WebRendererBridge] reassertLiveWindowsOnCurrentSpace reason=\(reason) windows=\(count)")
+        }
+    }
 
     private var liveWindowLevel: NSWindow.Level {
         if isImmersionModeActive {
@@ -3613,7 +3652,10 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
             stop(screen: screenIdx)
             return
         }
-        if !offscreen { installDockSafeAreaObserverIfNeeded() }
+        if !offscreen {
+            installDockSafeAreaObserverIfNeeded()
+            installSpaceChangeObserverIfNeeded()
+        }
 
         let fileURL = baseURL.appendingPathComponent(indexFile)
         let readAccessURL = webWallpaperFileReadAccessURL(projectContentDir: baseURL, cliWallpaperPath: path)
@@ -3627,10 +3669,10 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         if offscreen {
             w.orderFrontRegardless()
         } else {
-            // `desktopWindow` 层本身低于普通 App 窗口；在该层内前置不会盖住应用，
-            // 却能避免 WindowServer 将完整遮挡的 WKWebView/WebGL canvas 停止合成。
-            // 始终沿用同一个内容层；采样结束仅收口窗口透明度。
-            w.orderFront(nil)
+            // `desktopWindow` 层本身低于普通 App 窗口；在 `.prohibited` 激活策略下
+            // `orderFront(nil)` 可能不会把窗口挂进当前 Space（macOS 27 回归），
+            // 必须使用 `orderFrontRegardless()`，同时避免 WindowServer 停止合成。
+            w.orderFrontRegardless()
         }
 
         let destination = offscreen ? "offscreen bake surface" : "screen \(screenIdx) (\(targetScreen.localizedName))"
@@ -3823,8 +3865,9 @@ private final class WebRendererBridge: NSObject, WKNavigationDelegate, WKScriptM
         screenStates[screen]?.pauseGeneration &+= 1
         guard state.isLoaded else { return }
         applyAudioControl(for: screen)
-        // 与首次加载保持一致：WebGL 壁纸在 desktop 层内必须前置才会持续合成。
-        state.window?.orderFront(nil)
+        // 与首次加载保持一致：`.prohibited` 策略下用 orderFrontRegardless 确保留在当前 Space 并持续合成。
+        state.window?.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        state.window?.orderFrontRegardless()
         state.webView?.evaluateJavaScript("""
             window.__waifuxPagePaused = false;
             if (window.__waifuxSetAnimationPaused) {
@@ -7396,6 +7439,7 @@ private final class Daemon: NSObject, NSApplicationDelegate {
         // Re-enforce no-dock-icon policy after NSApplication run loop starts
         NSApp.setActivationPolicy(.prohibited)
         startServer()
+        WebRendererBridge.shared.installSpaceChangeObserverIfNeeded()
         startProhibitionTimer()
         installDaemonSignalHandlers()
         dlog("[Daemon] Started, pid=\(getpid())")
@@ -8442,7 +8486,7 @@ struct WallpaperEngineCLI {
 extension NSWorkspace {
     func setDesktopImageURLForAllSpaces(_ url: URL, for screen: NSScreen, options: [DesktopImageOptionKey: Any] = [:]) throws {
         var merged = options
-        merged[DesktopImageOptionKey(rawValue: "allSpaces")] = NSNumber(value: true)
+        merged[DesktopImageOptionKey(rawValue: "NSWorkspaceDesktopImageAllSpacesKey")] = NSNumber(value: true)
         try setDesktopImageURL(url, for: screen, options: merged)
         DistributedNotificationCenter.default().postNotificationName(
             NSNotification.Name("com.apple.desktop"),

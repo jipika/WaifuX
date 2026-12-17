@@ -39,12 +39,12 @@
             flex-direction: column;
             gap: 20px;
             margin-left: 8%;
-            max-width: 550px;
+            max-width: 680px;
         }
 
         .hero-title { font-size: 64px; font-weight: 700; line-height: 1.2; letter-spacing: -1px; color: #aaa; }
         .hero-subtitle { font-size: 15px; color: #999; line-height: 1.8; }
-        .buttons { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+        .buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 8px; }
         .btn {
             padding: 10px 20px; font-size: 14px; font-weight: 500; border-radius: 8px;
             cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center;
@@ -55,6 +55,139 @@
         .btn-outline { background: rgba(255,255,255,0.06); color: #ccc; border: 1px solid rgba(255,255,255,0.15); }
         .btn-outline:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.25); }
         .version-info { font-size: 13px; color: #555; }
+
+        /* 分段下载按钮与架构选择菜单 */
+        .download-split {
+            position: relative;
+            display: inline-flex;
+            align-items: stretch;
+        }
+        .download-main {
+            border-top-right-radius: 0;
+            border-bottom-right-radius: 0;
+            padding-right: 14px;
+            border-right: 1px solid rgba(0,0,0,0.12);
+        }
+        .arch-badge {
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: rgba(0,0,0,0.08);
+            color: rgba(0,0,0,0.68);
+            line-height: 1.2;
+        }
+        .download-toggle {
+            border-top-left-radius: 0;
+            border-bottom-left-radius: 0;
+            padding: 10px 10px;
+            gap: 0;
+        }
+        .download-toggle svg {
+            transition: transform 0.18s ease;
+        }
+        .download-split.open .download-toggle svg {
+            transform: rotate(180deg);
+        }
+        .download-menu {
+            position: absolute;
+            top: calc(100% + 8px);
+            left: 0;
+            min-width: 280px;
+            background: rgba(20,18,28,0.96);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 12px;
+            padding: 6px;
+            box-shadow: 0 16px 40px rgba(0,0,0,0.55);
+            z-index: 100;
+            opacity: 0;
+            transform: translateY(-4px);
+            pointer-events: none;
+            transition: opacity 0.15s ease, transform 0.15s ease;
+        }
+        .download-split.open .download-menu {
+            opacity: 1;
+            transform: translateY(0);
+            pointer-events: auto;
+        }
+        .download-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            padding: 9px 12px;
+            border-radius: 8px;
+            text-decoration: none;
+            color: #fff;
+            transition: background 0.15s;
+        }
+        .download-item:hover {
+            background: rgba(255,255,255,0.08);
+        }
+        .download-item-info {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 0;
+        }
+        .download-item-title {
+            font-size: 13px;
+            font-weight: 500;
+            color: #f3f3f5;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .download-item-sub {
+            font-size: 11px;
+            color: #888;
+        }
+        .download-item-meta {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            gap: 3px;
+            flex-shrink: 0;
+        }
+        .download-rec {
+            display: none;
+            font-size: 10px;
+            font-weight: 600;
+            padding: 1px 6px;
+            border-radius: 999px;
+            background: rgba(0,255,169,0.14);
+            color: #00ffa9;
+        }
+        .download-item.is-recommended .download-rec {
+            display: inline-block;
+        }
+        .download-size {
+            font-size: 11px;
+            color: #666;
+            font-family: 'IBM Plex Mono', monospace;
+        }
+        .download-divider {
+            height: 1px;
+            background: rgba(255,255,255,0.08);
+            margin: 6px 4px;
+        }
+        .download-footer-link {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 8px 12px;
+            border-radius: 8px;
+            font-size: 12px;
+            color: #888;
+            text-decoration: none;
+            transition: background 0.15s, color 0.15s;
+        }
+        .download-footer-link:hover {
+            background: rgba(255,255,255,0.06);
+            color: #ccc;
+        }
 
         /* Homebrew 弹窗 */
         .modal-overlay {
@@ -193,10 +326,53 @@
                 · <span data-i18n="latest">最新</span> <span id="version">--</span> · <span data-i18n="compat">支持 macOS 14.4 或更高版本</span>
             </p>
             <div class="buttons">
-                <a class="btn btn-primary" id="directDownload" href="https://github.com/jipika/WaifuX/releases/latest" target="_blank" onclick="downloadAndVisit(event)">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                    <span data-i18n="download">下载 WaifuX</span>
-                </a>
+                <div class="download-split" id="downloadSplit">
+                    <a class="btn btn-primary download-main" id="directDownload" href="https://github.com/jipika/WaifuX/releases/latest/download/WaifuX.dmg">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                        <span data-i18n="download">下载 WaifuX</span>
+                        <span class="arch-badge" id="archBadge">通用版</span>
+                    </a>
+                    <button type="button" class="btn btn-primary download-toggle" id="downloadMenuToggle" aria-haspopup="menu" aria-expanded="false" aria-label="选择其他芯片架构" onclick="toggleDownloadMenu(event)">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div class="download-menu" id="downloadMenu" role="menu">
+                        <a class="download-item" data-arch="arm64" role="menuitem" href="https://github.com/jipika/WaifuX/releases/latest/download/WaifuX-arm64.dmg" onclick="closeDownloadMenu()">
+                            <div class="download-item-info">
+                                <span class="download-item-title" data-i18n="arch_arm64">Apple Silicon</span>
+                                <span class="download-item-sub" data-i18n="arch_arm64_sub">M 系列芯片 (arm64)</span>
+                            </div>
+                            <div class="download-item-meta">
+                                <span class="download-rec" data-i18n="recommended">推荐</span>
+                                <span class="download-size" data-size-arch="arm64"></span>
+                            </div>
+                        </a>
+                        <a class="download-item" data-arch="x86_64" role="menuitem" href="https://github.com/jipika/WaifuX/releases/latest/download/WaifuX-x86_64.dmg" onclick="closeDownloadMenu()">
+                            <div class="download-item-info">
+                                <span class="download-item-title" data-i18n="arch_x86_64">Intel</span>
+                                <span class="download-item-sub" data-i18n="arch_x86_64_sub">Intel 处理器 (x86_64)</span>
+                            </div>
+                            <div class="download-item-meta">
+                                <span class="download-rec" data-i18n="recommended">推荐</span>
+                                <span class="download-size" data-size-arch="x86_64"></span>
+                            </div>
+                        </a>
+                        <a class="download-item" data-arch="universal" role="menuitem" href="https://github.com/jipika/WaifuX/releases/latest/download/WaifuX.dmg" onclick="closeDownloadMenu()">
+                            <div class="download-item-info">
+                                <span class="download-item-title" data-i18n="arch_universal">通用版</span>
+                                <span class="download-item-sub" data-i18n="arch_universal_sub">同时兼容 Apple Silicon 与 Intel</span>
+                            </div>
+                            <div class="download-item-meta">
+                                <span class="download-rec" data-i18n="recommended">推荐</span>
+                                <span class="download-size" data-size-arch="universal"></span>
+                            </div>
+                        </a>
+                        <div class="download-divider"></div>
+                        <a class="download-footer-link" href="https://github.com/jipika/WaifuX/releases/latest" target="_blank" rel="noopener" onclick="closeDownloadMenu()">
+                            <span data-i18n="all_releases">查看所有版本 (GitHub Releases)</span>
+                            <span>↗</span>
+                        </a>
+                    </div>
+                </div>
                 <a class="btn btn-outline" href="javascript:void(0)" onclick="showHomebrew()">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 17V7l8-4 8 4v10"/><path d="M4 11h16"/><path d="M9 17v4h6v-4"/></svg>
                     <span data-i18n="homebrew">通过 Homebrew 安装</span>
@@ -571,7 +747,16 @@ const i18n = {
         platform_hint: '全平台版本开发中，敬请期待',
         step_tap: '添加 Tap（如尚未添加）',
         step_install: '安装 WaifuX',
-        step_launch: '启动应用'
+        step_launch: '启动应用',
+        arch_arm64: 'Apple Silicon',
+        arch_x86_64: 'Intel',
+        arch_universal: '通用版',
+        arch_arm64_sub: 'M 系列芯片 (arm64)',
+        arch_x86_64_sub: 'Intel 处理器 (x86_64)',
+        arch_universal_sub: '同时兼容 Apple Silicon 与 Intel',
+        recommended: '推荐',
+        all_releases: '查看所有版本 (GitHub Releases)',
+        choose_arch: '选择其他芯片架构'
     },
     en: {
         title: 'Make Your<br>Desktop Move',
@@ -588,7 +773,16 @@ const i18n = {
         platform_hint: 'Cross-platform version coming soon',
         step_tap: 'Add the Tap (if not already added)',
         step_install: 'Install WaifuX',
-        step_launch: 'Launch the app'
+        step_launch: 'Launch the app',
+        arch_arm64: 'Apple Silicon',
+        arch_x86_64: 'Intel',
+        arch_universal: 'Universal',
+        arch_arm64_sub: 'M-series chip (arm64)',
+        arch_x86_64_sub: 'Intel processor (x86_64)',
+        arch_universal_sub: 'Works on both Apple Silicon & Intel',
+        recommended: 'Recommended',
+        all_releases: 'All releases on GitHub',
+        choose_arch: 'Choose architecture'
     },
     ja: {
         title: 'デスクトップを<br>動かす',
@@ -605,7 +799,16 @@ const i18n = {
         platform_hint: 'クロスプラットフォーム版は開発中です',
         step_tap: 'Tapを追加（まだ追加していない場合）',
         step_install: 'WaifuXをインストール',
-        step_launch: 'アプリを起動'
+        step_launch: 'アプリを起動',
+        arch_arm64: 'Apple Silicon',
+        arch_x86_64: 'Intel',
+        arch_universal: 'ユニバーサル',
+        arch_arm64_sub: 'Mシリーズチップ (arm64)',
+        arch_x86_64_sub: 'Intelプロセッサ (x86_64)',
+        arch_universal_sub: 'Apple Silicon・Intel 両対応',
+        recommended: '推奨',
+        all_releases: 'すべてのリリース (GitHub)',
+        choose_arch: 'アーキテクチャを選択'
     }
 };
 
@@ -633,15 +836,16 @@ function applyLang() {
     document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : currentLang === 'ja' ? 'ja' : 'en';
     // 夸克网盘仅面向中文环境用户展示
     document.getElementById('quarkDownload').style.display = currentLang === 'zh' ? '' : 'none';
+    const toggleBtn = document.getElementById('downloadMenuToggle');
+    if (toggleBtn && t.choose_arch) toggleBtn.setAttribute('aria-label', t.choose_arch);
+    if (typeof updateDownloadUI === 'function') updateDownloadUI();
 }
-
-// 初始化语言
-applyLang();
 
 // ============================================================
 // 4. Homebrew 弹窗
 // ============================================================
 function showHomebrew() {
+    closeDownloadMenu();
     document.getElementById('homebrewModal').classList.add('show');
 }
 
@@ -656,28 +860,153 @@ function copyCommand(cmd) {
     });
 }
 
-// ESC 关闭弹窗
+// ESC 关闭弹窗与下拉菜单
 document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') closeHomebrew();
+    if (e.key === 'Escape') {
+        closeHomebrew();
+        closeDownloadMenu();
+    }
 });
 
 // ============================================================
-// 5. 下载并跳转
+// 5. 自动芯片架构检测与直链下载
 // ============================================================
-function downloadAndVisit(e) {
-    e.preventDefault();
-    const url = document.getElementById('directDownload').href;
-    window.open('https://github.com/jipika/WaifuX/releases/latest', '_blank');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = '';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+const RELEASE_LATEST_BASE = 'https://github.com/jipika/WaifuX/releases/latest/download';
+const downloadUrls = {
+    arm64: `${RELEASE_LATEST_BASE}/WaifuX-arm64.dmg`,
+    x86_64: `${RELEASE_LATEST_BASE}/WaifuX-x86_64.dmg`,
+    universal: `${RELEASE_LATEST_BASE}/WaifuX.dmg`
+};
+const downloadSizes = { arm64: null, x86_64: null, universal: null };
+let detectedArch = 'universal';
+
+function formatBytes(bytes) {
+    if (!bytes || bytes <= 0) return '';
+    return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
 }
 
+function isMacOS() {
+    const uadPlatform = navigator.userAgentData && navigator.userAgentData.platform;
+    if (uadPlatform) return uadPlatform.toLowerCase() === 'macos';
+    const ua = navigator.userAgent || '';
+    const platform = navigator.platform || '';
+    if (/iPhone|iPad|iPod/i.test(ua)) return false;
+    if (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1) return false;
+    return /Mac/i.test(platform) || /Mac OS X/i.test(ua);
+}
+
+function detectArchByWebGL() {
+    try {
+        const canvas = document.createElement('canvas');
+        const gl = canvas.getContext('webgl2') || canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (!gl) return null;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        const renderer = ext
+            ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '')
+            : String(gl.getParameter(gl.RENDERER) || '');
+        const extensions = gl.getSupportedExtensions() || [];
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+
+        if (/Apple\s+M\d/i.test(renderer)) return 'arm64';
+        if (/\b(Intel|AMD|Radeon|NVIDIA|GeForce)\b/i.test(renderer)) return 'x86_64';
+        // Safari 在 macOS 上常将 RENDERER 脱敏为 "Apple GPU"；
+        // 仅 Apple Silicon GPU 原生支持 ASTC 纹理压缩，Intel/AMD Mac 不支持，
+        // 若无该扩展则返回 null 回落到 Universal 通用版，避免误判 Intel Mac。
+        if (/Apple/i.test(renderer) && extensions.includes('WEBGL_compressed_texture_astc')) {
+            return 'arm64';
+        }
+        return null;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function detectMacArch() {
+    if (!isMacOS()) return 'universal';
+
+    const webglArch = detectArchByWebGL();
+
+    if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+        try {
+            const hints = await navigator.userAgentData.getHighEntropyValues(['architecture', 'platform']);
+            if (hints.platform && hints.platform.toLowerCase() !== 'macos') {
+                return 'universal';
+            }
+            const arch = String(hints.architecture || '').toLowerCase();
+            if (arch === 'arm') return 'arm64';
+            if (arch === 'x86') {
+                // 浏览器跑在 Rosetta 下时 UA-CH 可能报 x86，而 Metal GPU 仍为 Apple Silicon
+                return webglArch === 'arm64' ? 'arm64' : 'x86_64';
+            }
+        } catch (_) {}
+    }
+
+    return webglArch || 'universal';
+}
+
+function updateDownloadUI() {
+    const t = i18n[currentLang];
+    const mainLink = document.getElementById('directDownload');
+    const badge = document.getElementById('archBadge');
+
+    if (mainLink) {
+        mainLink.href = downloadUrls[detectedArch] || downloadUrls.universal;
+    }
+    if (badge) {
+        const badgeKey = detectedArch === 'arm64'
+            ? 'arch_arm64'
+            : detectedArch === 'x86_64'
+                ? 'arch_x86_64'
+                : 'arch_universal';
+        badge.textContent = t[badgeKey] || '';
+    }
+
+    document.querySelectorAll('.download-item[data-arch]').forEach(item => {
+        const arch = item.getAttribute('data-arch');
+        item.href = downloadUrls[arch] || downloadUrls.universal;
+        item.classList.toggle('is-recommended', arch === detectedArch);
+    });
+
+    document.querySelectorAll('.download-size[data-size-arch]').forEach(el => {
+        const arch = el.getAttribute('data-size-arch');
+        el.textContent = formatBytes(downloadSizes[arch]);
+    });
+}
+
+function toggleDownloadMenu(e) {
+    e.stopPropagation();
+    const split = document.getElementById('downloadSplit');
+    const toggleBtn = document.getElementById('downloadMenuToggle');
+    const isOpen = split.classList.toggle('open');
+    toggleBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+}
+
+function closeDownloadMenu() {
+    const split = document.getElementById('downloadSplit');
+    const toggleBtn = document.getElementById('downloadMenuToggle');
+    if (!split) return;
+    split.classList.remove('open');
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', 'false');
+}
+
+document.addEventListener('click', e => {
+    const split = document.getElementById('downloadSplit');
+    if (split && !split.contains(e.target)) closeDownloadMenu();
+});
+
+// 初始化语言，并立即执行架构检测（先同步 WebGL 初判，再异步 UA-CH 精判）
+detectedArch = isMacOS() ? (detectArchByWebGL() || 'universal') : 'universal';
+applyLang();
+detectMacArch().then(arch => {
+    if (arch !== detectedArch) {
+        detectedArch = arch;
+        updateDownloadUI();
+    }
+});
+
 // ============================================================
-// 4. GitHub 数据
+// 6. GitHub 数据
 // ============================================================
 (async () => {
     try {
@@ -699,19 +1028,36 @@ function downloadAndVisit(e) {
             const tag = release.tag_name || '2.0.0';
             document.getElementById('version').textContent = tag;
 
-            // 找到 .dmg 或 .zip 下载链接
             const assets = release.assets || [];
-            const dmgAsset = assets.find(a =>
-                a.name.endsWith('.dmg') || a.name.endsWith('.zip')
-            );
+            const armAsset = assets.find(a => /arm64/i.test(a.name) && a.name.endsWith('.dmg'));
+            const x86Asset = assets.find(a => /(x86_64|x64|intel)/i.test(a.name) && a.name.endsWith('.dmg'));
+            const uniAsset = assets.find(a => a.name === 'WaifuX.dmg')
+                || assets.find(a => /universal/i.test(a.name) && a.name.endsWith('.dmg'))
+                || assets.find(a => a.name.endsWith('.dmg') && !/arm64|x86_64|x64|intel/i.test(a.name));
+            const fallbackAsset = uniAsset || armAsset || x86Asset || assets.find(a => a.name.endsWith('.dmg') || a.name.endsWith('.zip'));
 
-            // 更新下载按钮链接
-            const downloadBtn = document.getElementById('directDownload');
-            if (dmgAsset) {
-                downloadBtn.href = dmgAsset.browser_download_url;
-            } else {
-                downloadBtn.href = release.zipball_url;
+            if (armAsset) {
+                downloadUrls.arm64 = armAsset.browser_download_url;
+                downloadSizes.arm64 = armAsset.size;
+            } else if (fallbackAsset) {
+                downloadUrls.arm64 = fallbackAsset.browser_download_url;
             }
+
+            if (x86Asset) {
+                downloadUrls.x86_64 = x86Asset.browser_download_url;
+                downloadSizes.x86_64 = x86Asset.size;
+            } else if (fallbackAsset) {
+                downloadUrls.x86_64 = fallbackAsset.browser_download_url;
+            }
+
+            if (uniAsset) {
+                downloadUrls.universal = uniAsset.browser_download_url;
+                downloadSizes.universal = uniAsset.size;
+            } else if (fallbackAsset) {
+                downloadUrls.universal = fallbackAsset.browser_download_url;
+            }
+
+            updateDownloadUI();
         }
     } catch (e) {
         console.log('GitHub API error:', e);

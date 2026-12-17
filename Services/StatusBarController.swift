@@ -304,6 +304,7 @@ final class StatusBarController: NSObject {
     private lazy var openWindowItem = NSMenuItem(title: t("statusbar.showWindow"), action: #selector(showMainWindow), keyEquivalent: "")
     private lazy var openLibraryItem = NSMenuItem(title: t("statusbar.openMyLibrary"), action: #selector(openMyLibrary), keyEquivalent: "")
     private lazy var openSettingsItem = NSMenuItem(title: t("settings"), action: #selector(openAppSettingsPanel), keyEquivalent: "")
+    private lazy var openDeskStudioItem = NSMenuItem(title: t("desk.statusbar.open"), action: #selector(openDeskStudio), keyEquivalent: "")
     private lazy var releaseMemoryItem = NSMenuItem(title: t("statusbar.releaseMemory"), action: #selector(releaseForegroundMemory), keyEquivalent: "")
     private lazy var muteItem = NSMenuItem(title: t("statusbar.muteWallpaper"), action: #selector(toggleMute), keyEquivalent: "")
     private lazy var immersionModeItem = NSMenuItem(title: t("statusbar.enterImmersionMode"), action: #selector(toggleImmersionMode), keyEquivalent: "")
@@ -413,6 +414,7 @@ final class StatusBarController: NSObject {
         openWindowItem.target = self
         openLibraryItem.target = self
         openSettingsItem.target = self
+        openDeskStudioItem.target = self
         releaseMemoryItem.target = self
         muteItem.target = self
         immersionModeItem.target = self
@@ -427,6 +429,9 @@ final class StatusBarController: NSObject {
         menu.addItem(openLibraryItem)
         menu.addItem(releaseMemoryItem)
         menu.addItem(openSettingsItem)
+        if ModuleAvailability.isDeskStudioEnabled {
+            menu.addItem(openDeskStudioItem)
+        }
         // 任务队列不在初始化时常驻；有进行中任务时再动态插入。
         taskQueueItem.submenu = taskQueueMenu
         menu.addItem(immersionModeItem)
@@ -1022,10 +1027,8 @@ final class StatusBarController: NSObject {
         // 沉浸模式开关
         refreshImmersionMenuState()
 
-        // 桌面图标开关
-        desktopIconsItem.title = DesktopIconManager.shared.areDesktopIconsHidden
-            ? t("statusbar.showDesktopIcons")
-            : t("statusbar.hideDesktopIcons")
+        // 桌面图标开关（每次按 Finder 真实偏好刷新文案与勾选态）
+        refreshDesktopIconsMenuState()
 
         // 全局静音开关
         muteItem.isEnabled = hasNativeWallpaper || hasExternalWallpaper
@@ -1036,9 +1039,9 @@ final class StatusBarController: NSObject {
         openWindowItem.title = t("statusbar.showWindow")
         openLibraryItem.title = t("statusbar.openMyLibrary")
         openSettingsItem.title = t("settings")
+        openDeskStudioItem.title = t("desk.statusbar.open")
         releaseMemoryItem.title = t("statusbar.releaseMemory")
         refreshImmersionMenuState()
-        desktopIconsItem.title = t("statusbar.hideDesktopIcons")
         muteItem.title = videoWallpaperManager.isMuted ? t("statusbar.unmuteWallpaper") : t("statusbar.muteWallpaper")
         designWallpaperItem.title = t("design.designWallpaper")
         sceneConfigItem.title = t("statusbar.sceneAdvancedSettings")
@@ -1053,6 +1056,11 @@ final class StatusBarController: NSObject {
 
     @objc private func openMyLibrary() {
         WaifuXUIActions.perform(.library)
+    }
+
+    @objc private func openDeskStudio() {
+        guard ModuleAvailability.isDeskStudioEnabled else { return }
+        WaifuXUIActions.perform(.deskStudio)
     }
 
     @objc private func openAppSettingsPanel() {
@@ -1610,6 +1618,14 @@ final class StatusBarController: NSObject {
     @objc private func toggleDesktopIcons() {
         DesktopIconManager.shared.toggle()
         refreshMenuState()
+    }
+
+    func refreshDesktopIconsMenuState() {
+        let isHidden = DesktopIconManager.shared.refreshCurrentState()
+        desktopIconsItem.title = isHidden
+            ? t("statusbar.showDesktopIcons")
+            : t("statusbar.hideDesktopIcons")
+        desktopIconsItem.state = isHidden ? .on : .off
     }
 
     @objc private func toggleImmersionMode() {

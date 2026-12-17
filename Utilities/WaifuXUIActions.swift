@@ -4,7 +4,7 @@ import AppKit
 @MainActor
 enum WaifuXUIActions {
     enum Action: String, Codable, Sendable {
-        case main, library, wallpaperDetail, settings, scheduler, updates, releaseMemory
+        case main, library, wallpaperDetail, settings, deskStudio, scheduler, updates, releaseMemory
 
         /// Whether this action presents the main library/explore window.
         /// Non-main actions (such as settings or scheduler) stay lightweight and
@@ -13,7 +13,7 @@ enum WaifuXUIActions {
             switch self {
             case .main, .library, .wallpaperDetail:
                 return true
-            case .settings, .scheduler, .updates, .releaseMemory:
+            case .settings, .deskStudio, .scheduler, .updates, .releaseMemory:
                 return false
             }
         }

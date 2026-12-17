@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 import QuartzCore
 
 // 屏保端可视区域调节支持。
@@ -321,15 +322,50 @@ enum SaverCropLayers {
 /// 屏保端读取 App Group 里的实时 crop 配置。
 /// 屏保进程没有沙盒，`containerURL(forSecurityApplicationGroupIdentifier:)` 拿不到容器，
 /// 因此直接按 Group Containers 路径读取；文件不存在时返回 nil，由调用方回退到配置快照。
+/// 按 `(path, mtime, size)` 缓存解码结果，避免每秒 `animateOneFrame` 重复读盘与 JSON 解码。
 enum SaverSharedCropPrefs {
     private static let appGroupID = "group.com.waifux.app"
     private static let jsonName = "waifux-crop-prefs.json"
 
+    private struct CacheState: Sendable {
+        var path: String?
+        var modificationDate: Date?
+        var fileSize: UInt64?
+        var settings: [String: SaverCropSettings]?
+    }
+
+    private static let cache = OSAllocatedUnfairLock(initialState: CacheState())
+
     static func settings(forDisplayKey key: String) -> SaverCropSettings? {
-        guard let url = containerURL()?.appendingPathComponent(jsonName),
-              let data = try? Data(contentsOf: url),
-              let dict = try? JSONDecoder().decode([String: SaverCropSettings].self, from: data) else {
+        guard let url = containerURL()?.appendingPathComponent(jsonName) else {
+            cache.withLock { $0 = CacheState() }
             return nil
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard let attrs else {
+            cache.withLock { $0 = CacheState() }
+            return nil
+        }
+        let mtime = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.uint64Value
+        let cached: [String: SaverCropSettings]? = cache.withLock { state in
+            if state.path == url.path, state.modificationDate == mtime, state.fileSize == size {
+                return state.settings
+            }
+            return nil
+        }
+        if let cached {
+            return cached[key]
+        }
+        guard let data = try? Data(contentsOf: url),
+              let dict = try? JSONDecoder().decode([String: SaverCropSettings].self, from: data) else {
+            cache.withLock {
+                $0 = CacheState(path: url.path, modificationDate: mtime, fileSize: size, settings: [:])
+            }
+            return nil
+        }
+        cache.withLock {
+            $0 = CacheState(path: url.path, modificationDate: mtime, fileSize: size, settings: dict)
         }
         return dict[key]
     }

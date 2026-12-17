@@ -57,6 +57,8 @@ struct MediaDetailSheet: View {
     @State private var showInfoBubble = false
     @State private var isHeroContentHidden = false
     @State private var showDeleteConfirm = false
+    /// 桌搭工坊入口：正在为当前媒体项准备画作数据。
+    @State private var isPreparingDeskStudio = false
     @State private var showSteamLoginRequiredAlert = false
     @State private var steamLoginRequiredMessage = ""
     @State private var isBakingScene = false
@@ -1465,6 +1467,80 @@ struct MediaDetailSheet: View {
         .zIndex(2)
     }
 
+    // MARK: - 桌搭工坊入口（媒体详情 → 桌搭工坊，使用当前静态封面/抽帧）
+
+    /// 操作行玻璃圆钮：与静态壁纸详情页入口（爱心/预览旁）位置一致。
+    private var deskStudioActionButton: some View {
+        Button {
+            openDeskStudioFromMediaDetail()
+        } label: {
+            if isPreparingDeskStudio {
+                ZStack {
+                    CustomProgressView(tint: .white, trackerTag: "MediaDetailSheet.deskStudio")
+                        .scaleEffect(0.7)
+                }
+                .frame(width: 42, height: 42)
+                .contentShape(Circle())
+                .detailGlassCircleChrome()
+            } else {
+                DetailSheetCircleIconLabel(
+                    systemName: "lamp.desk",
+                    foreground: .white,
+                    fontSize: 18
+                )
+                .detailGlassCircleChrome()
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isPreparingDeskStudio || isSettingWallpaper)
+        .opacity(isPreparingDeskStudio ? 0.75 : 1)
+        .help(t("desk.detail.entryHelp"))
+        .accessibilityLabel(Text(t("desk.detail.entry")))
+    }
+
+    private func openDeskStudioFromMediaDetail() {
+        guard !isPreparingDeskStudio else { return }
+        let target = resolvedItem
+        let title = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = title.isEmpty ? target.id : title
+        let coverURL = heroImageURL
+        // 详情页已加载的封面作兜底（远程/代理拦截时的可靠来源）。
+        let loadedCoverImage = loadedBackgroundCover?.itemID == target.id ? loadedBackgroundCover?.image : nil
+        isPreparingDeskStudio = true
+        Task { @MainActor in
+            defer { isPreparingDeskStudio = false }
+            // 1) 本地抽帧/烘焙封面/本地壁纸：直接复用文件。
+            if coverURL.isFileURL, FileManager.default.fileExists(atPath: coverURL.path),
+               DeskStudioAssets.isDecodableImage(at: coverURL) {
+                DeskStudioWindowController.shared.show(withDetailArtwork: coverURL, title: displayTitle)
+                return
+            }
+            // 2) 远程封面：先下载原始字节；失败则退回当前已显示的封面图（不依赖网络栈）。
+            do {
+                let (data, _) = try await URLSession.shared.data(from: coverURL)
+                let ext = WallpaperViewModel.detectedImageFileExtension(for: data) ?? "jpg"
+                let stored = try DeskStudioStore.shared.storeDetailArtworkData(data, fileExtension: ext)
+                DeskStudioWindowController.shared.show(withDetailArtwork: stored, title: displayTitle)
+            } catch {
+                if let loadedCoverImage,
+                   let tiff = loadedCoverImage.tiffRepresentation,
+                   let bitmap = NSBitmapImageRep(data: tiff),
+                   let png = bitmap.representation(using: .png, properties: [:]) {
+                    do {
+                        let stored = try DeskStudioStore.shared.storeDetailArtworkData(png, fileExtension: "png")
+                        DeskStudioWindowController.shared.show(withDetailArtwork: stored, title: displayTitle)
+                        return
+                    } catch {
+                        // fallthrough to alert
+                    }
+                }
+                errorMessage = "\(t("desk.detail.loadFailed"))：\(error.localizedDescription)"
+                showError = true
+                AppLogger.error(.wallpaper, "从媒体详情页打开桌搭工坊失败", metadata: ["id": target.id, "error": error.localizedDescription])
+            }
+        }
+    }
+
     private var detailCategoryBadge: some View {
         let subtitle = resolvedItem.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolution = resolvedItem.resolutionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2819,6 +2895,11 @@ struct MediaDetailSheet: View {
                     .buttonStyle(.plain)
                     .help(t("preview"))
                 }
+
+                // 桌搭工坊入口（与静态壁纸详情页操作行同位置）：仅 Debug 可见，把当前封面/抽帧带入工坊。
+                if ModuleAvailability.isDeskStudioEnabled {
+                    deskStudioActionButton
+                }
             }
 
             Button {
@@ -3188,6 +3269,7 @@ struct MediaDetailSheet: View {
             showMoreOptionsPopover = false
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(link, forType: .string)
+            copyToastMessage = t("wallpaperDetail.linkCopied")
             showCopyLinkToast = true
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -5012,9 +5094,13 @@ struct MediaDetailSheet: View {
     /// 复制当前壁纸的静态图片到剪贴板
     private func copyStaticImageToPasteboard() {
         Task { @MainActor in
-            // 0. 详情项正被桌面播放时优先抓「背景当前帧」：
+            let activeRecord = previewRecord ?? currentDownloadRecord
+            let previewVariant = activeRecord?.previewTimeVariant
+
+            // 0. 详情项正被桌面播放且未切换时段预览时，优先抓「背景当前帧」：
             // 烘焙帧 / poster / Workshop 预览图都是开头帧或静态预览，不是背景正在显示的画面。
-            if let source = liveDesktopFrameSourceForDetailItem(),
+            if previewSelection == nil,
+               let source = liveDesktopFrameSourceForDetailItem(),
                let frame = captureLiveDesktopFrameForDetailItem(from: source) {
                 let image = NSImage(cgImage: frame, size: NSSize(width: frame.width, height: frame.height))
                 NSPasteboard.general.clearContents()
@@ -5034,42 +5120,60 @@ struct MediaDetailSheet: View {
                 "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "avif", "bmp", "tiff", "tif"
             ]
             let videoExtensions: Set<String> = ["mp4", "mov", "webm", "m4v", "mkv"]
+            let cache = VideoThumbnailCache.shared
+            let itemID = activeRecord?.item.id ?? resolvedItem.id
 
-            // 1. 优先从烘焙产物抽帧
-            if let record = currentDownloadRecord,
-               let artifact = record.sceneBakeArtifact,
-               SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) {
-                imageURL = await VideoThumbnailCache.shared.sceneBakePosterJPEGFileURL(
-                    forLocalVideo: URL(fileURLWithPath: artifact.videoPath),
-                    itemID: record.item.id
-                )
-            }
-
-            // 2. Web 壁纸截图
-            if imageURL == nil, WallpaperEngineXBridge.shared.isCurrentWallpaperWeb {
-                let webCapture = "/tmp/wallpaperengine-web-capture.png"
-                if FileManager.default.fileExists(atPath: webCapture) {
-                    imageURL = URL(fileURLWithPath: webCapture)
-                }
-            }
-
-            // 3. 实时渲染壁纸的静态帧
-            if imageURL == nil, WallpaperEngineXBridge.shared.isControllingExternalEngine {
-                if let path = WallpaperEngineXBridge.shared.currentWallpaperPathForDesign {
-                    let hash = abs(path.hashValue)
-                    let cacheKey = "cached_frame_\(hash)"
-                    if let cachedPath = WaifuXPreferences.shared.string(forKey: cacheKey),
-                       FileManager.default.fileExists(atPath: cachedPath) {
-                        imageURL = URL(fileURLWithPath: cachedPath)
+            // 1. 优先复制抽帧图片（对齐详情页封面优先级：多时段变体 → 烘焙视频抽帧 → 已缓存的 scene_bake_* / scene_realtime_*）
+            if let record = activeRecord {
+                // 1a. 多时段烘焙/抽帧变体：优先当前预览或当前时段命中的高清抽帧
+                if let variant = previewVariant {
+                    if let poster = cache.timeVariantHDPoster(itemID: itemID, variant: variant) {
+                        imageURL = poster
+                    } else if let artifact = variant.artifact,
+                              SceneOfflineBakeService.isUsableBakedVideo(at: URL(fileURLWithPath: artifact.videoPath)) {
+                        imageURL = await cache.sceneBakePosterJPEGFileURL(
+                            forLocalVideo: URL(fileURLWithPath: artifact.videoPath),
+                            itemID: itemID,
+                            variantID: variant.id
+                        )
                     }
                 }
+
+                // 1b. 通用/生效烘焙视频产物抽帧（兼容多时段变体与单烘焙产物）
+                if imageURL == nil,
+                   let artifact = record.resolvedActiveBakeArtifact(at: .now) {
+                    imageURL = await cache.sceneBakePosterJPEGFileURL(
+                        forLocalVideo: URL(fileURLWithPath: artifact.videoPath),
+                        itemID: itemID
+                    )
+                }
+
+                // 1c. 若当前变体尚无独立高清抽帧，回落到其它已就绪时段变体的高清抽帧（拒绝列表小图）
+                if imageURL == nil,
+                   let variantPoster = record.resolvedActiveTimeVariantPosterURL(at: .now),
+                   !variantPoster.lastPathComponent.hasPrefix("list_"),
+                   FileManager.default.fileExists(atPath: variantPoster.path) {
+                    imageURL = variantPoster
+                }
             }
 
-            // 4. 本机视频壁纸：从视频抽一帧
-            if imageURL == nil {
+            // 1d. 已缓存的高清抽帧静帧（烘焙封面 scene_bake_* / 实时与重新抽帧 scene_realtime_*）
+            if imageURL == nil, activeRecord != nil || isAlreadyDownloaded {
+                imageURL = cache.cachedSceneBakePosterFileURLIfExists(itemID: itemID)
+                    ?? cache.latestSceneRealtimePosterFileURLIfExists(itemID: itemID)
+                if imageURL == nil {
+                    imageURL = await LibraryThumbnailDiskReader.shared.realtimePoster(
+                        itemID: itemID,
+                        context: VideoThumbnailCache.libraryLookupContext()
+                    )
+                }
+            }
+
+            // 2. 本机视频壁纸：优先取高清 poster，必要时从视频抽一帧（Web 工程跳过目录内素材视频）
+            if imageURL == nil, !isCurrentDownloadedWebProject {
                 let candidateVideoURLs: [URL] = {
                     var urls: [URL] = []
-                    if let localURL = currentDownloadRecord?.localFileURL {
+                    if let localURL = activeRecord?.localFileURL {
                         if let videoURL = MediaItem.resolveLocalVideoFile(from: localURL) {
                             urls.append(videoURL)
                         } else if videoExtensions.contains(localURL.pathExtension.lowercased()) {
@@ -5094,22 +5198,22 @@ struct MediaDetailSheet: View {
                 }()
 
                 for videoURL in candidateVideoURLs {
-                    if let cached = VideoThumbnailCache.shared.cachedStaticThumbnailFileURLIfExists(forLocalFile: videoURL) {
+                    if let cached = cache.cachedPosterJPEGFileURLIfExists(forLocalVideo: videoURL) {
                         imageURL = cached
                         break
                     }
-                    if let poster = await VideoThumbnailCache.shared.posterJPEGFileURL(forLocalVideo: videoURL) {
+                    if let poster = await cache.posterJPEGFileURL(forLocalVideo: videoURL) {
                         imageURL = poster
                         break
                     }
                 }
             }
 
-            // 5. Workshop 预览图 / 本地静态图文件
+            // 3. 兜底：Workshop 预览图 / 本地静态图文件
             if imageURL == nil {
                 let localCandidates: [URL] = {
                     var urls: [URL] = []
-                    if let recordURL = currentDownloadRecord?.localFileURL {
+                    if let recordURL = activeRecord?.localFileURL {
                         urls.append(recordURL)
                     }
                     if let workshop = findLocalWorkshopFile() {
@@ -5138,7 +5242,7 @@ struct MediaDetailSheet: View {
                 }
             }
 
-            // 6. 封面图（本地文件优先；远程封面尽量下载后写入剪贴板）
+            // 4. 封面图（本地文件优先；远程封面尽量下载后写入剪贴板）
             if imageURL == nil {
                 let cover = resolvedItem.coverImageURL
                 if cover.isFileURL, FileManager.default.fileExists(atPath: cover.path) {
@@ -5146,6 +5250,7 @@ struct MediaDetailSheet: View {
                 } else if let image = await loadNSImageForPasteboard(from: cover) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.writeObjects([image])
+                    copyToastMessage = t("wallpaperDetail.imageCopied")
                     showCopyLinkToast = true
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -5164,6 +5269,7 @@ struct MediaDetailSheet: View {
             if let image = NSImage(contentsOf: imageURL) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.writeObjects([image])
+                copyToastMessage = t("wallpaperDetail.imageCopied")
                 showCopyLinkToast = true
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 2_000_000_000)

@@ -692,6 +692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
                 self.showMainWindow()
                 NotificationCenter.default.post(name: .openCurrentWallpaperDetail, object: nil)
             case .settings: self.showSettingsWindow(nil)
+            case .deskStudio: self.showDeskStudioWindow(nil)
             case .scheduler:
                 WaifuXPreferences.shared.set(true, forKey: "settings.openSchedulerOnNextAppearance")
                 self.showSettingsWindow(nil)
@@ -888,10 +889,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         guard uiRequestRouter.isReady else { return false }
         let mainVisible = window?.isVisible == true
         let settingsVisible = settingsWindowController?.window?.isVisible == true
+        let deskStudioVisible = DeskStudioWindowController.shared.windowForTesting?.isVisible == true
         let recentNonMainRequest = (ProcessInfo.processInfo.systemUptime - lastNonMainUIRequestUptime) < 1.5
-        if !mainVisible && settingsVisible && recentNonMainRequest {
-            if let settingsWindow = settingsWindowController?.window {
+        if !mainVisible && (settingsVisible || deskStudioVisible) && recentNonMainRequest {
+            if let settingsWindow = settingsWindowController?.window, settingsVisible {
                 showSettingsWindowPresenting(settingsWindow)
+            } else if deskStudioVisible {
+                DeskStudioWindowController.shared.show()
             }
             return false
         }
@@ -916,6 +920,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // 仅关闭桌搭工坊（主窗/设置窗已隐藏）不应退出整个 UI。
+        if DeskStudioWindowController.shared.shouldSuppressLastWindowTermination() {
+            return false
+        }
         if !helperExitInProgress { prepareForInterfaceExit() }
         return true
     }
@@ -1369,6 +1377,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         let settingsItem = NSMenuItem(title: t("settings") + "…", action: #selector(showSettingsWindow(_:)), keyEquivalent: ",")
         settingsItem.target = self
         appMenu.addItem(settingsItem)
+        if ModuleAvailability.isDeskStudioEnabled {
+            let deskStudioItem = NSMenuItem(title: t("desk.menu.open"), action: #selector(showDeskStudioWindow(_:)), keyEquivalent: "d")
+            deskStudioItem.keyEquivalentModifierMask = [.command, .shift]
+            deskStudioItem.target = self
+            appMenu.addItem(deskStudioItem)
+        }
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide WaifuX", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let quitItem = NSMenuItem(title: "Quit WaifuX", action: #selector(quitApplicationFromMainMenu(_:)), keyEquivalent: "q")
@@ -1847,12 +1861,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
     /// Drop the app's foreground identity once its user-facing windows are gone.
     /// Background wallpaper/render/download services keep running under accessory mode.
+    var hasVisibleMainWindowForAuxiliaryWindows: Bool {
+        window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+    }
+
+    /// 工坊等辅助窗显隐后重算 Dock/激活策略。
+    func refreshBackgroundModeAfterAuxiliaryWindowChange() {
+        DispatchQueue.main.async { [weak self] in
+            self?.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
+        }
+    }
+
     private func enterBackgroundModeIfNoForegroundInterface(hideDockIcon: Bool) {
         let mainWindowVisible = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
         let settingsWindowVisible = settingsWindowController?.window.map {
             $0.isVisible && !$0.isMiniaturized
         } ?? false
-        guard !mainWindowVisible, !settingsWindowVisible else { return }
+        let deskStudioVisible = DeskStudioWindowController.shared.windowForTesting.map {
+            $0.isVisible && !$0.isMiniaturized
+        } ?? false
+        guard !mainWindowVisible, !settingsWindowVisible, !deskStudioVisible else { return }
 
         if hideDockIcon {
             updateActivationPolicy(showDockIcon: false)
@@ -1872,6 +1900,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         // 主窗口已在后台开着时只把设置窗提到最前，不连带翻出压在其他应用后面的主窗口；
         // 没有可见主窗口时允许强制激活，确保从状态栏右键菜单打开也能立刻获得键盘焦点。
         WindowSpaceCoordinator.show(settingsWindow, activateAllWindows: !hasVisibleMainWindow)
+    }
+
+    /// 打开「桌搭工坊」独立窗口（App 菜单 ⌘⇧D / 状态栏入口共用）。
+    @objc func showDeskStudioWindow(_ sender: Any?) {
+        guard ModuleAvailability.isDeskStudioEnabled else { return }
+        DeskStudioWindowController.shared.show()
     }
 
     @objc func showSettingsWindow(_ sender: Any?) {
@@ -2149,6 +2183,10 @@ extension AppDelegate {
         if sender === settingsWindowController?.window {
             return handleSettingsWindowClose(sender)
         }
+        // 桌搭工坊：关闭只结束工坊视图，不进入退出链路
+        if DeskStudioWindowController.shared.owns(sender) {
+            return true
+        }
         FolderLockService.shared.lockAllFolders()
         if sender === window,
            let settingsWindow = settingsWindowController?.window,
@@ -2193,6 +2231,14 @@ extension AppDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if let closed = notification.object as? NSWindow, DeskStudioWindowController.shared.owns(closed) {
+            // 工坊窗口关闭：重新评估前台窗口；若已无 UI 则回到后台，但不要因仅关闭工坊而误退出主界面。
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: self.window?.isMiniaturized != true)
+            }
+            return
+        }
         // Wait until AppKit has removed the closed window from visibility/key-window state.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

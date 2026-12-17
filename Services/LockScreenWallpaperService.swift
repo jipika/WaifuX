@@ -458,7 +458,9 @@ final class LockScreenWallpaperService: ObservableObject {
         var prefs = (try? JSONDecoder().decode(PrefsFile.self, from: Data(contentsOf: prefsURL))) ?? PrefsFile()
         retainRollbackVideoSources(prefs: prefs, displayIDs: requestDisplays)
         prefs.userPaused = false
-        prefs.alwaysPauseDesktop = false
+        // Helper 运行时桌面由原生播放器或外置渲染器覆盖，扩展在桌面态保持暂停，
+        // 仅在锁屏（presentationMode == "locked"）或宿主退出自托管时解码，避免双路并发争抢硬解。
+        prefs.alwaysPauseDesktop = true
         // Legacy global: 取最近写入的一路（向后兼容旧扩展）。
         prefs.currentVideoPath = destURL.path
         prefs.currentImagePath = nil
@@ -646,7 +648,7 @@ final class LockScreenWallpaperService: ObservableObject {
             if alreadyCropped { precomposedPaths.insert(url.path) }
         }
         prefs.userPaused = false
-        prefs.alwaysPauseDesktop = false
+        prefs.alwaysPauseDesktop = true
         prefs.currentVideoPath = nil
         prefs.currentImagePath = targetDisplayIDs.last.flatMap { prepared.staged.filesByDisplay[$0]?.path }
         prefs.currentRealtimeSourceKind = nil
@@ -825,7 +827,7 @@ final class LockScreenWallpaperService: ObservableObject {
         // 全量重建时丢弃会让扩展在后续电池供电时继续满帧播放。
         let prefsURL = container.appendingPathComponent(prefsFileName)
         let previousPauseOnBattery = (try? JSONDecoder().decode(PrefsFile.self, from: Data(contentsOf: prefsURL)))?.pauseOnBattery
-        var prefs = PrefsFile(userPaused: false, alwaysPauseDesktop: false, currentVideoPath: nil, currentImagePath: nil, currentRealtimeSourceKind: nil)
+        var prefs = PrefsFile(userPaused: false, alwaysPauseDesktop: true, currentVideoPath: nil, currentImagePath: nil, currentRealtimeSourceKind: nil)
         prefs.pauseOnBattery = previousPauseOnBattery
         if let data = try? JSONEncoder().encode(prefs) {
             try? data.write(to: prefsURL, options: .atomic)
@@ -1646,7 +1648,7 @@ final class LockScreenWallpaperService: ObservableObject {
         /// 扩展自己读取电源与低功耗模式，这里只同步开关，避免 Helper 不在电源切换
         /// 瞬间时产生 stale 暂停。optional 保证旧扩展/旧 prefs 文件解码兼容。
         var pauseOnBattery: Bool? = nil
-        var alwaysPauseDesktop: Bool = false
+        var alwaysPauseDesktop: Bool = true
         /// Legacy global video path — kept for backward compat with older extensions.
         /// Extension reads per-display paths first, falls back to this.
         var currentVideoPath: String?

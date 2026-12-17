@@ -84,6 +84,8 @@ struct WallpaperDetailSheet: View {
     @State private var showDSHBackgroundToast = false
     @State private var showScreenSaverToast = false
     @State private var showMoreOptionsPopover = false
+    /// 桌搭工坊入口：正在为当前壁纸准备画作数据（下载/解析中）。
+    @State private var isPreparingDeskStudio = false
 
     // MARK: - 作者壁纸弹窗相关
     @State private var showAuthorSheet = false
@@ -895,6 +897,10 @@ struct WallpaperDetailSheet: View {
                     .buttonStyle(.plain)
                     .help(t("preview"))
                 }
+
+                if ModuleAvailability.isDeskStudioEnabled {
+                    deskStudioEntryButton
+                }
             }
 
             // 主按钮
@@ -969,6 +975,94 @@ struct WallpaperDetailSheet: View {
         .padding(.top, 12)
         .glassContainer(spacing: 16)
         .guideAnchor(.detailActionRow)
+    }
+
+    // MARK: - 桌搭工坊入口（壁纸详情 → 桌搭工坊）
+
+    /// 详情页操作行的桌搭工坊入口：用当前在看的这张壁纸作为画作打开工坊。
+    @ViewBuilder
+    private var deskStudioEntryButton: some View {
+        Button {
+            openDeskStudioFromDetail()
+        } label: {
+            if isPreparingDeskStudio {
+                ZStack {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(heroForeground)
+                }
+                .frame(width: 42, height: 42)
+                .detailGlassCircleChrome()
+            } else {
+                DetailSheetCircleIconLabel(
+                    systemName: "lamp.desk",
+                    foreground: heroForeground,
+                    fontSize: 18
+                )
+                .detailGlassCircleChrome()
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isPreparingDeskStudio)
+        .opacity(isPreparingDeskStudio ? 0.75 : 1)
+        .help(t("desk.detail.entryHelp"))
+        .accessibilityLabel(Text(t("desk.detail.entry")))
+    }
+
+    /// 点击入口：读取当前壁纸静图 → 落盘（已下载/本地直接引用）→ 打开桌搭工坊。
+    /// 已下载/本地图直接复用本地文件；未下载的网络壁纸下载原图到工坊缓存目录，不手动写 WallpaperLibrary。
+    private func openDeskStudioFromDetail() {
+        guard !isPreparingDeskStudio, !isSettingWallpaper else { return }
+        let target = wallpaper
+        let title = deskStudioArtworkTitle(for: target)
+        isPreparingDeskStudio = true
+        Task { @MainActor in
+            defer { isPreparingDeskStudio = false }
+            do {
+                // 动图/视频没有可作桌垫印花的静态原图：不自动转码，直接提示并保持原状。
+                if target.isPixivUgoira || isVideoWallpaper(target) {
+                    NSSound.beep()
+                    errorMessage = t("desk.detail.unsupportedDynamic")
+                    showError = true
+                    return
+                }
+                let url = try await deskStudioImageFileURL(for: target)
+                DeskStudioWindowController.shared.show(withDetailArtwork: url, title: title)
+            } catch {
+                errorMessage = "\(t("desk.detail.loadFailed"))：\(error.localizedDescription)"
+                showError = true
+                AppLogger.error(.wallpaper, "从详情页打开桌搭工坊失败", metadata: ["id": target.id, "error": error.localizedDescription])
+            }
+        }
+    }
+
+    private func isVideoWallpaper(_ item: Wallpaper) -> Bool {
+        let ext = item.fileExtension.lowercased()
+        return ["mp4", "mov", "m4v", "webm", "mkv"].contains(ext) || item.category.lowercased() == "video"
+    }
+
+    private func deskStudioArtworkTitle(for item: Wallpaper) -> String {
+        let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawTitle.isEmpty { return rawTitle }
+        let tag = item.tags?.first(where: { !$0.name.isEmpty && $0.name.lowercased() != "wallpaper" })?.name ?? ""
+        if !tag.isEmpty { return tag }
+        return item.uploader?.username ?? "Wallpaper \(item.id.uppercased())"
+    }
+
+    /// 为桌搭工坊取得本地静图文件：
+    /// 1) 本地壁纸（file URL 存在）直接返回原文件；
+    /// 2) 已下载壁纸返回资料库本地文件；
+    /// 3) 未下载的网络壁纸下载原图数据并写入工坊缓存目录（artworks/），不写用户资料库。
+    private func deskStudioImageFileURL(for item: Wallpaper) async throws -> URL {
+        if item.id.hasPrefix("local_"), let url = item.fullImageURL, url.isFileURL, FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        if let local = viewModel.localFileURLIfAvailable(for: item), FileManager.default.fileExists(atPath: local.path) {
+            return local
+        }
+        let data = try await viewModel.downloadWallpaperData(item)
+        let ext = WallpaperViewModel.detectedImageFileExtension(for: data) ?? item.fileExtension
+        return try DeskStudioStore.shared.storeDetailArtworkData(data, fileExtension: ext)
     }
 
     // MARK: - 液态玻璃更多菜单

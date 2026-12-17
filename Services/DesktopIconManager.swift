@@ -24,15 +24,28 @@ final class DesktopIconManager {
         areDesktopIconsHidden = readCurrentState()
     }
 
+    /// 同步 `com.apple.finder` 偏好缓存并重新读取真实的 `CreateDesktop` 状态。
+    @discardableResult
+    func refreshCurrentState() -> Bool {
+        let hidden = readCurrentState()
+        areDesktopIconsHidden = hidden
+        return hidden
+    }
+
     /// 切换桌面图标显示/隐藏
     func toggle() {
-        setDesktopIconsHidden(!areDesktopIconsHidden)
+        let currentlyHidden = refreshCurrentState()
+        setDesktopIconsHidden(!currentlyHidden)
     }
 
     /// 设置桌面图标隐藏或显示
     /// - Parameter hidden: `true` 隐藏桌面图标，`false` 显示桌面图标
     func setDesktopIconsHidden(_ hidden: Bool) {
-        if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("desktop.icons", ["hidden": hidden]); return }
+        if BackgroundRuntimeRole.isRemoteUI {
+            BackgroundRuntimeBridge.send("desktop.icons", ["hidden": hidden])
+            areDesktopIconsHidden = hidden
+            return
+        }
 
         let value = hidden ? "false" : "true"
 
@@ -51,7 +64,12 @@ final class DesktopIconManager {
         guard setTask.terminationStatus == 0 else {
             let errorData = setPipe.fileHandleForReading.readDataToEndOfFile()
             let errorMsg = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-            print("[DesktopIconManager] Failed to write defaults: \(errorMsg)")
+            AppLogger.error(.general, "Failed to write Finder CreateDesktop preference", metadata: [
+                "requestedHidden": hidden,
+                "status": setTask.terminationStatus,
+                "error": errorMsg.trimmingCharacters(in: .whitespacesAndNewlines),
+            ])
+            _ = refreshCurrentState()
             return
         }
 
@@ -67,23 +85,37 @@ final class DesktopIconManager {
         killTask.launch()
         killTask.waitUntilExit()
 
-        if killTask.terminationStatus != 0 {
+        let finderRestarted = killTask.terminationStatus == 0
+        if !finderRestarted {
             let errorData = killPipe.fileHandleForReading.readDataToEndOfFile()
             let errorMsg = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-            print("[DesktopIconManager] Failed to restart Finder: \(errorMsg)")
+            AppLogger.error(.general, "Failed to restart Finder after toggling desktop icons", metadata: [
+                "requestedHidden": hidden,
+                "status": killTask.terminationStatus,
+                "error": errorMsg.trimmingCharacters(in: .whitespacesAndNewlines),
+            ])
             // 即使 killall 失败，偏好设置也已写入，用户下次手动重启 Finder 会生效
         }
 
-        // 3. 更新状态
-        areDesktopIconsHidden = hidden
-        print("[DesktopIconManager] Desktop icons \(hidden ? "hidden" : "visible")")
+        // 3. 回读系统真实状态，避免内存状态与 Finder 偏好脱节
+        let actualHidden = refreshCurrentState()
+        AppLogger.info(.general, "Desktop icons visibility updated", metadata: [
+            "requestedHidden": hidden,
+            "actualHidden": actualHidden,
+            "finderRestarted": finderRestarted,
+        ])
     }
 
     // MARK: - Private
 
     /// 读取当前 `CreateDesktop` 偏好值
     private func readCurrentState() -> Bool {
-        guard let value = CFPreferencesCopyAppValue(createDesktopKey as CFString, finderDomain as CFString) else {
+        let domain = finderDomain as CFString
+        let key = createDesktopKey as CFString
+        CFPreferencesAppSynchronize(domain)
+        let value = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            ?? CFPreferencesCopyAppValue(key, domain)
+        guard let value else {
             // 如果键不存在，默认桌面图标是显示的
             return false
         }

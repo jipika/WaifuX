@@ -10,6 +10,7 @@
 //  参考 Phosphene (MIT) 的实现。
 
 @preconcurrency import AVFoundation
+import Accelerate
 import CryptoKit
 import Foundation
 import ImageIO
@@ -156,23 +157,39 @@ private func writeBMPSnapshot(_ request: BMPSnapshotRequest) async -> Bool {
         return false
     }
 
-    // 转换 BGRA → BGR24 并添加行填充
+    // 转换 BGRA → BGR24 并添加行填充（优先 Accelerate vImage SIMD，失败时回退标量循环）
     let fileHeaderSize = 14
     let dibHeaderSize = 40
     let headerSize = fileHeaderSize + dibHeaderSize
     let fileSize = headerSize + pixelDataSize
     var bmp = Data(count: fileSize)
-    bgraData.withUnsafeBytes { bgra in
-        bmp.withUnsafeMutableBytes { bgr in
-            let src = bgra.baseAddress!.assumingMemoryBound(to: UInt8.self)
-            let dst = bgr.baseAddress!.advanced(by: headerSize).assumingMemoryBound(to: UInt8.self)
-            for y in 0 ..< height {
-                for x in 0 ..< width {
-                    let si = y * bgraRowBytes + x * 4
-                    let di = y * paddedRowBytes + x * 3
-                    dst[di] = src[si]     // B
-                    dst[di + 1] = src[si + 1] // G
-                    dst[di + 2] = src[si + 2] // R
+    bgraData.withUnsafeMutableBytes { (bgra: UnsafeMutableRawBufferPointer) in
+        bmp.withUnsafeMutableBytes { (bgr: UnsafeMutableRawBufferPointer) in
+            guard let srcBase = bgra.baseAddress, let dstBase = bgr.baseAddress else { return }
+            var srcBuffer = vImage_Buffer(
+                data: srcBase,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: bgraRowBytes
+            )
+            var dstBuffer = vImage_Buffer(
+                data: dstBase.advanced(by: headerSize),
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: paddedRowBytes
+            )
+            // vImageConvert_BGRA8888toBGR888 在头文件里是 vImageConvert_RGBA8888toRGB888 的宏别名（同为保留前 3 字节去第 4 字节）
+            if vImageConvert_RGBA8888toRGB888(&srcBuffer, &dstBuffer, vImage_Flags(kvImageNoFlags)) != kvImageNoError {
+                let src = srcBase.assumingMemoryBound(to: UInt8.self)
+                let dst = dstBase.advanced(by: headerSize).assumingMemoryBound(to: UInt8.self)
+                for y in 0 ..< height {
+                    for x in 0 ..< width {
+                        let si = y * bgraRowBytes + x * 4
+                        let di = y * paddedRowBytes + x * 3
+                        dst[di] = src[si]     // B
+                        dst[di + 1] = src[si + 1] // G
+                        dst[di + 2] = src[si + 2] // R
+                    }
                 }
             }
         }

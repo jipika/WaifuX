@@ -6,7 +6,8 @@ import Foundation
 final class IconStudioPersistenceStore: @unchecked Sendable {
     static let shared = IconStudioPersistenceStore()
 
-    private static let maxHistoryCount = 60
+    private static let maxHistoryCountPerApp = 30
+    private static let maxTotalHistoryCount = 300
 
     private let rootURL: URL
     private let appliedIconsDir: URL
@@ -237,6 +238,12 @@ final class IconStudioPersistenceStore: @unchecked Sendable {
         return history
     }
 
+    func history(for appPath: String) -> [IconHistoryRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return history.filter { $0.appPath == appPath }
+    }
+
     func historyImageURL(for record: IconHistoryRecord) -> URL {
         historyDir.appendingPathComponent(record.iconFileName)
     }
@@ -264,10 +271,24 @@ final class IconStudioPersistenceStore: @unchecked Sendable {
         lock.lock()
         history.insert(entry, at: 0)
         var evicted: [IconHistoryRecord] = []
-        if history.count > Self.maxHistoryCount {
-            evicted = Array(history.dropFirst(Self.maxHistoryCount))
-            history = Array(history.prefix(Self.maxHistoryCount))
+        var seenForApp = 0
+        var kept: [IconHistoryRecord] = []
+        kept.reserveCapacity(history.count)
+        for item in history {
+            if item.appPath == app.id {
+                seenForApp += 1
+                if seenForApp > Self.maxHistoryCountPerApp {
+                    evicted.append(item)
+                    continue
+                }
+            }
+            kept.append(item)
         }
+        if kept.count > Self.maxTotalHistoryCount {
+            evicted.append(contentsOf: kept.dropFirst(Self.maxTotalHistoryCount))
+            kept = Array(kept.prefix(Self.maxTotalHistoryCount))
+        }
+        history = kept
         persistHistoryLocked()
         lock.unlock()
 
@@ -284,6 +305,18 @@ final class IconStudioPersistenceStore: @unchecked Sendable {
         lock.unlock()
 
         for item in old {
+            try? FileManager.default.removeItem(at: historyDir.appendingPathComponent(item.iconFileName))
+        }
+    }
+
+    func clearHistory(for appPath: String) {
+        lock.lock()
+        let removed = history.filter { $0.appPath == appPath }
+        history.removeAll { $0.appPath == appPath }
+        persistHistoryLocked()
+        lock.unlock()
+
+        for item in removed {
             try? FileManager.default.removeItem(at: historyDir.appendingPathComponent(item.iconFileName))
         }
     }

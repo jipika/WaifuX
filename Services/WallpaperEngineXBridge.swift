@@ -625,15 +625,22 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             .store(in: &self.cancellables)
 
-        // Space 切换：macOS 27 新 WindowManager 下 wallpaper-wgpu 窗口的
+        // Space 切换：macOS 27 新 WindowManager 下 wallpaper-wgpu / wallpaperengine-cli 窗口的
         // Stationary/CanJoinAllSpaces 标签可能失效，切到其它 Space 后动态层
-        // 留在原 Space（渲染正常但桌面看不到）。统一拉回当前 Space。
+        // 留在原 Space（渲染正常但桌面看不到）。立即 + 动画落定后二次拉回当前 Space。
         NSWorkspace.shared.notificationCenter.publisher(
             for: NSWorkspace.activeSpaceDidChangeNotification
         )
         .receive(on: DispatchQueue.main)
         .sink { @MainActor [weak self] _ in
-            self?.reassertRendererWindowsOnCurrentSpace()
+            guard let self else { return }
+            self.reassertRendererWindowsOnCurrentSpace()
+            self.pendingSpaceReassertWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.reassertRendererWindowsOnCurrentSpace()
+            }
+            self.pendingSpaceReassertWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
         }
         .store(in: &self.cancellables)
 
@@ -1251,6 +1258,9 @@ final class WallpaperEngineXBridge: ObservableObject {
             try ensureSetRequestCurrent()
             for screen in effectiveScreens { webCrossTypeRequests[screen.wallpaperScreenIdentifier] = crossTypeRequest }
             recordRenderState(path: resolvedPath, renderKind: renderKind, screens: effectiveScreens, userProperties: userProperties)
+            if let daemonPID = Self.activeWebDaemonPID() {
+                scheduleWebDaemonWindowVisibilityGuard(pid: daemonPID)
+            }
             releaseSceneHandoff(screenIDs: effectiveScreens.map(\.wallpaperScreenIdentifier), reason: "web wallpaper set")
             releaseSettingFlag()
             if preservesOldWallpaperUntilReady {
@@ -6266,6 +6276,21 @@ final class WallpaperEngineXBridge: ObservableObject {
 
     /// 新启动 renderer 的延迟可见性守护任务（key = pid）
     private var rendererWindowGuardTasks: [pid_t: Task<Void, Never>] = [:]
+    /// Space 切换动画落定后的延迟可见性复查
+    private var pendingSpaceReassertWorkItem: DispatchWorkItem?
+
+    /// 经可执行文件身份校验的 Web daemon PID，避免 PID 复用时误操作无关进程。
+    private static func activeWebDaemonPID() -> pid_t? {
+        guard let cli = resolvedLegacyCLIExecutableURL(),
+              let identity = OwnedDaemonPIDFile.identity(
+                  at: URL(fileURLWithPath: "/tmp/wallpaperengine-cli.pid"),
+                  expectedExecutables: [cli]
+              ),
+              identity.stillMatches() else {
+            return nil
+        }
+        return identity.pid
+    }
 
     /// wallpaper-wgpu 的窗口由二进制进程自管（层级、Stationary/CanJoinAllSpaces
     /// 标签都在进程内设置）。macOS 27 的新 WindowManager 下，该窗口启动后可能
@@ -6317,7 +6342,7 @@ final class WallpaperEngineXBridge: ObservableObject {
             "onscreenAfter": onscreenAfter
         ])
         if raised > 0 {
-            print("[WallpaperEngineXBridge] 🪟 已将离屏的 wallpaper-wgpu 窗口拉回当前 Space (pid=\(pid) onscreenAfter=\(onscreenAfter))")
+            print("[WallpaperEngineXBridge] 🪟 已将离屏的渲染器窗口拉回当前 Space (pid=\(pid) onscreenAfter=\(onscreenAfter))")
         }
         return onscreenAfter
     }
@@ -6361,7 +6386,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         return list.contains { $0[kCGWindowOwnerPID as String] as? Int == Int(pid) }
     }
 
-    /// 对当前管理的全部 wgpu 渲染进程执行可见性守护。
+    /// 对当前管理的全部外部渲染进程（Scene 的 wallpaper-wgpu 与 Web 的 wallpaperengine-cli）执行可见性守护。
     /// Space 切换、唤醒重建、热切换成功后调用；幂等（已可见时不动作）。
     func reassertRendererWindowsOnCurrentSpace() {
         guard BackgroundRuntimeRole.isHelper else { return }
@@ -6376,6 +6401,7 @@ final class WallpaperEngineXBridge: ObservableObject {
             let visible = Self.rendererProcessHasOnscreenWindow(pid: info.pid)
             if !visible {
                 AppLogger.error(.wallpaper, "Renderer reassert on space change", metadata: [
+                    "role": "scene",
                     "pid": info.pid,
                     "screenID": info.screenID,
                     "screenCount": screenCount,
@@ -6385,6 +6411,41 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             Self.raiseRendererProcessWindowsIfNeeded(pid: info.pid)
         }
+
+        let hasActiveWeb = screenRenderStates.values.contains { $0.renderKind == .web }
+            || (screenRenderStates.isEmpty && activeRenderKind == .web)
+        if hasActiveWeb, let daemonPID = Self.activeWebDaemonPID() {
+            let visible = Self.rendererProcessHasOnscreenWindow(pid: daemonPID)
+            if !visible {
+                AppLogger.error(.wallpaper, "Renderer reassert on space change", metadata: [
+                    "role": "web",
+                    "pid": daemonPID,
+                    "screenCount": screenCount,
+                    "displaysHaveSeparateSpaces": separateSpaces,
+                    "onscreen": visible
+                ])
+            }
+            Self.raiseRendererProcessWindowsIfNeeded(pid: daemonPID)
+        }
+    }
+
+    /// Web daemon 启动/切换后的延迟可见性守护（与 Scene 同策略，覆盖 macOS 27 首帧落错 Space）。
+    private func scheduleWebDaemonWindowVisibilityGuard(pid: pid_t) {
+        rendererWindowGuardTasks[pid]?.cancel()
+        let task = Task { @MainActor [weak self] in
+            for delayNanoseconds in [1_000_000_000, 2_000_000_000, 5_000_000_000] {
+                try? await Task.sleep(nanoseconds: UInt64(delayNanoseconds))
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let hasActiveWeb = self.screenRenderStates.values.contains { $0.renderKind == .web }
+                    || (self.screenRenderStates.isEmpty && self.activeRenderKind == .web)
+                guard hasActiveWeb, Self.activeWebDaemonPID() == pid else { return }
+                guard !Self.rendererProcessHasOnscreenWindow(pid: pid) else { continue }
+                Self.raiseRendererProcessWindowsIfNeeded(pid: pid)
+            }
+            self?.rendererWindowGuardTasks.removeValue(forKey: pid)
+        }
+        rendererWindowGuardTasks[pid] = task
     }
 
     /// 新进程启动后的延迟守护：窗口创建是异步的（wgpu 初始化通常 1~3s），
@@ -6584,6 +6645,11 @@ final class WallpaperEngineXBridge: ObservableObject {
                 print("[WallpaperEngineXBridge] ✅ 烘焙封面壁纸已设置 (screen: \(screen.localizedName)) source=\(applyURL.lastPathComponent)")
                 appliedURL = applyURL
             } catch {
+                AppLogger.error(.wallpaper, "设置烘焙封面系统壁纸失败", metadata: [
+                    "screen": screen.localizedName,
+                    "source": applyURL.lastPathComponent,
+                    "error": error.localizedDescription
+                ])
                 print("[WallpaperEngineXBridge] ⚠️ 设置静态壁纸失败 (screen: \(screen.localizedName)): \(error.localizedDescription)")
             }
         }

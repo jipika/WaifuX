@@ -493,7 +493,8 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             object: nil, queue: .main
         ) { _ in
             WallpaperState.shared.isScreenLocked = true
-            extLog("[Extension] Screen locked")
+            Self.recomputeAndApplyPolicy()
+            extLog("[Extension] Screen locked — recomputed policy")
         }
         dnc.addObserver(
             forName: .init("com.apple.screenIsUnlocked"),
@@ -528,8 +529,10 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         // default-mode RunLoop. A retained dispatch source keeps cold-start
         // command polling alive even before WallpaperAgent acquires a context.
         guard commandPollTimer == nil else { return }
+        // 正常命令与宿主退出都经 Darwin 通知即时送达，此定时器仅作为兜底；
+        // 5s 周期可显著降低空闲/播放期间的唤醒、NSRunningApplication 查询与 socket 往返。
         let timer = DispatchSource.makeTimerSource(queue: wallpaperCommandQueue)
-        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        timer.schedule(deadline: .now() + 1, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler {
             Task { @MainActor in WaifuXWallpaperExtension.reconcileHostApplicationPresence() }
             Self.drainPendingSocketCommands(reason: "timer")
@@ -572,7 +575,7 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
 
     @discardableResult
     private static func pollAndHandleSocketCommand() -> Bool {
-        guard let socketPath = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.waifux.app")?
+        guard let socketPath = WallpaperPrefs.sharedContainerURL?
             .appendingPathComponent("socket/extension.ipc").path
         else { return false }
 
@@ -705,7 +708,10 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
                                 await sourceFrameResult(renderer: renderer, url: url, displayID: displayID,
                                     contextId: active.contextId, generation: replacement.generation)
                             })
-                            WallpaperXPCHandler.writeSnapshotCacheIfPossible(videoURL: url, videoID: videoID, displayID: displayID, rootLayer: active.rootLayer)
+                        }
+                        // 同一 displayID 的桌面/锁屏 context 共享 BMP 快照，循环外只触发一次。
+                        if let firstContext = contextsWithRenderer.first?.context {
+                            WallpaperXPCHandler.writeSnapshotCacheIfPossible(videoURL: url, videoID: videoID, displayID: displayID, rootLayer: firstContext.rootLayer)
                         }
                         // 所有 context 更新完后统一写一次状态文件 + Darwin 通知，避免循环内重复 IO
                         WallpaperPrefs.shared.updateCurrentVideo()
@@ -966,7 +972,7 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
 // MARK: - Logging
 
 private var extLogFileURL: URL {
-    if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.waifux.app") {
+    if let container = WallpaperPrefs.sharedContainerURL {
         return container.appendingPathComponent("waifux-extension.log")
     }
     return URL(fileURLWithPath: "/tmp/waifux-extension.log")

@@ -734,8 +734,12 @@ final class IconStudioViewModel: ObservableObject {
         reloadFavoritesAndHistory()
     }
 
-    func clearHistory() {
-        persistenceStore.clearHistory()
+    func history(for app: LocalAppTarget) -> [IconHistoryRecord] {
+        history.filter { $0.appPath == app.id }
+    }
+
+    func clearHistory(for app: LocalAppTarget) {
+        persistenceStore.clearHistory(for: app.id)
         reloadFavoritesAndHistory()
     }
 
@@ -941,9 +945,9 @@ final class IconStudioViewModel: ObservableObject {
         }
     }
 
-    func applyHistoryRecord(_ record: IconHistoryRecord) {
+    func applyHistoryRecord(_ record: IconHistoryRecord, to app: LocalAppTarget? = nil) {
         let url = persistenceStore.historyImageURL(for: record)
-        applyLocalFile(url, sourceLabel: "history", assetKey: "history:\(record.id.uuidString)")
+        applyLocalFile(url, to: app, sourceLabel: "history", assetKey: "history:\(record.id.uuidString)")
     }
 
     private func applyLocalNSImage(

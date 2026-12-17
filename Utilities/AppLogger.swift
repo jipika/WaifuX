@@ -564,6 +564,9 @@ final class AppLogger: @unchecked Sendable {
         // Helper 是起不来、被锁挡住还是旧进程在拒连），要现场的 launchd 与进程状态。
         readableSegments += appendHelperState(to: destination)
 
+        // 屏保组件与 legacyScreenSaver 宿主状态（排查 macOS 14/15 legacyScreenSaver 占用异常）。
+        readableSegments += appendScreenSaverState(to: destination)
+
         // Web 壁纸 daemon（主 App 未启用沙盒，/tmp 可直接读取）
         readableSegments += appendLogSegment(
             "WEB RENDERER DAEMON",
@@ -905,6 +908,67 @@ final class AppLogger: @unchecked Sendable {
             text += "\n$ launchctl print \(label)\n"
             text += captureCommand("/bin/launchctl", ["print", label], timeout: 3, maxBytes: 64 * 1024)
         }
+        guard let output = try? FileHandle(forWritingTo: destination) else { return 0 }
+        defer { try? output.close() }
+        output.seekToEndOfFile()
+        output.write(Data(text.utf8))
+        return 1
+    }
+
+    /// 追加屏保组件、screensaver.json 与系统 legacyScreenSaver / ScreenSaverEngine 进程快照。
+    private static func appendScreenSaverState(to destination: URL) -> Int {
+        let fm = FileManager.default
+        let formatter = ISO8601DateFormatter()
+        let home = fm.homeDirectoryForCurrentUser
+        let saversDir = home.appendingPathComponent("Library/Screen Savers", isDirectory: true)
+        let configURL = home
+            .appendingPathComponent("Library/Application Support/WaifuX", isDirectory: true)
+            .appendingPathComponent("screensaver.json")
+
+        var text = "\n--- SCREEN SAVER STATE ---\n目录: \(saversDir.path)\n"
+        if let items = try? fm.contentsOfDirectory(
+            at: saversDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), !items.isEmpty {
+            let sorted = items.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for item in sorted {
+                let bundle = Bundle(url: item)
+                let bundleID = bundle?.bundleIdentifier ?? "-"
+                let version = bundle?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+                let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let mtimeStr = mtime.map { formatter.string(from: $0) } ?? "-"
+                text += "  - \(item.lastPathComponent) | id=\(bundleID), build=\(version), mtime=\(mtimeStr)\n"
+            }
+        } else {
+            text += "  已安装 .saver: 无\n"
+        }
+
+        text += "\n配置文件: \(configURL.path)\n"
+        if let data = try? Data(contentsOf: configURL), !data.isEmpty {
+            let snippet = String(decoding: data.prefix(64 * 1024), as: UTF8.self)
+            text += snippet
+            if !snippet.hasSuffix("\n") { text += "\n" }
+        } else {
+            text += "  [无配置或不可读]\n"
+        }
+
+        // 只读抓取 legacyScreenSaver / ScreenSaverEngine 进程行，确认是否残留后台高占用。
+        let psRaw = captureCommand("/bin/ps", ["-axo", "pid,ppid,%cpu,etime,rss,command"], timeout: 3, maxBytes: 512 * 1024)
+        let psLines = psRaw.split(separator: "\n", omittingEmptySubsequences: false)
+        let headerLine = psLines.first.map(String.init) ?? ""
+        let matched = psLines.dropFirst().filter { line in
+            let lower = line.lowercased()
+            return lower.contains("legacyscreensaver") || lower.contains("screensaverengine")
+        }.map(String.init)
+        text += "\n屏保宿主进程:\n"
+        if matched.isEmpty {
+            text += "  无运行中的 legacyScreenSaver / ScreenSaverEngine\n"
+        } else {
+            if !headerLine.isEmpty { text += "  \(headerLine)\n" }
+            for line in matched { text += "  \(line)\n" }
+        }
+
         guard let output = try? FileHandle(forWritingTo: destination) else { return 0 }
         defer { try? output.close() }
         output.seekToEndOfFile()

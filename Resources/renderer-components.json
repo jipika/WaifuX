@@ -12,13 +12,13 @@
     }
   },
   "web": {
-    "version": "1.0.79",
-    "revision": 80,
+    "version": "1.0.80",
+    "revision": 81,
     "sourceSHA256": {
       "ffmpeg": "106ece4ba0df8411833c9e78c85698803848dafae6b9411420f25fcf0b648c35",
       "ffmpeg-x86_64": "9e5420d4f5b9fc0150d1818da5e70cfea46b2b44ea49efc794ca305ed0c6903f",
-      "wallpaperengine-cli": "bfd689d41539a9a421e135fb853a1dc9ec41290646f3b1e4d4acc74be6c14fb0",
-      "wallpaperengine-cli-x86_64": "89845868a687b09fdafbd43579a8255735f16fb30db2f6dfc18abc120eac663f"
+      "wallpaperengine-cli": "d5b992b60bbf74adcc5abaced0bf94aec3c46bd10444c6315d0528449c7de966",
+      "wallpaperengine-cli-x86_64": "31983a6bd7604bbd3772bc11df4ad37c2f4b6a71799e620cfbdbad2eb38cc120"
     }
   },
   "video": {

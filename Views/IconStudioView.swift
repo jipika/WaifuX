@@ -1375,15 +1375,16 @@ struct IconStudioView: View {
 
     @ViewBuilder
     private func historyGridContent(_ app: LocalAppTarget) -> some View {
-        if viewModel.history.isEmpty {
+        let appHistory = viewModel.history(for: app)
+        if appHistory.isEmpty {
             emptyHint(t("iconStudio.empty.noHistory"))
         } else {
             scrollableWallPanel {
                 HStack {
-                    sourceHeader(label: t("iconStudio.source.history"), count: viewModel.history.count)
+                    sourceHeader(label: t("iconStudio.source.history"), count: appHistory.count)
                     Spacer()
                     Button {
-                        viewModel.clearHistory()
+                        viewModel.clearHistory(for: app)
                     } label: {
                         Text(t("iconStudio.action.clearHistory"))
                             .font(.caption.weight(.medium))
@@ -1395,7 +1396,7 @@ struct IconStudioView: View {
                     .buttonStyle(.plain)
                 }
             } gridContent: {
-                ForEach(viewModel.history) { record in
+                ForEach(appHistory) { record in
                     let fileURL = IconStudioPersistenceStore.shared.historyImageURL(for: record)
                     let key = "history:\(record.id.uuidString)"
                     LocalIconWallTile(
@@ -1406,13 +1407,22 @@ struct IconStudioView: View {
                         isSipProtected: app.writeCapability == .sipProtected,
                         isCurrent: viewModel.isCurrentAsset(key, for: app),
                         accentTint: accentTint,
-                        helpText: record.appName,
-                        onApply: { viewModel.applyHistoryRecord(record) }
+                        helpText: historyRecordHelpText(record),
+                        onApply: { viewModel.applyHistoryRecord(record, to: app) }
                     )
                     .equatable()
                 }
             }
         }
+    }
+
+    private func historyRecordHelpText(_ record: IconHistoryRecord) -> String {
+        var parts = [record.appName]
+        if let credit = record.credit, !credit.isEmpty {
+            parts.append("by \(credit)")
+        }
+        parts.append(record.appliedAt.formatted(date: .abbreviated, time: .shortened))
+        return parts.joined(separator: " · ")
     }
 
     /// 固定面板外框 + 固定顶栏 + 内部丝滑滚动 `LazyVGrid`

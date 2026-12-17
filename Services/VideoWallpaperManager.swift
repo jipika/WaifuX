@@ -1104,6 +1104,8 @@ final class VideoWallpaperManager: ObservableObject {
     private var lastLoggedScreenSignatureAt = Date.distantPast
     /// 独立于 screenParametersChanged 的唤醒重建 work item，防止唤醒时序竞争
     private var pendingWakeRebuildWorkItem: DispatchWorkItem?
+    /// Space 切换动画结束后的延迟可见性复查（macOS 27 WindowManager 偶发把桌面层窗留在旧 Space）
+    private var pendingSpaceReassertWorkItem: DispatchWorkItem?
     private var externalWakeRecoveryTask: Task<Void, Never>?
     private var externalWakeRecoveryGeneration: UInt64 = 0
     private var externalPlaybackSuspendedAt: Date?
@@ -1636,9 +1638,80 @@ final class VideoWallpaperManager: ObservableObject {
             object: nil
         )
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleActiveSpaceChanged),
+            name: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil
+        )
+
         // macOS 26+：监听 WallpaperExtension 锁屏镜像实例状态变化
         if #available(macOS 26.0, *) {
             observeExtensionStateChanges()
+        }
+    }
+
+    @objc private func handleActiveSpaceChanged() {
+        guard !isTerminating, !isScreenLocked, isVideoWallpaperActive else { return }
+        reassertVideoWindowsOnCurrentSpace()
+        pendingSpaceReassertWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.reassertVideoWindowsOnCurrentSpace()
+        }
+        pendingSpaceReassertWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: workItem)
+    }
+
+    private func reassertVideoWindowsOnCurrentSpace() {
+        guard BackgroundRuntimeRole.isHelper,
+              !isTerminating,
+              !isScreenLocked,
+              isVideoWallpaperActive else { return }
+
+        if externalRenderingActive {
+            for screen in activeScreens {
+                let screenID = screen.wallpaperScreenIdentifier
+                guard !externalPendingCommitScreenIDs.contains(screenID),
+                      let screenIndex = externalScreenIndex(for: screen) else { continue }
+                externalRenderer.sendCommandFireAndForget(.forceCommit(screen: screenIndex))
+            }
+            return
+        }
+
+        guard !windows.isEmpty else { return }
+        let ownPID = Int(getpid())
+        let onscreenWindowNumbers: Set<Int>
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] {
+            onscreenWindowNumbers = Set(list.compactMap { entry in
+                guard entry[kCGWindowOwnerPID as String] as? Int == ownPID else { return nil }
+                return entry[kCGWindowNumber as String] as? Int
+            })
+        } else {
+            return
+        }
+
+        let targetLevel: NSWindow.Level = isImmersionModeActive
+            ? ImmersionModeManager.wallpaperWindowLevel
+            : .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+        var reasserted = false
+        for (screenID, window) in windows {
+            guard presentedVideoScreenIDs.contains(screenID),
+                  !pendingCrossTypeVideoScreenIDs.contains(screenID),
+                  window.alphaValue > 0.01 else { continue }
+            guard !onscreenWindowNumbers.contains(window.windowNumber) else { continue }
+            AppLogger.error(.wallpaper, "Video window absent from current Space; reasserting", metadata: [
+                "screenID": screenID,
+                "windowNumber": window.windowNumber,
+                "level": window.level.rawValue
+            ])
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            window.level = targetLevel
+            window.orderFrontRegardless()
+            window.displayIfNeeded()
+            reasserted = true
+        }
+        if reasserted {
+            CATransaction.flush()
         }
     }
 
@@ -1662,6 +1735,8 @@ final class VideoWallpaperManager: ObservableObject {
         pendingRebuildWorkItem = nil
         pendingWakeRebuildWorkItem?.cancel()
         pendingWakeRebuildWorkItem = nil
+        pendingSpaceReassertWorkItem?.cancel()
+        pendingSpaceReassertWorkItem = nil
         externalWakeRecoveryTask?.cancel()
         externalWakeRecoveryTask = nil
     }
@@ -2607,13 +2682,28 @@ final class VideoWallpaperManager: ObservableObject {
             }
             var readbackOK = false
             // Ordinary system wallpaper still uses the slot-copy URL readback.
-            let expectedPath = (writtenDesktopPosterURL ?? posterURL!).standardizedFileURL.path
+            let expectedURL = (writtenDesktopPosterURL ?? posterURL!).resolvingSymlinksInPath().standardizedFileURL
+            let expectedPath = expectedURL.path
             let readbackDeadline = Date().addingTimeInterval(2.0)
+            let fallbackDeadline = Date().addingTimeInterval(0.6)
+            var didFallbackSingleSpaceWrite = false
             while Date() < readbackDeadline {
-                let allMatch = captureScreens.allSatisfy { screen in
-                    NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL.path == expectedPath
+                let mismatchedScreens = captureScreens.filter { screen in
+                    NSWorkspace.shared.desktopImageURL(for: screen)?
+                        .resolvingSymlinksInPath().standardizedFileURL.path != expectedPath
                 }
-                if allMatch { readbackOK = true; break }
+                if mismatchedScreens.isEmpty { readbackOK = true; break }
+                if !didFallbackSingleSpaceWrite, Date() >= fallbackDeadline,
+                   FileManager.default.fileExists(atPath: expectedPath) {
+                    didFallbackSingleSpaceWrite = true
+                    let fallbackOptions: [NSWorkspace.DesktopImageOptionKey: Any] = [
+                        .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
+                        .allowClipping: true
+                    ]
+                    for screen in mismatchedScreens {
+                        try? NSWorkspace.shared.setDesktopImageURL(expectedURL, for: screen, options: fallbackOptions)
+                    }
+                }
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 guard WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(samplingOwnership),
                       !Task.isCancelled else { throw CancellationError() }
@@ -2624,12 +2714,22 @@ final class VideoWallpaperManager: ObservableObject {
             try await Task.sleep(nanoseconds: 600_000_000)
             guard WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(samplingOwnership),
                   !Task.isCancelled else { throw CancellationError() }
-            AppLogger.error(.wallpaper, "[VideoTransition] 旧窗已拆，桌面采样等待完成", metadata: [
+            var transitionMeta: [String: Any] = [
                 "video": localFileURL.lastPathComponent,
                 "readbackOK": readbackOK ? "1" : "0",
                 "readbackMS": String(readbackMS),
                 "totalMS": String(Int(Date().timeIntervalSince(desktopWaitStarted) * 1000))
-            ])
+            ]
+            if !readbackOK {
+                transitionMeta["expectedDesktop"] = expectedPath
+                transitionMeta["actualDesktop"] = captureScreens.map { screen in
+                    let actual = NSWorkspace.shared.desktopImageURL(for: screen)?
+                        .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
+                    return "\(screen.wallpaperScreenIdentifier)=\(actual)"
+                }.joined(separator: ",")
+                transitionMeta["singleSpaceFallback"] = didFallbackSingleSpaceWrite ? "1" : "0"
+            }
+            AppLogger.error(.wallpaper, "[VideoTransition] 旧窗已拆，桌面采样等待完成", metadata: transitionMeta)
         }
 
         // 直接沿用调用方传入的 NSScreen，避免再按 screenID 反查失败时
@@ -6548,10 +6648,11 @@ final class VideoWallpaperManager: ObservableObject {
         var readbackOK = false
         var holdMS = 0
         if let desktopURL, let screen {
-            let expectedPath = desktopURL.standardizedFileURL.path
+            let expectedPath = desktopURL.resolvingSymlinksInPath().standardizedFileURL.path
             let deadline = Date().addingTimeInterval(videoDesktopReadbackTimeout)
             while Date() < deadline {
-                if NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL.path == expectedPath {
+                if NSWorkspace.shared.desktopImageURL(for: screen)?
+                    .resolvingSymlinksInPath().standardizedFileURL.path == expectedPath {
                     readbackOK = true
                     break
                 }
@@ -12622,15 +12723,22 @@ private final class GrainPatternOverlayView: NSView {
 // MARK: - NSWorkspace 扩展：设置壁纸到所有 Spaces
 
 extension NSWorkspace {
+    /// AppKit 实际识别的全空间写入键（`-[NSWorkspace setDesktopImageURL:forScreen:options:error:]`
+    /// 读取 `NSWorkspaceDesktopImageAllSpacesKey`，遍历 `NSCGSSpace.allManagedSpaces`
+    /// 逐 Space 调用 `DesktopPictureSetDisplayForSpace`）。
+    static let desktopImageAllSpacesOptionKey = DesktopImageOptionKey(
+        rawValue: "NSWorkspaceDesktopImageAllSpacesKey"
+    )
+
     /// 设置桌面壁纸到指定屏幕的**所有 Spaces**（而不仅是当前 active Space）。
-    /// 这是 `setDesktopImageURL(_:for:options:)` 的包装，自动注入半私有的 `allSpaces` 选项，
-    /// 并通过 DistributedNotificationCenter 触发系统壁纸刷新，使已有 Spaces 也能同步更新。
+    /// 无需用户在系统设置中开启「在所有空间显示」，AppKit 会按所有 Space UUID 逐一写入，
+    /// 并配合 `DesktopWallpaperSyncManager` 兜底新创建的 Space。
     func setDesktopImageURLForAllSpaces(_ url: URL, for screen: NSScreen, options: [DesktopImageOptionKey: Any] = [:]) throws {
         // Rendering opt-in for an isolated test never authorizes changing the
         // user's persisted system wallpaper or broadcasting production events.
         guard !BackgroundRuntimeRole.isIsolatedTest else { throw CocoaError(.featureUnsupported) }
         var merged = options
-        merged[DesktopImageOptionKey(rawValue: "allSpaces")] = NSNumber(value: true)
+        merged[Self.desktopImageAllSpacesOptionKey] = NSNumber(value: true)
         try setDesktopImageURL(url, for: screen, options: merged)
 
         // 触发系统桌面壁纸刷新通知，促使所有已有 Spaces 同步新壁纸

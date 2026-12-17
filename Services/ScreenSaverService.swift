@@ -198,10 +198,19 @@ final class ScreenSaverService: ObservableObject {
                 try await apply(candidates, generation: generation)
                 let titles = candidates.values.map(\.title).sorted().joined(separator: " / ")
                 print("[ScreenSaverService] 屏保已逐屏跟随桌面壁纸 (\(reason)): \(titles)")
+                AppLogger.info(.wallpaper, "[ScreenSaverService] 屏保已同步", metadata: [
+                    "reason": reason,
+                    "titles": titles,
+                    "installed": String(isInstalled)
+                ])
             } catch is CancellationError {
                 // 桌面壁纸已经再次变化；新任务负责写入最终配置。
             } catch {
                 print("[ScreenSaverService] 屏保同步失败 (\(reason)): \(error.localizedDescription)")
+                AppLogger.error(.wallpaper, "[ScreenSaverService] 屏保同步失败", metadata: [
+                    "reason": reason,
+                    "error": error.localizedDescription
+                ])
             }
         }
         return true
@@ -504,8 +513,12 @@ final class ScreenSaverService: ObservableObject {
             try installLocally()
             let build = Bundle(url: bundledURL)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
             print("[ScreenSaverService] 已安装的屏保组件已刷新到最新构建 \(build)")
+            AppLogger.info(.wallpaper, "[ScreenSaverService] 屏保组件已刷新", metadata: ["build": build])
         } catch {
             print("[ScreenSaverService] 更新已安装屏保组件失败: \(error.localizedDescription)")
+            AppLogger.error(.wallpaper, "[ScreenSaverService] 刷新屏保组件失败", metadata: [
+                "error": error.localizedDescription
+            ])
         }
     }
 

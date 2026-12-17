@@ -70,6 +70,9 @@ final class VideoRenderer: @unchecked Sendable {
     private let replacementCoverLayer = CALayer()
     private var coverImageGeneration: UInt64 = 0
     private var coverImageTask: Task<Void, Never>?
+    private var coverImageURL: URL?
+    /// 最近解码的首帧海报缓存（同一 URL 在热切换遮片与底图之间复用，避免重复创建 AVAssetImageGenerator）。
+    private var cachedPoster: (url: URL, image: CGImage)?
 
     private var currentReader: AVAssetReader?
     private var currentOutput: AVAssetReaderTrackOutput?
@@ -352,6 +355,10 @@ final class VideoRenderer: @unchecked Sendable {
             stillFrameLayer.opacity = 0
             stillFrameLayer.contents = nil
             clearReplacementCover()
+            // 真实视频帧已就绪：将视频层切为不透明并隐藏底图，
+            // 让 WindowServer 跳过每帧与底层静态图的 Alpha 混合合成。
+            displayLayer.isOpaque = true
+            backgroundFrameLayer.opacity = 0
             CATransaction.commit()
             queue.async { [weak self] in
                 guard let self, self.isRunning,
@@ -472,6 +479,10 @@ final class VideoRenderer: @unchecked Sendable {
             CMTimebaseSetRate(timebase, rate: 0.0)
         }
         cancelImageTasks()
+        imageTaskLock.lock()
+        cachedPoster = nil
+        coverImageURL = nil
+        imageTaskLock.unlock()
         DispatchQueue.main.async { [self, viewportLayer, displayLayer, backgroundFrameLayer, stillFrameLayer, replacementCoverLayer] in
             if let observer = readyForDisplayObserver {
                 NotificationCenter.default.removeObserver(observer)
@@ -870,6 +881,18 @@ final class VideoRenderer: @unchecked Sendable {
             return
         }
         imageRemovalInFlight = true
+        // 即将移除当前显示帧：恢复半透明与底图可见，防止新帧就绪前闪黑。
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRunning,
+                  self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentMedia(reset.media) && !self.sourceFrameReadiness.layerReady }) else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.displayLayer.isOpaque = false
+            if self.backgroundFrameLayer.contents != nil {
+                self.backgroundFrameLayer.opacity = 1
+            }
+            CATransaction.commit()
+        }
         // SDK AVFoundation.apinotes explicitly imports the selector as
         // flush(removingDisplayedImage:completionHandler:), available macOS 14.
         // Merely flush() preserves the old displayed image/ready flag.
@@ -1212,6 +1235,16 @@ final class VideoRenderer: @unchecked Sendable {
         sourceFrameLock.withLock { sourceFrameReadiness.invalidateMedia() }
         renderer.stopRequestingMediaData()
         renderer.flush()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRunning else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.displayLayer.isOpaque = false
+            if self.backgroundFrameLayer.contents != nil {
+                self.backgroundFrameLayer.opacity = 1
+            }
+            CATransaction.commit()
+        }
         currentReader?.cancelReading()
         nextReader?.cancelReading()
         currentReader = nil
@@ -1257,6 +1290,24 @@ final class VideoRenderer: @unchecked Sendable {
         still?.cancel()
     }
 
+    private func inflightCoverTask(for url: URL) -> Task<Void, Never>? {
+        imageTaskLock.lock()
+        defer { imageTaskLock.unlock() }
+        return coverImageURL == url ? coverImageTask : nil
+    }
+
+    private func cachedPosterImage(for url: URL) -> CGImage? {
+        imageTaskLock.lock()
+        defer { imageTaskLock.unlock() }
+        return cachedPoster?.url == url ? cachedPoster?.image : nil
+    }
+
+    private func storeCachedPoster(_ image: CGImage, for url: URL) {
+        imageTaskLock.lock()
+        cachedPoster = (url: url, image: image)
+        imageTaskLock.unlock()
+    }
+
     private func generateBackgroundFrame(for sourceAsset: AVURLAsset) {
         guard let source = sourceFrameLock.withLock({ () -> VideoSourceFrameReadiness.SourceToken? in
             guard let source = sourceFrameReadiness.installedSource,
@@ -1271,32 +1322,51 @@ final class VideoRenderer: @unchecked Sendable {
         imageTaskLock.unlock()
         oldTask?.cancel()
         let task = Task.detached(priority: .utility) { [weak self] in
-            let generator = AVAssetImageGenerator(asset: sourceAsset)
-            generator.appliesPreferredTrackTransform = true
-            if #available(macOS 15.0, *) { generator.dynamicRangePolicy = .forceSDR }
-            generator.maximumSize = CGSize(width: WallpaperSnapshotPixelBudget.maximumVideoImageDimension,
-                                           height: WallpaperSnapshotPixelBudget.maximumVideoImageDimension)
+            if let inflightCover = self?.inflightCoverTask(for: sourceAsset.url) {
+                await inflightCover.value
+            }
+            guard !Task.isCancelled else { return }
 
-            guard let cgImage = try? await withTaskCancellationHandler(operation: {
-                try await generator.image(at: .zero).image
-            }, onCancel: { generator.cancelAllCGImageGeneration() }), !Task.isCancelled else {
-                if Task.isCancelled { return }
-                extLog("  [Renderer] 底图封面生成失败")
-                return
+            let cgImage: CGImage
+            if let cachedImage = self?.cachedPosterImage(for: sourceAsset.url) {
+                cgImage = cachedImage
+            } else {
+                let generator = AVAssetImageGenerator(asset: sourceAsset)
+                generator.appliesPreferredTrackTransform = true
+                if #available(macOS 15.0, *) { generator.dynamicRangePolicy = .forceSDR }
+                generator.maximumSize = CGSize(width: WallpaperSnapshotPixelBudget.maximumVideoImageDimension,
+                                               height: WallpaperSnapshotPixelBudget.maximumVideoImageDimension)
+
+                guard let decoded = try? await withTaskCancellationHandler(operation: {
+                    try await generator.image(at: .zero).image
+                }, onCancel: { generator.cancelAllCGImageGeneration() }), !Task.isCancelled else {
+                    if Task.isCancelled { return }
+                    extLog("  [Renderer] 底图封面生成失败")
+                    return
+                }
+                cgImage = decoded
+                self?.storeCachedPoster(decoded, for: sourceAsset.url)
             }
             guard WallpaperSnapshotPixelBudget.acceptsDecodedImage(width: cgImage.width, height: cgImage.height, bytesPerRow: cgImage.bytesPerRow) else { return }
 
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.imageTaskLock.lock()
                 let current = self.backgroundImageGeneration == generation
                 if current { self.backgroundImageTask = nil }
                 self.imageTaskLock.unlock()
                 guard current else { return }
-                let installed = self.sourceFrameLock.withLock { self.sourceFrameReadiness.isInstalled(source) }
-                guard installed else { return }
+                let readiness = self.sourceFrameLock.withLock {
+                    (installed: self.sourceFrameReadiness.isInstalled(source),
+                     ready: self.sourceFrameReadiness.isReady(for: source.url))
+                }
+                guard readiness.installed else { return }
                 self.backgroundFrameLayer.contents = cgImage
-                self.backgroundFrameLayer.opacity = 1
+                // 若真实视频层已就绪并处于不透明直通态，仅更新底图内容不重新拉高 opacity，
+                // 避免在播放中重新触发 WindowServer Alpha 混合。
+                if !readiness.ready {
+                    self.backgroundFrameLayer.opacity = 1
+                }
                 extLog("  [Renderer] 底图封面已渲染: \(sourceAsset.url.lastPathComponent)")
             }
         }
@@ -1318,8 +1388,31 @@ final class VideoRenderer: @unchecked Sendable {
         let generation = coverImageGeneration
         let oldTask = coverImageTask
         coverImageTask = nil
+        coverImageURL = videoURL
+        let reusableImage = cachedPoster?.url == videoURL ? cachedPoster?.image : nil
         imageTaskLock.unlock()
         oldTask?.cancel()
+
+        if let reusableImage {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.imageTaskLock.lock()
+                let current = self.coverImageGeneration == generation
+                self.imageTaskLock.unlock()
+                guard current else { return }
+                let stillRequested = self.sourceFrameLock.withLock { () -> Bool in
+                    guard let requested = self.sourceFrameReadiness.requestedSource else { return false }
+                    return requested.url == videoURL
+                }
+                guard stillRequested, self.isRunning else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.replacementCoverLayer.contents = reusableImage
+                self.replacementCoverLayer.opacity = 1
+                CATransaction.commit()
+            }
+            return
+        }
 
         let coverAsset = AVURLAsset(url: videoURL)
         let task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -1333,6 +1426,7 @@ final class VideoRenderer: @unchecked Sendable {
             }, onCancel: { generator.cancelAllCGImageGeneration() }), !Task.isCancelled else { return }
             guard WallpaperSnapshotPixelBudget.acceptsDecodedImage(
                 width: cgImage.width, height: cgImage.height, bytesPerRow: cgImage.bytesPerRow) else { return }
+            self?.storeCachedPoster(cgImage, for: videoURL)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.imageTaskLock.lock()
@@ -1366,6 +1460,7 @@ final class VideoRenderer: @unchecked Sendable {
         coverImageGeneration &+= 1
         let oldTask = coverImageTask
         coverImageTask = nil
+        coverImageURL = nil
         imageTaskLock.unlock()
         oldTask?.cancel()
         CATransaction.begin()

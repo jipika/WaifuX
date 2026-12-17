@@ -1562,6 +1562,11 @@ enum SceneOfflineBakeService {
             .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
             .allowClipping: true
         ]
+        let beforeSnapshot = targetScreens.map { screen in
+            let current = NSWorkspace.shared.desktopImageURL(for: screen)?
+                .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
+            return "\(screen.wallpaperScreenIdentifier)=\(current)"
+        }.joined(separator: ",")
         var applied = false
         for screen in targetScreens {
             do {
@@ -1577,21 +1582,30 @@ enum SceneOfflineBakeService {
                 )
                 applied = true
             } catch {
+                AppLogger.error(.wallpaper, "[ScenePosterDiag] 前置底图写桌面抛错", metadata: [
+                    "reason": reason,
+                    "screen": screen.localizedName,
+                    "poster": posterURL.lastPathComponent,
+                    "error": error.localizedDescription
+                ])
                 print("[ScenePosterDiag] 前置底图写桌面失败(\(reason)) \(screen.localizedName): \(error.localizedDescription)")
             }
         }
         guard applied else { return nil }
 
         // 等系统状态读回一致：桌面壁纸真正切过去才算「设置完成」。
-        let expected = posterURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let expectedURL = posterURL.resolvingSymlinksInPath().standardizedFileURL
+        let expected = expectedURL.path
         let deadline = Date().addingTimeInterval(2.0)
+        let fallbackDeadline = Date().addingTimeInterval(0.6)
+        var didFallbackSingleSpaceWrite = false
         while Date() < deadline {
             guard !Task.isCancelled else { return nil }
-            let allMatch = targetScreens.allSatisfy { screen in
-                guard let current = NSWorkspace.shared.desktopImageURL(for: screen) else { return false }
-                return current.resolvingSymlinksInPath().standardizedFileURL.path == expected
+            let mismatchedScreens = targetScreens.filter { screen in
+                guard let current = NSWorkspace.shared.desktopImageURL(for: screen) else { return true }
+                return current.resolvingSymlinksInPath().standardizedFileURL.path != expected
             }
-            if allMatch {
+            if mismatchedScreens.isEmpty {
                 // 再等一个合成节拍，让 WindowServer 真正画出来。
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 guard !Task.isCancelled, targetScreens.allSatisfy({
@@ -1600,8 +1614,26 @@ enum SceneOfflineBakeService {
                 print("[ScenePosterDiag] 前置底图已确认生效(\(reason)): \(posterURL.lastPathComponent)")
                 return posterURL
             }
+            if !didFallbackSingleSpaceWrite, Date() >= fallbackDeadline {
+                didFallbackSingleSpaceWrite = true
+                for screen in mismatchedScreens {
+                    try? NSWorkspace.shared.setDesktopImageURL(expectedURL, for: screen, options: fillOptions)
+                }
+            }
             try? await Task.sleep(nanoseconds: 30_000_000)
         }
+        let actualSnapshot = targetScreens.map { screen in
+            let current = NSWorkspace.shared.desktopImageURL(for: screen)?
+                .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
+            return "\(screen.wallpaperScreenIdentifier)=\(current)"
+        }.joined(separator: ",")
+        AppLogger.error(.wallpaper, "[ScenePosterDiag] 前置底图写入后读回超时", metadata: [
+            "reason": reason,
+            "expected": expected,
+            "before": beforeSnapshot,
+            "actual": actualSnapshot,
+            "singleSpaceFallback": didFallbackSingleSpaceWrite ? "1" : "0"
+        ])
         print("[ScenePosterDiag] ⚠️ 前置底图写入后状态未确认(\(reason)): \(posterURL.lastPathComponent)")
         return nil
     }

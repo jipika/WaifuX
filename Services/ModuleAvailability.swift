@@ -35,6 +35,16 @@ final class ModuleAvailability {
         iconStudioEnabled = defaults.object(forKey: "module_icon_studio_enabled") as? Bool ?? false
     }
 
+    /// 桌搭工坊尚未对接外部定制店铺，仅在 Debug 构建中展示入口；
+    /// 后续正式对外开放时改为 `true` 即可一键放开全部入口。
+    nonisolated static var isDeskStudioEnabled: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
     /// 判断某个 MainTab 是否在当前会话启用。home/myMedia 永远启用。
     func isTabEnabled(_ tab: MainTab) -> Bool {
         switch tab {
