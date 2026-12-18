@@ -6,15 +6,15 @@
     <description>WaifuX Updates</description>
     <language>zh</language>
     <item>
-      <title>Version 38.0.167</title>
-      <sparkle:version>38.0.167</sparkle:version>
-      <sparkle:shortVersionString>38.0.167</sparkle:shortVersionString>
-      <pubDate>Mon, 14 Dec 2026 16:10:00 +0800</pubDate>
+      <title>Version 38.0.168</title>
+      <sparkle:version>38.0.168</sparkle:version>
+      <sparkle:shortVersionString>38.0.168</sparkle:shortVersionString>
+      <pubDate>Fri, 18 Dec 2026 10:00:30 +0800</pubDate>
       <description><![CDATA[
-<h3>WaifuX 38.0.167</h3><ul><li>🐛 fix(设置): 将超分辨率模式默认值改为关闭 (2a479862)</li><li><strong>✨ feat(烘焙): 支持壁纸按昼夜时段多版本烘焙与自动切换 (4b7cead3)</strong><ul><li>原烘焙链路一个壁纸只产出一份 MP4，时段变化时画面无法跟随切换。引入 WallpaperTimeVariantScheduler 与 TimeBakeBundle，按 day/night/dawn/dusk 等变体分别烘焙并零覆盖保留各产物，sceneBakeArtifact 退化为当前活跃变体的兼容镜像指针。后台代理注册 probe、setMode、锁定变体、补烘等 IPC 通道，并在 helper 启停与状态快照中接入调度器生命周期。</li><li>同时修正 Workshop 工程的视频解析：project.json 的 type 为空时按 file/preset 判定 web 工程，且 web 工程内的页面素材视频不再被误当主视频；主视频解析优先 mp4/mov/m4v 并跳过 0 字节占位文件。另新增 .openidea 忽略项排除 IDE 用户态文件。</li></ul></li></ul>
+<h3>WaifuX 38.0.168</h3><ul><li><strong>🐛 fix(桌面壁纸同步): 收紧跨 Space 回退与封面登记 (53e97a4f)</strong><ul><li>旧恢复线索只按屏幕路径判断，休眠或主线程繁忙后可能复用上一次请求的写入权限；视频槽位封面也可能误回落到旧静图。</li><li>改为按屏幕记录 generation、fingerprint 与登记 URL，回退写入前统一校验，并让首帧屏障等待读回确认。</li></ul></li><li><strong>✨ feat(桌搭工作室): 新增桌搭试摆与印制预览，完善壁纸联动 (0f523f6c)</strong><ul><li>让壁纸在桌搭、键帽和实拍场景中预览，并统一不同桌面空间的底图选择，减少切换时重复写入和屏保恢复时的画面不一致。</li></ul></li><li><strong>✨ feat(壁纸变体): 支持时段变体桌面采样与路由刷新 (a0d191bf)</strong><ul><li>时段变体需要复用已呈现 Scene 的采样通道，并在动态锁屏、系统同步和扩展激活时刷新路由；采样期间跳过暂停、重排与置顶，避免打断当前桌面呈现。</li><li>同步升级 wgpu 渲染组件，并收紧离线烘焙目标屏校验与取消检查，防止拔屏时把定向写入扩大为全屏幕。</li></ul></li><li>🚀 release: 发布 38.0.167 (5b7262bd)</li><li>🐛 fix(设置): 将超分辨率模式默认值改为关闭 (2a479862)</li><li><strong>✨ feat(烘焙): 支持壁纸按昼夜时段多版本烘焙与自动切换 (4b7cead3)</strong><ul><li>原烘焙链路一个壁纸只产出一份 MP4，时段变化时画面无法跟随切换。引入 WallpaperTimeVariantScheduler 与 TimeBakeBundle，按 day/night/dawn/dusk 等变体分别烘焙并零覆盖保留各产物，sceneBakeArtifact 退化为当前活跃变体的兼容镜像指针。后台代理注册 probe、setMode、锁定变体、补烘等 IPC 通道，并在 helper 启停与状态快照中接入调度器生命周期。</li><li>同时修正 Workshop 工程的视频解析：project.json 的 type 为空时按 file/preset 判定 web 工程，且 web 工程内的页面素材视频不再被误当主视频；主视频解析优先 mp4/mov/m4v 并跳过 0 字节占位文件。另新增 .openidea 忽略项排除 IDE 用户态文件。</li></ul></li></ul>
       ]]></description>
       <enclosure
-        url="https://github.com/jipika/WaifuX/releases/download/v38.0.167/WaifuX.dmg"
+        url="https://github.com/jipika/WaifuX/releases/download/v38.0.168/WaifuX.dmg"
         type="application/octet-stream"
         length="0"
       />
