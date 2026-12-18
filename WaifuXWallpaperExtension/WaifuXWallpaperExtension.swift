@@ -187,6 +187,8 @@ struct WallpaperExtensionConfiguration: AppExtensionConfiguration {
             // has been reclaimed so WallpaperAgent can re-acquire the whole set.
             WallpaperPrefs.shared.setActive(remaining > 0)
             if remaining > 0 {
+                // A formerly hidden sibling may now be the sole lock-screen route.
+                DispatchQueue.main.async { WaifuXWallpaperExtension.recomputeAndApplyPolicy() }
                 IdleExtensionExitGuard.shared.connectionInvalidated(remainingContexts: remaining)
                 extLog("XPC invalidated for one connection — freed \(removed.count) owned context(s), kept \(remaining) other context(s)")
                 return
@@ -221,7 +223,14 @@ let wallpaperCommandQueue = DispatchQueue(label: "com.waifux.wallpaperextension.
 final class WaifuXWallpaperExtension: NSObject, AppExtension {
     typealias Configuration = WallpaperExtensionConfiguration
     private static let wakeRecoveryGeneration = OSAllocatedUnfairLock(initialState: 0)
-    private static let hostAppBundleIdentifier = "com.waifux.app"
+    @MainActor private static var helperPIDs: Set<Int32> = []
+    @MainActor private static var session = PlaybackPolicy.Session()
+    private struct AgentHint {
+        weak var renderer: VideoRenderer?
+        var mode = "active"
+        var activity = "active"
+    }
+    @MainActor private static var hints: [ObjectIdentifier: AgentHint] = [:]
     private var commandPollTimer: DispatchSourceTimer?
 
     var configuration: WallpaperExtensionConfiguration {
@@ -244,7 +253,6 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             // no-op encodeXPCObject implementation and produces empty snapshots.
             Self.recordLaunchBundleFingerprint()
             VideoLibrary.shared.scan()
-            WallpaperPrefs.shared.observeChanges()
             observeLibraryChanges()
             observeAppTermination()
             observeDisplaySleepWake()
@@ -254,7 +262,10 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             observeSocketCommands()
             observeSocketCommandNotifications()
             observeExtensionReload()
-            Self.reconcileHostApplicationPresence()
+            DispatchQueue.main.async {
+                WallpaperPrefs.shared.reload()
+                Self.reconcilePlaybackEnvironment(force: true)
+            }
         } else {
             let err = String(cString: dlerror())
             extLog("INIT — dlopen failed: \(err)")
@@ -268,9 +279,9 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             center,
             observer,
             { _, _, _, _, _ in
-                WaifuXWallpaperExtension.transitionToSelfHostedPlayback(
-                    reason: "appWillTerminate"
-                )
+                DispatchQueue.main.async {
+                    WaifuXWallpaperExtension.transitionToSelfHostedPlayback(reason: "appWillTerminate")
+                }
             },
             "com.waifux.app.wallpaper.appWillTerminate" as CFString,
             nil,
@@ -278,41 +289,34 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         )
     }
 
-    private static func transitionToSelfHostedPlayback(reason: String) {
+    @MainActor private static func transitionToSelfHostedPlayback(reason: String) {
         FrameChannel.shared.stop()
-        WallpaperPrefs.shared.markAppHostTerminated()
-
-        // WallpaperAgent can leave the covered desktop instance in `idle`.
-        // Once the App-owned overlay is gone, that stale mode must not keep the
-        // extension frozen. Future WallpaperAgent updates remain authoritative.
-        let state = WallpaperState.shared
-        if !state.isScreenLocked, !state.isDisplayAsleep {
-            state.presentationMode = "active"
-            state.activityState = "active"
-        }
-
+        helperPIDs.removeAll()
         recomputeAndApplyPolicy()
         extLog(
             "[Extension] Host unavailable (\(reason)); kept "
-                + "\(state.activeContextCount) context(s) and enabled self-hosted desktop playback"
+                + "\(WallpaperState.shared.activeContextCount) context(s) and enabled self-hosted desktop playback"
         )
     }
 
-    private static func reconcileHostApplicationPresence() {
-        // The UI is allowed to exit while the Helper still owns IPC/playback.
-        // Do not switch into self-hosted playback merely because its window/app closed.
-        let isRunning = [hostAppBundleIdentifier, "com.waifux.app.helper"].contains { identifier in
-            !NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty
-        }
-        let prefs = WallpaperPrefs.shared
-        guard prefs.setAppHostRunning(isRunning) else { return }
+    /// The UI is not a desktop owner. Cache live Helper identities at startup,
+    /// on publication changes and on the existing low-frequency safety poll.
+    @MainActor private static func reconcilePlaybackEnvironment(force: Bool = false) {
+        let previousLock = session.locked
+        let dictionary = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let sample = PlaybackPolicy.Session.lockSample(dictionary)
+        session.reconcile(locked: sample, uptime: ProcessInfo.processInfo.systemUptime)
+        if let locked = session.locked { WallpaperState.shared.isScreenLocked = locked }
 
-        if isRunning {
-            recomputeAndApplyPolicy()
-            extLog("[Extension] Host App detected; restored App-managed playback policy")
-        } else {
+        let running = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.waifux.app.helper")
+            .filter { !$0.isTerminated && $0.processIdentifier > 0 }.map(\.processIdentifier))
+        guard force || session.locked != previousLock || running != helperPIDs else { return }
+        if running.isEmpty, !helperPIDs.isEmpty {
             transitionToSelfHostedPlayback(reason: "hostProcessMissing")
+            return
         }
+        helperPIDs = running
+        recomputeAndApplyPolicy()
     }
 
     /// 监听 App 重启时的扩展重载通知。
@@ -394,25 +398,25 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             forName: NSWorkspace.screensDidSleepNotification,
             object: nil, queue: .main
         ) { _ in
-            Self.handleDisplaySleep(source: "screensDidSleep")
+            MainActor.assumeIsolated { Self.handleDisplaySleep(source: "screensDidSleep") }
         }
         center.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil, queue: .main
         ) { _ in
-            Self.handleDisplaySleep(source: "willSleep")
+            MainActor.assumeIsolated { Self.handleDisplaySleep(source: "willSleep") }
         }
         center.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil, queue: .main
         ) { _ in
-            Self.handleDisplayWake(source: "screensDidWake")
+            MainActor.assumeIsolated { Self.handleDisplayWake(source: "screensDidWake") }
         }
         center.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil, queue: .main
         ) { _ in
-            Self.handleDisplayWake(source: "didWake")
+            MainActor.assumeIsolated { Self.handleDisplayWake(source: "didWake") }
         }
     }
 
@@ -427,19 +431,19 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         wakeRecoveryGeneration.withLock { $0 == generation }
     }
 
-    private static func handleDisplaySleep(source: String) {
+    @MainActor private static func handleDisplaySleep(source: String) {
         _ = nextWakeRecoveryGeneration()
         WallpaperState.shared.isDisplayAsleep = true
-        WallpaperState.shared.forEachRenderer { $0.applyPolicy(.paused) }
+        recomputeAndApplyPolicy()
         extLog("[Extension] Display sleep (\(source)) — paused all renderers")
     }
 
     /// 合盖后的完整系统唤醒不保证发送 `screensDidWakeNotification`。
     /// 两类唤醒通知都走这里；第一次立即恢复，随后再补两次，覆盖显示器、背光和
     /// VideoToolbox 在不同阶段恢复的时序。
-    private static func handleDisplayWake(source: String) {
+    @MainActor private static func handleDisplayWake(source: String) {
         let generation = nextWakeRecoveryGeneration()
-        WallpaperState.shared.isDisplayAsleep = false
+        if source == "screensDidWake" { WallpaperState.shared.isDisplayAsleep = false }
 
         recoverRenderersAfterDisplayWake(source: source, generation: generation)
         for delay in [0.75, 2.0] {
@@ -453,13 +457,21 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         }
     }
 
-    private static func recoverRenderersAfterDisplayWake(source: String, generation: Int) {
+    @MainActor private static func recoverRenderersAfterDisplayWake(source: String, generation: Int) {
         guard isCurrentWakeRecoveryGeneration(generation) else { return }
+        if WallpaperState.shared.isDisplayAsleep {
+            // 系统可能只为后台维护唤醒；直到确有显示器可绘制才解除暂停。
+            guard NSScreen.screens.contains(where: { screen in
+                guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return false }
+                return CGDisplayIsOnline(id) != 0 && CGDisplayIsAsleep(id) == 0
+            }) else { return }
+            WallpaperState.shared.isDisplayAsleep = false
+        }
         PowerMonitor.shared.refreshNow()
+        reconcilePlaybackEnvironment(force: true)
         WallpaperState.shared.forEachRenderer { $0.recoverFromDisplayWake() }
         remountRemoteLayersAfterWake(source: source)
         WallpaperXPCHandler.invalidateSnapshotsAfterWake()
-        Self.recomputeAndApplyPolicy()
         extLog("[Extension] Display wake (\(source)) — refreshed power state and recovered renderers")
     }
 
@@ -492,25 +504,28 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
             forName: .init("com.apple.screenIsLocked"),
             object: nil, queue: .main
         ) { _ in
-            WallpaperState.shared.isScreenLocked = true
-            Self.recomputeAndApplyPolicy()
-            extLog("[Extension] Screen locked — recomputed policy")
+            MainActor.assumeIsolated { Self.handleScreenLock(true) }
         }
         dnc.addObserver(
             forName: .init("com.apple.screenIsUnlocked"),
             object: nil, queue: .main
         ) { _ in
-            WallpaperState.shared.isScreenLocked = false
-            Self.recomputeAndApplyPolicy()
-            extLog("[Extension] Screen unlocked — recomputed policy")
+            MainActor.assumeIsolated { Self.handleScreenLock(false) }
         }
+    }
+
+    @MainActor private static func handleScreenLock(_ locked: Bool) {
+        session.notified(locked: locked, uptime: ProcessInfo.processInfo.systemUptime)
+        WallpaperState.shared.isScreenLocked = locked
+        recomputeAndApplyPolicy(animateResume: true)
+        extLog("[Extension] Screen locked=\(locked) — recomputed policy")
     }
 
     // MARK: - Power State Changes
 
     /// 监听电源状态变化（热状态、电池、亮度）并重新计算播放策略
     private func observePowerStateChanges() {
-        Task {
+        Task { @MainActor in
             for await _ in PowerMonitor.shared.stateChanges() {
                 WaifuXWallpaperExtension.recomputeAndApplyPolicy()
             }
@@ -534,7 +549,7 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         let timer = DispatchSource.makeTimerSource(queue: wallpaperCommandQueue)
         timer.schedule(deadline: .now() + 1, repeating: 5, leeway: .milliseconds(500))
         timer.setEventHandler {
-            Task { @MainActor in WaifuXWallpaperExtension.reconcileHostApplicationPresence() }
+            Task { @MainActor in WaifuXWallpaperExtension.reconcilePlaybackEnvironment() }
             Self.drainPendingSocketCommands(reason: "timer")
         }
         commandPollTimer = timer
@@ -754,10 +769,9 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
                                 guard committed.committed else { renderer.stop(); return .pending }
                                 committed.previous?.stop()
                                 rootLayer.contents = nil
-                                renderer.start()
-                                // 应用当前 policy（锁屏 / userPaused / display paused / 热限频等）。
-                                // 否则新建 renderer 会在暂停状态下也满速跑，直到下次 update() 才被拉回。
+                                // Publish hard pause intent before start enqueues any decoding.
                                 Self.recomputeAndApplyPolicy()
+                                renderer.start()
                                 WallpaperPrefs.shared.updateCurrentVideo()
                                 WallpaperXPCHandler.writeSnapshotCacheIfPossible(videoURL: url, videoID: videoID, displayID: displayID, rootLayer: rootLayer)
                                 extLog("[Commands] ✅ 已从静态图切回视频: display=\(displayID) video=\(videoID)")
@@ -901,7 +915,11 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
                 WallpaperXPCHandler.refreshActiveCropLayouts()
                 // 电池暂停开关与电源切换共用这条通知；即使 prefs 内容未变（forceNotify），
                 // 也要刷新电源状态并重算策略，否则要等 30s 兜底轮询才生效。
-                WallpaperPrefs.shared.refreshPlaybackPolicy()
+                DispatchQueue.main.async {
+                    WallpaperPrefs.shared.reload()
+                    PowerMonitor.shared.refreshNow()
+                    WaifuXWallpaperExtension.reconcilePlaybackEnvironment(force: true)
+                }
                 // 与 commandsChanged 路径共用同一串行后台队列，避免并发 drain 竞争，
                 // 且不阻塞主线程。
                 wallpaperCommandQueue.async {
@@ -914,57 +932,40 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         )
     }
 
-    /// 重新计算播放策略并应用到所有渲染器。
-    /// 处理锁屏时的竞争条件：当屏幕已锁定但 WallpaperAgent 尚未更新 presentationMode 时，
-    /// 使用 "locked" 防止陈旧的桌面模式策略阻止锁屏播放。
-    ///
-    /// Per-display awareness：检查每个显示器是否有独立的暂停设置，
-    /// 避免全局 policy 覆盖用户对某一显示器的单独暂停。
-    static func recomputeAndApplyPolicy() {
+    /// Raw updates are scoped by XPC ownership before reaching this method.
+    /// Never reuse a hint across renderer generations, even at the same address.
+    @MainActor static func recordAgentHint(for renderer: VideoRenderer, mode: String, activity: String) {
+        let key = ObjectIdentifier(renderer)
+        var hint = hints[key] ?? AgentHint(renderer: renderer)
+        if hint.renderer !== renderer { hint = AgentHint(renderer: renderer) }
+        if mode != "?" { hint.mode = mode }
+        if activity != "?" { hint.activity = activity }
+        hints[key] = hint
+    }
+
+    /// One serialized policy commit for sleep, power, prefs, acquire, XPC and
+    /// teardown. Read current state here, never enqueue a precomputed policy.
+    @MainActor static func recomputeAndApplyPolicy(animateResume: Bool = false) {
         let state = WallpaperState.shared
-        let prefs = WallpaperPrefs.shared
-        let power = PowerMonitor.shared.currentState
-
-        let effectiveMode: String
-        let effectiveActivity: String
-        if prefs.isAppHostTerminated && !state.isScreenLocked && !state.isDisplayAsleep {
-            effectiveMode = "active"
-            effectiveActivity = "active"
-        } else {
-            effectiveMode = PlaybackPolicy.effectivePresentationMode(
-                agentMode: state.presentationMode,
-                isScreenLocked: state.isScreenLocked,
-                hostUnavailable: false
-            )
-            effectiveActivity = state.activityState
+        let installed = state.activeContextsSnapshot().filter { $0.renderer != nil }
+        hints = hints.filter { $0.value.renderer != nil }
+        let contexts = installed.map { context in
+            let hint = context.renderer.flatMap { hints[ObjectIdentifier($0)] }
+            return PlaybackPolicy.Context(displayID: context.displayID, role: context.role,
+                                          mode: hint?.mode ?? "active", activity: hint?.activity ?? "active")
         }
-
-        let basePolicy = PlaybackPolicy.compute(
-            presentationMode: effectiveMode,
-            activityState: effectiveActivity,
-            userPaused: prefs.userPaused,
-            alwaysPauseDesktop: prefs.effectiveAlwaysPauseDesktop,
-            pauseWhenOccluded: false,
-            desktopOccluded: false,
-            powerState: power,
-            pauseOnBattery: prefs.pauseOnBattery
+        let policies = PlaybackPolicy.policies(
+            for: contexts, session: session, isDisplayAsleep: state.isDisplayAsleep,
+            preferences: WallpaperPrefs.shared.playbackPreferences,
+            helperPIDs: helperPIDs, power: PowerMonitor.shared.currentState
         )
-
-        // Per-display policy：检查每个显示器是否有独立的暂停设置
-        let displayIDs = state.uniqueDisplayIDs()
-        if displayIDs.isEmpty {
-            // 无 per-display 信息（向后兼容），全局应用
-            state.forEachRenderer { renderer in
-                renderer.applyPolicy(basePolicy)
-            }
-        } else {
-            for displayID in displayIDs {
-                let isDisplayPaused = prefs.isDisplayPaused(displayID)
-                let effectivePolicy: PlaybackPolicy = isDisplayPaused ? .paused : basePolicy
-                state.forRenderers(displayID: displayID) { renderer in
-                    renderer.applyPolicy(effectivePolicy)
-                }
-            }
+        // Stop the hidden side first; even a repeated hard pause must be sent
+        // to interrupt an in-flight speed ramp. Only resumes may animate.
+        for (context, policy) in zip(installed, policies) where policy == .paused {
+            context.renderer?.applyPolicy(.paused, animated: false)
+        }
+        for (context, policy) in zip(installed, policies) where policy != .paused {
+            context.renderer?.applyPolicy(policy, animated: animateResume)
         }
     }
 }

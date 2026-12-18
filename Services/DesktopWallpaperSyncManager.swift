@@ -1,6 +1,42 @@
 import Foundation
 import AppKit
 
+/// 旧的路径只是恢复线索。一个新请求即使选回同一个作品，也不能复用上个请求的写入权限。
+struct DesktopPosterRegistration: Equatable {
+    let generation: UInt64
+    let fingerprint: String
+    let url: URL
+    let videoPoster: URL?
+
+    func matches(generation: UInt64, fingerprint: String) -> Bool {
+        self.generation == generation && self.fingerprint == fingerprint
+    }
+
+    func videoCandidate(for current: URL?) -> URL? {
+        guard let current, videoPoster == current else { return nil }
+        // 已落盘的槽位副本可以用于远程封面，但必须知道它来自哪张图。
+        if url.isFileURL, FileManager.default.fileExists(atPath: url.path) { return url }
+        return current.isFileURL && FileManager.default.fileExists(atPath: current.path) ? current : nil
+    }
+}
+
+/// 一个提交只允许一次当前 Space 回退。时钟由调用方传入，休眠或主线程繁忙后不补过期写入。
+struct DesktopReadbackPolicy {
+    enum Action { case wait, retry, confirmed, expired, abandoned }
+    var retried = false
+
+    mutating func next(elapsed: Duration, matches: Bool, current: Bool) -> Action {
+        guard current else { return .abandoned }
+        if matches { return .confirmed }
+        if elapsed >= .seconds(2) { return .expired }
+        if !retried && elapsed >= .milliseconds(600) {
+            retried = true
+            return .retry
+        }
+        return .wait
+    }
+}
+
 /// 桌面壁纸跨 Space 同步管理器
 ///
 /// macOS 的 `NSWorkspace.setDesktopImageURL` 默认只更新当前 active Space 的壁纸。
@@ -19,6 +55,115 @@ final class DesktopWallpaperSyncManager {
 
     /// 每个屏幕最后通过 WaifuX 设置的静态壁纸 URL（key 为 screenID）
     private var lastSetImageURLByScreen: [String: URL] = [:]
+    private var registrations: [String: DesktopPosterRegistration] = [:]
+    private struct WriteCheck {
+        let token: UUID
+        let target: DesktopPosterRegistration
+        let task: Task<Bool, Never>
+        var pending = true
+    }
+    private var checks: [String: WriteCheck] = [:]
+
+    private func cancelCheck(_ id: String) {
+        checks.removeValue(forKey: id)?.task.cancel()
+    }
+
+    func isRegisteredDesktopCopy(_ url: URL) -> Bool {
+        lastSetImageURLByFingerprint.values.contains(url) || checks.values.contains { $0.pending && $0.target.url == url }
+    }
+
+    static func permitsWrite(to screen: NSScreen) -> Bool {
+        guard !BackgroundRuntimeRole.isIsolatedTest, !Task.isCancelled else { return false }
+        let video = VideoWallpaperManager.shared
+        return video.isSystemWallpaperSyncEnabled && !video.isScreenLocked
+            && !video.shouldPreserveLockScreenWallpaperSelection && NSScreen.screens.contains {
+                $0.wallpaperScreenIdentifier == screen.wallpaperScreenIdentifier
+                    && $0.wallpaperScreenFingerprint == screen.wallpaperScreenFingerprint
+            }
+    }
+
+    /// 同步入口先发出写入。需要首帧屏障的调用方等待同一份结果，其余路径由后台任务确认。
+    func monitorWrite(_ url: URL, on screen: NSScreen, options: [NSWorkspace.DesktopImageOptionKey: Any],
+                      before: URL?, alreadyRetried: Bool, isCurrent: @escaping @MainActor () -> Bool) {
+        let id = screen.wallpaperScreenIdentifier
+        cancelCheck(id)
+        let target = DesktopPosterRegistration(
+            generation: WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id),
+            fingerprint: screen.wallpaperScreenFingerprint, url: url, videoPoster: nil)
+        let start = ContinuousClock.now
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.checks[id]?.token == token { self?.checks[id]?.pending = false }
+            }
+            var policy = DesktopReadbackPolicy(retried: alreadyRetried)
+            let workspace = NSWorkspace.shared
+            while !Task.isCancelled {
+                let generation = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id)
+                guard target.matches(generation: generation, fingerprint: screen.wallpaperScreenFingerprint),
+                      isCurrent(), Self.permitsWrite(to: screen) else { return false }
+                let actual = workspace.desktopImageURL(for: screen)
+                switch policy.next(elapsed: start.duration(to: .now), matches: Self.desktopPathsMatch(actual, url),
+                                   current: !Task.isCancelled) {
+                case .confirmed: return true
+                case .abandoned: return false
+                case .expired:
+                    AppLogger.error(.wallpaper, "桌面底图读回超时", metadata: [
+                        "screenID": id, "before": before?.path ?? "nil", "expected": url.path,
+                        "actual": actual?.path ?? "nil", "singleSpaceFallback": policy.retried
+                    ])
+                    return false
+                case .retry:
+                    guard FileManager.default.fileExists(atPath: url.path) else { return false }
+                    do {
+                        try workspace.setDesktopImageURL(url, for: screen, options: options)
+                    } catch {
+                        AppLogger.error(.wallpaper, "桌面底图回退写入失败", metadata: [
+                            "screenID": id, "expected": url.path, "actual": actual?.path ?? "nil",
+                            "error": error.localizedDescription
+                        ])
+                    }
+                case .wait: break
+                }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return false }
+            }
+            return false
+        }
+        checks[id] = WriteCheck(token: token, target: target, task: task)
+    }
+
+    func confirmed(_ url: URL, on screens: [NSScreen]) async -> Bool {
+        let pending = screens.compactMap { checks[$0.wallpaperScreenIdentifier] }
+        guard !screens.isEmpty, pending.count == screens.count,
+              pending.allSatisfy({ $0.target.url == url }) else { return false }
+        let tasks = pending.map(\.task)
+        return await withTaskCancellationHandler {
+            for task in tasks {
+                guard await task.value else { return false }
+            }
+            return !Task.isCancelled && zip(screens, pending).allSatisfy { screen, check in
+                let id = screen.wallpaperScreenIdentifier
+                return checks[id]?.token == check.token && Self.permitsWrite(to: screen) && check.target.matches(
+                    generation: WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id),
+                    fingerprint: screen.wallpaperScreenFingerprint)
+                    && Self.desktopPathsMatch(NSWorkspace.shared.desktopImageURL(for: screen), url)
+            }
+        } onCancel: {
+            for task in tasks { task.cancel() }
+        }
+    }
+
+    private func canReplayRegistration(on screen: NSScreen) -> Bool {
+        let id = screen.wallpaperScreenIdentifier
+        let generation = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id)
+        if let registration = registrations[id] {
+            return registration.matches(generation: generation, fingerprint: screen.wallpaperScreenFingerprint)
+        }
+        // Helper 刚启动时允许恢复静态图。动态渲染接管后，等这一代自己的封面。
+        return generation == 0 && WallpaperScreenIdentity.value(in: staticSourceByFingerprint,
+            forFingerprint: screen.wallpaperScreenFingerprint) != nil && !WallpaperEngineXBridge.shared.isManaging(screen: screen)
+            && !VideoWallpaperManager.shared.hasActiveWallpaper(on: screen)
+    }
     private var staticSourceByFingerprint: [String: URL] = [:]
     private var cropTasks: [String: Task<Void, Never>] = [:]
     private var cropGenerations: [String: UUID] = [:]
@@ -146,7 +291,7 @@ final class DesktopWallpaperSyncManager {
             .allowClipping: true
         ]
         do {
-            try NSWorkspace.shared.setDesktopImageURLForAllSpaces(imageURL, for: screen, options: fillOptions)
+            try NSWorkspace.shared.setDesktopImageURLForAllSpaces(imageURL, for: screen, options: fillOptions, restoringOriginal: true)
         } catch {
             AppLogger.error(.wallpaper, "Failed to restore original system wallpaper", metadata: [
                 "screen": screen.localizedName,
@@ -180,7 +325,8 @@ final class DesktopWallpaperSyncManager {
     ///   - url: 壁纸图片 URL
     ///   - screen: 目标屏幕；nil 表示注册到所有当前屏幕
     ///   - options: 设置选项
-    func registerWallpaperSet(_ url: URL, for screen: NSScreen? = nil, options: [NSWorkspace.DesktopImageOptionKey: Any] = [:], sourceURL: URL? = nil) {
+    func registerWallpaperSet(_ url: URL, for screen: NSScreen? = nil, options: [NSWorkspace.DesktopImageOptionKey: Any] = [:], sourceURL: URL? = nil, videoPoster: URL? = nil) {
+        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { return }
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("desktop.register", ["url": url, "screen": screen, "options": Dictionary(uniqueKeysWithValues: options.map { ($0.key.rawValue, $0.value) })]); return }
         // 系统壁纸同步关闭时禁止注册，防止后续 Space 切换时绕开关闭状态重新写入系统壁纸。
         guard VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled else {
@@ -205,12 +351,17 @@ final class DesktopWallpaperSyncManager {
             let fingerprint = targetScreen.wallpaperScreenFingerprint
             let previousURL = lastSetImageURLByScreen[screenID]
                 ?? lastSetImageURLByFingerprint[fingerprint]
+            if checks[screenID]?.target.url != url { cancelCheck(screenID) }
+            registrations[screenID] = DesktopPosterRegistration(
+                generation: WallpaperCrossTypeTransitionCoordinator.shared.generation(for: screenID),
+                fingerprint: fingerprint, url: url, videoPoster: videoPoster
+            )
 
             cropTasks[screenID]?.cancel()
             cropGenerations[screenID] = UUID()
             if let sourceURL {
                 staticSourceByFingerprint[fingerprint] = sourceURL
-            } else if previousURL?.standardizedFileURL != url.standardizedFileURL {
+            } else if videoPoster != nil || previousURL?.standardizedFileURL != url.standardizedFileURL {
                 staticSourceByFingerprint.removeValue(forKey: fingerprint)
             }
             lastSetImageURLByScreen[screenID] = url
@@ -255,6 +406,8 @@ final class DesktopWallpaperSyncManager {
         if let screen = screen {
             let screenID = screen.wallpaperScreenIdentifier
             let fingerprint = screen.wallpaperScreenFingerprint
+            cancelCheck(screenID)
+            registrations[screenID] = nil
             lastSetImageURLByScreen.removeValue(forKey: screenID)
             lastSetImageURLByFingerprint.removeValue(forKey: fingerprint)
             staticSourceByFingerprint.removeValue(forKey: fingerprint)
@@ -263,6 +416,9 @@ final class DesktopWallpaperSyncManager {
             lastOptionsByScreen.removeValue(forKey: screenID)
             lastOptionsByFingerprint.removeValue(forKey: fingerprint)
         } else {
+            for check in checks.values { check.task.cancel() }
+            checks.removeAll()
+            registrations.removeAll()
             staticSourceByFingerprint.removeAll()
             for task in cropTasks.values { task.cancel() }
             cropTasks.removeAll()
@@ -277,6 +433,8 @@ final class DesktopWallpaperSyncManager {
 
     func clearRegistration(screenID: String, fingerprint: String) {
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("desktop.clearIdentity", ["id": screenID, "fingerprint": fingerprint]); return }
+        cancelCheck(screenID)
+        registrations[screenID] = nil
         lastSetImageURLByScreen.removeValue(forKey: screenID)
         lastSetImageURLByFingerprint.removeValue(forKey: fingerprint)
         staticSourceByFingerprint.removeValue(forKey: fingerprint)
@@ -308,7 +466,8 @@ final class DesktopWallpaperSyncManager {
         for screen in NSScreen.screens where requested == "*" || requested == screen.wallpaperScreenIdentifier {
             let id = screen.wallpaperScreenIdentifier
             let fingerprint = screen.wallpaperScreenFingerprint
-            guard let source = WallpaperScreenIdentity.value(in: staticSourceByFingerprint, forFingerprint: fingerprint),
+            guard canReplayRegistration(on: screen),
+                  let source = WallpaperScreenIdentity.value(in: staticSourceByFingerprint, forFingerprint: fingerprint),
                   !VideoWallpaperManager.shared.hasActiveWallpaper(on: screen),
                   !WallpaperEngineXBridge.shared.isManaging(screen: screen),
                   !StaticImageWallpaperOverlayManager.shared.hasActiveWallpaper(on: [screen]) else { continue }
@@ -321,7 +480,7 @@ final class DesktopWallpaperSyncManager {
                     try await Task.sleep(for: .milliseconds(250))
                     guard let self else { return }
                     let prepared = try await StaticWallpaperApplyService.preparedSystemWallpaper(from: source, for: screen)
-                    guard !Task.isCancelled, self.cropGenerations[id] == generation,
+                    guard !Task.isCancelled, self.cropGenerations[id] == generation, self.canReplayRegistration(on: screen),
                            NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == id }),
                           WallpaperScreenIdentity.value(in: self.staticSourceByFingerprint, forFingerprint: fingerprint) == source,
                           DisplayCropSettingsStore.shared.settings(for: screen) == settings,
@@ -446,6 +605,8 @@ final class DesktopWallpaperSyncManager {
             .union(lastOptionsByScreen.keys)
             .subtracting(currentScreenIDs)
         for screenID in orphanScreenIDs {
+            cancelCheck(screenID)
+            registrations[screenID] = nil
             lastSetImageURLByScreen.removeValue(forKey: screenID)
             lastOptionsByScreen.removeValue(forKey: screenID)
         }
@@ -649,15 +810,16 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
 
-            // 如果该屏幕属于视频壁纸目标，同步其本地 poster（不再跳过，确保所有 Spaces 都正确）
-            if videoManager.hasActiveWallpaper(on: screen),
-               videoManager.isVideoWallpaperActive,
-               let posterURL = resolvedLocalVideoPosterURL(
-                   for: screen,
-                   screenID: screenID,
-                   fingerprint: fingerprint,
-                   videoManager: videoManager
-               ) {
+            guard canReplayRegistration(on: screen) else { continue }
+            // 切 Space 的延迟同步不能抢走首帧屏障正在等的同一笔写入。
+            if let check = checks[screenID], check.pending, !check.task.isCancelled,
+               let registration = registrations[screenID], check.target.url == registration.url,
+               check.target.matches(generation: registration.generation, fingerprint: fingerprint) { continue }
+            if videoManager.hasActiveWallpaper(on: screen), videoManager.isVideoWallpaperActive {
+                guard let posterURL = registrations[screenID]?.videoCandidate(for: videoManager.posterURL(for: screen)) else {
+                    // 无封面不能掉到下面的旧静图分支。
+                    continue
+                }
                 // ⚠️ 动态锁屏启用时跳过 poster 同步，避免触发 setDesktopImageURL 导致系统重置扩展选择
                 if shouldSkipStaticDesktopWrites {
                     print("[DesktopWallpaperSyncManager] [\(source)] 🔒 动态锁屏已启用，跳过 poster 同步 for screen \(screen.localizedName)")
@@ -719,7 +881,7 @@ final class DesktopWallpaperSyncManager {
                             self.cropTasks.removeValue(forKey: screenID)
                         }
                     }
-                    guard !Task.isCancelled,
+                    guard !Task.isCancelled, self.canReplayRegistration(on: screen),
                           self.cropGenerations[screenID] == generation,
                           self.staticSourceByFingerprint[fingerprint] == sourceURL,
                           NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == screenID }),
@@ -730,7 +892,7 @@ final class DesktopWallpaperSyncManager {
                           !StaticImageWallpaperOverlayManager.shared.hasActiveWallpaper(on: [screen]) else { return }
                     do {
                         let prepared = try await StaticWallpaperApplyService.preparedSystemWallpaper(from: sourceURL, for: screen)
-                        guard !Task.isCancelled,
+                        guard !Task.isCancelled, self.canReplayRegistration(on: screen),
                               self.cropGenerations[screenID] == generation,
                               self.staticSourceByFingerprint[fingerprint] == sourceURL,
                               NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == screenID }),
@@ -829,23 +991,4 @@ final class DesktopWallpaperSyncManager {
             == expected.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    private func resolvedLocalVideoPosterURL(
-        for screen: NSScreen,
-        screenID: String,
-        fingerprint: String,
-        videoManager: VideoWallpaperManager
-    ) -> URL? {
-        let candidates: [URL?] = [
-            lastSetImageURLByScreen[screenID],
-            WallpaperScreenIdentity.value(in: lastSetImageURLByFingerprint, forFingerprint: fingerprint),
-            videoManager.posterURL(for: screen)
-        ]
-        for candidate in candidates {
-            guard let url = candidate,
-                  url.isFileURL,
-                  FileManager.default.fileExists(atPath: url.path) else { continue }
-            return url
-        }
-        return nil
-    }
 }

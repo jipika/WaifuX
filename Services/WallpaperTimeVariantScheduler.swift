@@ -878,7 +878,7 @@ final class WallpaperTimeVariantScheduler: ObservableObject {
             } catch { return .failed }
         }
         guard key.route == .desktop, await SceneOfflineBakeService.applyTransitionPosterAsSystemDesktop(
-            image, screens: [screen], reason: "timeVariantSwitch:\(key.variant)"), isCurrent() else { return .failed }
+            image, screens: [screen], reason: "timeVariantSwitch:\(key.variant)", isCurrent: isCurrent), isCurrent() else { return .failed }
         entry.desktopURL = image.resolvingSymlinksInPath().standardizedFileURL
         return .ready
     }

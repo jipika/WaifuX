@@ -366,19 +366,15 @@ enum LocalWallpaperApplyService {
         }
 
         if let requestToken { try checkRequestCurrent(requestToken, on: screens) }
-        // 仅系统壁纸同步开启时注册桌面 poster；动态层（视频窗）不受影响
-        if let immediatePosterURL, VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled {
-            for screen in screens {
-                DesktopWallpaperSyncManager.shared.registerWallpaperSet(immediatePosterURL, for: screen)
-            }
-        }
-
+        // 视频管理器登记实际提交的槽位副本，不能再用原图覆盖读回目标。
         // 同步抽帧失败时的后台兜底：再试一次，生成后回写各屏 poster 和系统桌面
         if immediatePosterURL == nil, options.generatePosterFromVideoIfNeeded {
             let sceneBakeItemID = options.sceneBakeItemID
             let bakedVideoPath = options.bakedVideoPath
-            let targetScreenIDs = Set(screens.map(\.wallpaperScreenIdentifier))
-            let targetFingerprints = Set(screens.map(\.wallpaperScreenFingerprint))
+            let owners = screens.reduce(into: [String: (fingerprint: String, generation: UInt64)]()) { owners, screen in
+                let id = screen.wallpaperScreenIdentifier
+                owners[id] = (screen.wallpaperScreenFingerprint, WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id))
+            }
             let expectedVideoURL = videoURL.standardizedFileURL
             Task(priority: .utility) { @MainActor in
                 var posterURL: URL?
@@ -403,7 +399,8 @@ enum LocalWallpaperApplyService {
                 for screen in NSScreen.screens {
                     let id = screen.wallpaperScreenIdentifier
                     let fp = screen.wallpaperScreenFingerprint
-                    guard targetScreenIDs.contains(id) || targetFingerprints.contains(fp) else { continue }
+                    guard let owner = owners[id], owner.fingerprint == fp,
+                          owner.generation == WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id) else { continue }
                     if let requestToken,
                        !WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(requestToken, on: screen) { continue }
                     // 用户已切到别的视频时不要回写旧 poster

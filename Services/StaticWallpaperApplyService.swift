@@ -74,24 +74,31 @@ enum StaticWallpaperApplyService {
         }
 
         guard !VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection else { return }
-        let staticEntries = screens.compactMap { screen -> (NSScreen, URL)? in
+        let coordinator = WallpaperCrossTypeTransitionCoordinator.shared
+        let staticEntries = screens.compactMap { screen -> (NSScreen, URL, UInt64)? in
             guard let imageURL = overlay.imageURL(for: screen),
                   FileManager.default.fileExists(atPath: imageURL.path) else {
                 return nil
             }
-            return (screen, imageURL)
+            return (screen, imageURL, coordinator.generation(for: screen.wallpaperScreenIdentifier))
         }
         guard !staticEntries.isEmpty else { return }
 
         let workspace = NSWorkspace.shared
 
-        for (screen, imageURL) in staticEntries {
+        for (screen, imageURL, owner) in staticEntries {
             guard !isTerminating, !Task.isCancelled, systemWallpaperSyncTransitionGeneration == generation,
                   VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled,
                   !VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection else {
                 return
             }
 
+            let current: @MainActor () -> Bool = {
+                !isTerminating && !Task.isCancelled && systemWallpaperSyncTransitionGeneration == generation
+                    && coordinator.generation(for: screen.wallpaperScreenIdentifier) == owner
+                    && overlay.imageURL(for: screen)?.standardizedFileURL == imageURL.standardizedFileURL
+            }
+            guard current() else { continue }
             let sourceURL = await originalStaticSourceURL(for: imageURL)
             let prepared: SystemStaticWallpaperPresentation
             do {
@@ -111,7 +118,7 @@ enum StaticWallpaperApplyService {
                 try workspace.setDesktopImageURLForAllSpaces(
                     prepared.url,
                     for: screen,
-                    options: prepared.options
+                    options: prepared.options, isCurrent: current
                 )
                 DesktopWallpaperSyncManager.shared.registerWallpaperSet(
                     prepared.url,
@@ -127,7 +134,7 @@ enum StaticWallpaperApplyService {
                 continue
             }
 
-            if overlay.imageURL(for: screen)?.standardizedFileURL == imageURL.standardizedFileURL {
+            if await DesktopWallpaperSyncManager.shared.confirmed(prepared.url, on: [screen]), current() {
                 overlay.clearState(for: screen)
             }
         }

@@ -97,6 +97,9 @@ final class LockScreenWallpaperService: ObservableObject {
         source: "initial"
     )
     private var playbackStateReconciliationTask: Task<Void, Never>?
+    private var desktopOwnershipScheduled = false
+    private var displaysSleeping = false
+    private var systemSleeping = false
     /// The unlock notification can arrive before CGSessionCopyCurrentDictionary()
     /// reflects the new session state. Keep the explicit notification authoritative
     /// for a short grace period so a stale `locked=true` read cannot re-pause video
@@ -122,6 +125,7 @@ final class LockScreenWallpaperService: ObservableObject {
         restoreInitialPlaybackState()
         observeSystemPlaybackState()
         publishPlaybackState(source: "initial")
+        scheduleDesktopOwnershipUpdate()
     }
 
     deinit {
@@ -197,6 +201,7 @@ final class LockScreenWallpaperService: ObservableObject {
     }
 
     @objc private func handleSystemScreenLocked() {
+        playbackStateReconciliationTask?.cancel()
         explicitUnlockObservedAt = nil
         updatePlaybackVisibility(isScreenLocked: true, source: "screenLocked")
     }
@@ -208,21 +213,43 @@ final class LockScreenWallpaperService: ObservableObject {
     }
 
     @objc private func handleScreensDidSleep() {
+        playbackStateReconciliationTask?.cancel()
+        displaysSleeping = true
         updatePlaybackVisibility(isDisplayAsleep: true, source: "screensDidSleep")
     }
 
     @objc private func handleScreensDidWake() {
+        displaysSleeping = false
+        systemSleeping = false
         updatePlaybackVisibility(isDisplayAsleep: false, source: "screensDidWake")
         schedulePlaybackStateReconciliation(source: "screensDidWake")
     }
 
     @objc private func handleSystemWillSleep() {
+        playbackStateReconciliationTask?.cancel()
+        systemSleeping = true
         updatePlaybackVisibility(isDisplayAsleep: true, source: "systemWillSleep")
     }
 
     @objc private func handleSystemDidWake() {
-        updatePlaybackVisibility(isDisplayAsleep: false, source: "systemDidWake")
+        systemSleeping = false
+        if Self.hasAwakeDisplay { displaysSleeping = false }
+        updatePlaybackVisibility(isDisplayAsleep: displaysSleeping, source: "systemDidWake")
         schedulePlaybackStateReconciliation(source: "systemDidWake")
+    }
+
+    static var hasAwakeDisplay: Bool {
+        NSScreen.screens.contains { screen in
+            guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return false }
+            return CGDisplayIsOnline(id) != 0 && CGDisplayIsAsleep(id) == 0
+        }
+    }
+
+    static func sessionLockStatus(_ session: [String: Any]) -> Bool? {
+        if let locked = session["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        guard session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["kCGSessionLoginDoneKey"] as? Bool == true else { return nil }
+        return false
     }
 
     /// Reconcile after wake/unlock instead of trusting one notification.
@@ -237,7 +264,7 @@ final class LockScreenWallpaperService: ObservableObject {
         } else {
             // A display wake only clears the sleep component; preserve the
             // explicit lock state until the delayed session reconciliation.
-            updatePlaybackVisibility(isDisplayAsleep: false, source: source)
+            updatePlaybackVisibility(isDisplayAsleep: displaysSleeping || systemSleeping, source: source)
         }
         schedulePlaybackStateReconciliation(source: source)
     }
@@ -263,7 +290,7 @@ final class LockScreenWallpaperService: ObservableObject {
 
     private func reconcilePlaybackStateWithCurrentSession(source: String) {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-              let isScreenLocked = session["CGSSessionScreenIsLocked"] as? Bool else {
+              let isScreenLocked = Self.sessionLockStatus(session) else {
             return
         }
 
@@ -278,11 +305,8 @@ final class LockScreenWallpaperService: ObservableObject {
             explicitUnlockObservedAt = nil
         }
 
-        updatePlaybackVisibility(
-            isScreenLocked: isScreenLocked,
-            isDisplayAsleep: false,
-            source: source
-        )
+        // 会话采样只能修正锁定位，不能替代更新的显示器休眠事件。
+        updatePlaybackVisibility(isScreenLocked: isScreenLocked, source: source)
     }
 
     private func updatePlaybackVisibility(
@@ -963,9 +987,43 @@ final class LockScreenWallpaperService: ObservableObject {
 
     // MARK: - Notification Helpers
 
+    /// 同一主队列周期可能在旧窗口退出和新窗口提交时多次触发，只发布最终覆盖。
+    /// 不用 rate 判断覆盖：手动暂停但仍在显示的窗口依旧占有该屏。
+    func scheduleDesktopOwnershipUpdate() {
+        guard #available(macOS 26, *), BackgroundRuntimeRole.isHelper,
+              !BackgroundRuntimeRole.isIsolatedTest, !desktopOwnershipScheduled else { return }
+        desktopOwnershipScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.desktopOwnershipScheduled = false
+            guard let url = self.sharedContainerURL?.appendingPathComponent(self.prefsFileName),
+                  let data = try? Data(contentsOf: url),
+                  var prefs = try? JSONDecoder().decode(PrefsFile.self, from: data) else { return }
+            let owned = Set(NSScreen.screens.compactMap { screen -> UInt32? in
+                guard VideoWallpaperManager.shared.hasPresentedDesktopVideo(on: screen)
+                        || WallpaperEngineXBridge.shared.hasLivePresentation(on: screen) else { return nil }
+                return (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            })
+            guard prefs.desktopOwnerPID != getpid() || prefs.desktopOwnedDisplayIDs != owned else { return }
+            prefs.desktopOwnerPID = getpid()
+            prefs.desktopOwnedDisplayIDs = owned
+            do {
+                try JSONEncoder().encode(prefs).write(to: url, options: .atomic)
+                self.postPrefsChanged()
+            } catch {
+                AppLogger.error(.wallpaper, "无法发布桌面窗口覆盖状态")
+            }
+        }
+    }
+
     /// 通知 Extension 偏好设置已变更
     func notifyExtensionPrefsChanged() {
         guard !BackgroundRuntimeRole.isIsolatedTest else { return }
+        scheduleDesktopOwnershipUpdate()
+        postPrefsChanged()
+    }
+
+    private func postPrefsChanged() {
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         CFNotificationCenterPostNotification(
             center,
@@ -1649,6 +1707,8 @@ final class LockScreenWallpaperService: ObservableObject {
         /// 瞬间时产生 stale 暂停。optional 保证旧扩展/旧 prefs 文件解码兼容。
         var pauseOnBattery: Bool? = nil
         var alwaysPauseDesktop: Bool = true
+        var desktopOwnerPID: Int32?
+        var desktopOwnedDisplayIDs: Set<UInt32>?
         /// Legacy global video path — kept for backward compat with older extensions.
         /// Extension reads per-display paths first, falls back to this.
         var currentVideoPath: String?

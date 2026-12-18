@@ -163,7 +163,9 @@ final class VideoWallpaperManager: ObservableObject {
     private let externalRenderer = VideoRendererProcessController.shared
 
     /// 是否正在通过子进程渲染（用于区分"无壁纸"与"子进程渲染中"）
-    private var externalRenderingActive = false
+    private var externalRenderingActive = false {
+        didSet { if oldValue != externalRenderingActive { desktopPresentationChanged() } }
+    }
     /// 只读诊断访问器（状态栏路由打点用）
     var externalRenderingActiveForDiagnostics: Bool { externalRenderingActive }
     /// External renderer 的暂停状态不依赖主进程 AVPlayer。
@@ -174,7 +176,9 @@ final class VideoWallpaperManager: ObservableObject {
     /// 每屏当前有效的 renderer 请求。迟到的旧首帧/结束事件必须被丢弃。
     private var externalRequestIDByScreenID: [String: String] = [:]
     /// 已至少提交过一帧的 external 视频屏。正在后方预热的新窗口不能被当作旧内容置顶。
-    private var externalPresentedScreenIDs = Set<String>()
+    private var externalPresentedScreenIDs = Set<String>() {
+        didSet { if oldValue != externalPresentedScreenIDs { desktopPresentationChanged() } }
+    }
     /// 子进程已为该屏建过桌面窗。视频→视频交接只看这个集合，不要求首帧已到。
     private var externalOwnedScreenIDs = Set<String>()
     /// 该屏已经有可保的旧视频画面：要么首帧已提交，要么子进程窗还在。
@@ -442,7 +446,20 @@ final class VideoWallpaperManager: ObservableObject {
     private var pendingCrossTypeVideoScreenIDs = Set<String>()
     /// 只有已经完成首帧提交的窗口才是“可保留的旧视频”。正在后方预热的窗口
     /// 不能被下一次 Scene/Web 切换提到前台，否则其黑色 freeze layer 会形成长黑场。
-    private var presentedVideoScreenIDs = Set<String>()
+    private var presentedVideoScreenIDs = Set<String>() {
+        didSet { if oldValue != presentedVideoScreenIDs { desktopPresentationChanged() } }
+    }
+
+    private func desktopPresentationChanged() {
+        guard BackgroundRuntimeRole.isHelper, !BackgroundRuntimeRole.isIsolatedTest else { return }
+        LockScreenWallpaperService.shared.scheduleDesktopOwnershipUpdate()
+    }
+
+    func hasPresentedDesktopVideo(on screen: NSScreen) -> Bool {
+        let id = screen.wallpaperScreenIdentifier
+        if externalRenderingActive { return externalPresentedScreenIDs.contains(id) }
+        return presentedVideoScreenIDs.contains(id) && windows[id] != nil
+    }
     private struct GlobalTransitionSourceRollback {
         let currentVideoURL: URL?
         let currentPosterURL: URL?
@@ -635,8 +652,8 @@ final class VideoWallpaperManager: ObservableObject {
     /// 标记哪些屏幕使用"播完即换"模式（key: screenID）
     private var onEndModeScreens = Set<String>()
 
-    /// 用于 poster 文件名的交替槽位，避免 macOS 桌面壁纸缓存旧图
-    private var posterSlot = 0
+    /// 不同作品常共用 preview.jpg 这个文件名，必须按来源隔离副本。
+    private var posterSlots: [String: Int] = [:]
 
     private let defaults = WaifuXPreferences.shared
     private let stateKey = "video_wallpaper_state_v1"
@@ -672,7 +689,6 @@ final class VideoWallpaperManager: ObservableObject {
     /// 交叉淡入期间窗口保持非不透明（与 Web 同一契约），桌面层不被挂起，
     /// 菜单栏 backdrop 能在 poster 落桌面后懒采样（~10s 节拍）；读回确认后再保持这么久才转不透明。
     private let videoSamplingHoldAfterDesktopWrite: UInt64 = 15_000_000_000
-    private let videoDesktopReadbackTimeout: TimeInterval = 2
     /// 采样期窗口 alpha：肉眼与 1 无差别，但不会触发「不透明覆盖 → 挂起壁纸层」。
     private static let videoSamplingWindowAlpha: CGFloat = 0.99999
     /// 每屏采样保持令牌；新一次 apply 或过时任务据此放弃转不透明。
@@ -869,12 +885,14 @@ final class VideoWallpaperManager: ObservableObject {
     ) {
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("video.poster", ["poster": posterURL, "screen": screen, "expected": expectedVideoURL]); return }
 
+        let screenID = screen.wallpaperScreenIdentifier
+        if let owner = videoSamplingOwnershipByScreen[screenID],
+           !WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(owner, screenID: screenID) { return }
         if let expectedVideoURL {
-            guard videoURL(for: screen)?.standardizedFileURL == expectedVideoURL.standardizedFileURL else {
+            guard assignedVideoURL(for: screen)?.standardizedFileURL == expectedVideoURL.standardizedFileURL else {
                 return
             }
         }
-        let screenID = screen.wallpaperScreenIdentifier
         posterURLByScreen[screenID] = posterURL
         posterURLByScreenFingerprint[screen.wallpaperScreenFingerprint] = posterURL
         currentPosterURL = posterURL
@@ -2550,6 +2568,11 @@ final class VideoWallpaperManager: ObservableObject {
             // 复用路径也要补齐静帧 map：上次 apply 时可能还没有 HD poster（调度器
             // 先起播再后台抽帧），后台生成完成后 cache 已有，再点一次/再调度到
             // 同一视频时需要把 poster 写进 map 并推系统桌面底图。
+            for screen in captureScreens {
+                if let existing = self.posterURL(for: screen), existing == posterURL || posterURL == nil {
+                    DesktopWallpaperSyncManager.shared.registerWallpaperSet(existing, for: screen, videoPoster: existing)
+                }
+            }
             if let posterURL {
                 if let targetScreen {
                     let existing = self.posterURL(for: targetScreen)
@@ -2669,49 +2692,26 @@ final class VideoWallpaperManager: ObservableObject {
         // 桌面采样窗口期：先拆旧视频窗露出系统桌面（已写入新静态帧），
         // 等菜单栏 backdrop 完成采样，再创建新视频窗。
         // 与 Scene 交接的「静态图先显示→菜单栏采样→渲染器出现」同一策略。
-        if !animatedTransition, posterURL != nil, isSystemWallpaperSyncEnabled,
+        if !animatedTransition, let expectedURL = writtenDesktopPosterURL, isSystemWallpaperSyncEnabled,
            !shouldSkipStaticPosterForDynamicLockScreen {
             let desktopWaitStarted = Date()
-            // A single-display apply must not dismantle another display's video.
-            if targetScreen != nil {
-                for screen in captureScreens {
-                    if let entry = existingVideoWindowEntry(for: screen) { teardownWindow(for: entry.screenID) }
-                }
-            } else {
-                teardownAllWindows()
-            }
-            var readbackOK = false
-            // Ordinary system wallpaper still uses the slot-copy URL readback.
-            let expectedURL = (writtenDesktopPosterURL ?? posterURL!).resolvingSymlinksInPath().standardizedFileURL
-            let expectedPath = expectedURL.path
-            let readbackDeadline = Date().addingTimeInterval(2.0)
-            let fallbackDeadline = Date().addingTimeInterval(0.6)
-            var didFallbackSingleSpaceWrite = false
-            while Date() < readbackDeadline {
-                let mismatchedScreens = captureScreens.filter { screen in
-                    NSWorkspace.shared.desktopImageURL(for: screen)?
-                        .resolvingSymlinksInPath().standardizedFileURL.path != expectedPath
-                }
-                if mismatchedScreens.isEmpty { readbackOK = true; break }
-                if !didFallbackSingleSpaceWrite, Date() >= fallbackDeadline,
-                   FileManager.default.fileExists(atPath: expectedPath) {
-                    didFallbackSingleSpaceWrite = true
-                    let fallbackOptions: [NSWorkspace.DesktopImageOptionKey: Any] = [
-                        .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
-                        .allowClipping: true
-                    ]
-                    for screen in mismatchedScreens {
-                        try? NSWorkspace.shared.setDesktopImageURL(expectedURL, for: screen, options: fallbackOptions)
-                    }
-                }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                guard WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(samplingOwnership),
-                      !Task.isCancelled else { throw CancellationError() }
-            }
+            let readbackOK = await DesktopWallpaperSyncManager.shared.confirmed(expectedURL, on: captureScreens)
+            guard WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(samplingOwnership),
+                  !Task.isCancelled else { throw CancellationError() }
             let readbackMS = Int(Date().timeIntervalSince(desktopWaitStarted) * 1000)
             // 读回确认后再给菜单栏 backdrop 一个采样节拍（桌面已确认切换，
             // 实测静态壁纸懒采样约 1s 内完成，压到 0.6s 兼顾切换速度）。
-            try await Task.sleep(nanoseconds: 600_000_000)
+            if readbackOK {
+                // 等新图生效才露出系统桌面。读回失败时直接交给后续播放器切换。
+                if targetScreen != nil {
+                    for screen in captureScreens {
+                        if let entry = existingVideoWindowEntry(for: screen) { teardownWindow(for: entry.screenID) }
+                    }
+                } else {
+                    teardownAllWindows()
+                }
+                try await Task.sleep(nanoseconds: 600_000_000)
+            }
             guard WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(samplingOwnership),
                   !Task.isCancelled else { throw CancellationError() }
             var transitionMeta: [String: Any] = [
@@ -2721,13 +2721,12 @@ final class VideoWallpaperManager: ObservableObject {
                 "totalMS": String(Int(Date().timeIntervalSince(desktopWaitStarted) * 1000))
             ]
             if !readbackOK {
-                transitionMeta["expectedDesktop"] = expectedPath
+                transitionMeta["expectedDesktop"] = expectedURL.path
                 transitionMeta["actualDesktop"] = captureScreens.map { screen in
                     let actual = NSWorkspace.shared.desktopImageURL(for: screen)?
                         .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
                     return "\(screen.wallpaperScreenIdentifier)=\(actual)"
                 }.joined(separator: ",")
-                transitionMeta["singleSpaceFallback"] = didFallbackSingleSpaceWrite ? "1" : "0"
             }
             AppLogger.error(.wallpaper, "[VideoTransition] 旧窗已拆，桌面采样等待完成", metadata: transitionMeta)
         }
@@ -2858,6 +2857,8 @@ final class VideoWallpaperManager: ObservableObject {
                     for: screen,
                     expectedVideoURL: localFileURL
                 )
+            } else if let existing = self.posterURL(for: screen) {
+                DesktopWallpaperSyncManager.shared.registerWallpaperSet(existing, for: screen, videoPoster: existing)
             }
             applyCropToScreen(screen)
             prepareExternalFrameInterpolation(
@@ -3267,6 +3268,8 @@ final class VideoWallpaperManager: ObservableObject {
             )
         }
 
+        guard !Task.isCancelled, !isTerminating,
+              WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(requestToken) else { throw CancellationError() }
         if !shouldSkipStaticPosterForDynamicLockScreen, let posterURL {
             for screen in captureScreens {
                 if animatedTransition {
@@ -4002,7 +4005,7 @@ final class VideoWallpaperManager: ObservableObject {
     /// `AVPlayer.play()` always resets the rate to 1x. All resume paths must
     /// route through this helper so a remembered speed survives pause/rebuild.
     private func playWallpaperPlayer(_ player: AVQueuePlayer, screenID: String? = nil) {
-        guard !isTerminating else { return }
+        guard !isTerminating, !nativePlaybackInterrupted else { return }
         // 定位中的旧任务若与后续 resume/preroll 重叠，以定位任务收尾为准，
         // 不允许它先按 0 位置起播。
         guard pendingPlaybackResumes[ObjectIdentifier(player)] == nil else { return }
@@ -5346,6 +5349,7 @@ final class VideoWallpaperManager: ObservableObject {
     }
 
     private func shouldPlayNativeVideo(for screenID: String) -> Bool {
+        guard !nativePlaybackInterrupted else { return false }
         let isAwaitingResume = players[screenID].map {
             pendingPlaybackResumes[ObjectIdentifier($0)] != nil
         } ?? false
@@ -5354,7 +5358,7 @@ final class VideoWallpaperManager: ObservableObject {
 
     private func shouldPlayNativePlayer(_ player: AVQueuePlayer) -> Bool {
         // 恢复定位尚未完成时，预热/preroll 不得先从 0 放出音频。
-        pendingPlaybackResumes[ObjectIdentifier(player)] == nil
+        !nativePlaybackInterrupted && pendingPlaybackResumes[ObjectIdentifier(player)] == nil
             && !isPaused
             && screenIDsReferencingPlayer(player).contains {
                 !isNativeScreenPaused($0)
@@ -5365,6 +5369,12 @@ final class VideoWallpaperManager: ObservableObject {
 
     /// 当前是否处于锁屏状态（供 AutoPauseManager 等外部模块查询）
     private(set) var isScreenLocked = false
+    private var screensSleeping = false
+    private var systemSleeping = false
+    private var nativePlaybackInterrupted: Bool {
+        isScreenLocked || ((screensSleeping || systemSleeping)
+            && DynamicWallpaperAutoPauseManager.shared.displaySleepPolicy == .pause)
+    }
 
     @objc private func handleScreenLocked() {
         // ⚠️ DistributedNotificationCenter 回调不在主线程！必须 dispatch 到主线程
@@ -5372,6 +5382,8 @@ final class VideoWallpaperManager: ObservableObject {
             guard let self = self else { return }
             print("[VideoWallpaperManager] Screen locked, pausing wallpaper")
             self.isScreenLocked = true
+            self.staleScreenLockReconcileTask?.cancel()
+            self.pendingWakeRebuildWorkItem?.cancel()
             if self.externalRenderingActive {
                 // 外部 renderer 直接订阅统一的锁屏状态文件/分布式通知。
                 // 主进程不得再发全局 pause，否则会覆盖 helper 的每屏手动暂停状态。
@@ -5606,7 +5618,6 @@ final class VideoWallpaperManager: ObservableObject {
                     print("[VideoWallpaperManager] 🔒 动态锁屏已启用，停止单屏时跳过静态 poster 回退")
                 } else {
                     setPosterAsDesktopWallpaper(posterURL, targetScreen: targetScreen)
-                    DesktopWallpaperSyncManager.shared.registerWallpaperSet(posterURL, for: targetScreen)
                 }
             }
             posterURLByScreenFingerprint.removeValue(forKey: screenFingerprint)
@@ -5731,7 +5742,6 @@ final class VideoWallpaperManager: ObservableObject {
             for screen in screensForVideoWallpaperTargets() {
                 if let posterURL = posterURL(for: screen) {
                     applyPosterAsDesktopWallpaperSync(posterURL, targetScreen: screen)
-                    DesktopWallpaperSyncManager.shared.registerWallpaperSet(posterURL, for: screen)
                 }
             }
         }
@@ -6457,14 +6467,15 @@ final class VideoWallpaperManager: ObservableObject {
         let targetScreens = targetScreen.map { [$0] } ?? NSScreen.screens
         for screen in targetScreens {
             let screenID = screen.wallpaperScreenIdentifier
-            let expectedVideoURL = videoURL(for: screen)?.standardizedFileURL
+            let generation = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: screenID)
             posterTasks[screenID]?.cancel()
             posterTasks[screenID] = Task { @MainActor [weak self] in
                 await self?.applyPosterAsDesktopWallpaper(
                     posterURL,
                     targetScreen: screen,
-                    expectedVideoURL: expectedVideoURL
+                    generation: generation
                 )
+                guard !Task.isCancelled else { return }
                 self?.posterTasks.removeValue(forKey: screenID)
             }
         }
@@ -6494,7 +6505,7 @@ final class VideoWallpaperManager: ObservableObject {
             DesktopWallpaperSyncManager.shared.registerWallpaperSet(
                 posterURL,
                 for: screen,
-                options: fillOptions
+                options: fillOptions, videoPoster: posterURL
             )
         }
     }
@@ -6513,6 +6524,7 @@ final class VideoWallpaperManager: ObservableObject {
         let willWriteDesktop = isSystemWallpaperSyncEnabled && !shouldSkipStaticPosterForDynamicLockScreen
 
         for target in targets {
+            let generation = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: target.screenID)
             posterTasks[target.screenID]?.cancel()
             let holdToken: UUID? = willWriteDesktop ? beginVideoSamplingHold(screenID: target.screenID) : nil
             posterTasks[target.screenID] = Task { @MainActor [weak self] in
@@ -6522,7 +6534,7 @@ final class VideoWallpaperManager: ObservableObject {
                 var resolvedScreen: NSScreen?
                 if !Task.isCancelled,
                    let currentScreen = NSScreen.screens.first(where: { screen in
-                       screen.wallpaperScreenIdentifier == target.screenID ||
+                       screen.wallpaperScreenIdentifier == target.screenID &&
                        screen.wallpaperScreenFingerprint == target.fingerprint
                    }),
                    self.videoURL(for: currentScreen)?.standardizedFileURL == expectedURL {
@@ -6530,9 +6542,11 @@ final class VideoWallpaperManager: ObservableObject {
                     writtenURL = await self.applyPosterAsDesktopWallpaper(
                         posterURL,
                         targetScreen: currentScreen,
-                        expectedVideoURL: expectedURL
+                        expectedVideoURL: expectedURL,
+                        generation: generation
                     )
                 }
+                guard !Task.isCancelled else { return }
                 self.posterTasks.removeValue(forKey: target.screenID)
                 guard let holdToken else { return }
                 await self.finishVideoSamplingHold(
@@ -6648,19 +6662,10 @@ final class VideoWallpaperManager: ObservableObject {
         var readbackOK = false
         var holdMS = 0
         if let desktopURL, let screen {
-            let expectedPath = desktopURL.resolvingSymlinksInPath().standardizedFileURL.path
-            let deadline = Date().addingTimeInterval(videoDesktopReadbackTimeout)
-            while Date() < deadline {
-                if NSWorkspace.shared.desktopImageURL(for: screen)?
-                    .resolvingSymlinksInPath().standardizedFileURL.path == expectedPath {
-                    readbackOK = true
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard currentScreenID() != nil else { return }
-            }
+            readbackOK = await DesktopWallpaperSyncManager.shared.confirmed(desktopURL, on: [screen])
+            guard currentScreenID() != nil else { return }
         }
-        if desktopURL != nil || readbackOK || extensionSourceReady {
+        if readbackOK || extensionSourceReady {
             do { try await Task.sleep(nanoseconds: videoSamplingHoldAfterDesktopWrite) }
             catch { return }
             holdMS = Int(videoSamplingHoldAfterDesktopWrite / 1_000_000)
@@ -6837,13 +6842,7 @@ final class VideoWallpaperManager: ObservableObject {
         let workspace = NSWorkspace.shared
         do {
             let data = try Data(contentsOf: posterURL)
-            // 使用交替槽位避免 macOS 桌面壁纸缓存旧图
-            posterSlot = 1 - posterSlot
-            let slotPrefix = posterSlot == 0 ? "poster_0_" : "poster_1_"
-            let persistentURL = persistedPosterDirectory
-                .appendingPathComponent("\(slotPrefix)\(posterURL.lastPathComponent)")
-            cleanupOldPosters(keeping: persistentURL)
-            try data.write(to: persistentURL)
+            let persistentURL = try saveDesktopPoster(data, from: posterURL)
             print("[VideoWallpaperManager] [sync] Saved poster to persistent location: \(persistentURL.path)")
 
             let screensToSet: [NSScreen]
@@ -6862,7 +6861,7 @@ final class VideoWallpaperManager: ObservableObject {
                 DesktopWallpaperSyncManager.shared.registerWallpaperSet(
                     persistentURL,
                     for: screen,
-                    options: fillOptions
+                    options: fillOptions, videoPoster: posterURL
                 )
             }
             print("[VideoWallpaperManager] [sync] Set poster as desktop wallpaper for \(screensToSet.count) screen(s)")
@@ -6877,8 +6876,9 @@ final class VideoWallpaperManager: ObservableObject {
     @discardableResult
     private func applyPosterAsDesktopWallpaper(
         _ posterURL: URL,
-        targetScreen: NSScreen? = nil,
-        expectedVideoURL: URL? = nil
+        targetScreen: NSScreen,
+        expectedVideoURL: URL? = nil,
+        generation: UInt64
     ) async -> URL? {
         guard !BackgroundRuntimeRole.isIsolatedTest else { return nil }
         // 检查是否已被取消（快速连续切换壁纸时，旧任务应放弃）
@@ -6907,48 +6907,26 @@ final class VideoWallpaperManager: ObservableObject {
                 let (d, _) = try await URLSession.shared.data(from: posterURL)
                 data = d
             }
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, !isTerminating, isSystemWallpaperSyncEnabled,
+                  !shouldSkipStaticPosterForDynamicLockScreen,
+                  expectedVideoURL == nil || assignedVideoURL(for: targetScreen)?.standardizedFileURL == expectedVideoURL?.standardizedFileURL,
+                  self.posterURL(for: targetScreen).map({ $0 == posterURL }) ?? true,
+                  WallpaperCrossTypeTransitionCoordinator.shared.generation(for: targetScreen.wallpaperScreenIdentifier) == generation,
+                  NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == targetScreen.wallpaperScreenIdentifier
+                      && $0.wallpaperScreenFingerprint == targetScreen.wallpaperScreenFingerprint }) else { return nil }
 
-            // 2. 保存到持久化目录（而不是临时目录）
-            // 使用交替槽位避免 macOS 桌面壁纸缓存旧图
-            posterSlot = 1 - posterSlot
-            let slotPrefix = posterSlot == 0 ? "poster_0_" : "poster_1_"
-            let persistentURL = persistedPosterDirectory
-                .appendingPathComponent("\(slotPrefix)\(posterURL.lastPathComponent)")
-
-            // 清理旧的预览图文件（保留最近5个）
-            cleanupOldPosters(keeping: persistentURL)
-
-            try data.write(to: persistentURL)
+            let persistentURL = try saveDesktopPoster(data, from: posterURL)
             print("[VideoWallpaperManager] Saved poster to persistent location: \(persistentURL.path)")
-
-            // 3. 设置为桌面壁纸
-            let screensToSet: [NSScreen]
-            if let targetScreen = targetScreen {
-                screensToSet = [targetScreen]
-            } else {
-                screensToSet = NSScreen.screens
-            }
 
             // 使用 "充满屏幕" 缩放模式，避免锁屏出现填充色（与手动设置行为一致）
             let fillOptions: [NSWorkspace.DesktopImageOptionKey: Any] = [
                 .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
                 .allowClipping: true
             ]
-            for screen in screensToSet {
-                if let expectedVideoURL,
-                   videoURL(for: screen)?.standardizedFileURL
-                    != expectedVideoURL.standardizedFileURL {
-                    return nil
-                }
-                try workspace.setDesktopImageURLForAllSpaces(persistentURL, for: screen, options: fillOptions)
-                DesktopWallpaperSyncManager.shared.registerWallpaperSet(
-                    persistentURL,
-                    for: screen,
-                    options: fillOptions
-                )
-            }
-            print("[VideoWallpaperManager] Set poster as desktop wallpaper for \(screensToSet.count) screen(s)")
+            try workspace.setDesktopImageURLForAllSpaces(persistentURL, for: targetScreen, options: fillOptions)
+            DesktopWallpaperSyncManager.shared.registerWallpaperSet(
+                persistentURL, for: targetScreen, options: fillOptions, videoPoster: posterURL
+            )
             // macOS 锁屏壁纸默认跟随桌面壁纸，无需额外设置
             return persistentURL
         } catch {
@@ -6957,7 +6935,18 @@ final class VideoWallpaperManager: ObservableObject {
         }
     }
 
-    /// 清理旧的预览图文件，只保留最近的几个（同步版本）
+    private func saveDesktopPoster(_ data: Data, from source: URL) throws -> URL {
+        let key = SceneOfflineBakeService.stableOrphanCacheItemID(contentRootPath: source.absoluteString)
+        let slot = 1 - posterSlots[key, default: 0]
+        posterSlots[key] = slot
+        let url = persistedPosterDirectory.appendingPathComponent("poster_\(slot)_\(key)")
+            .appendingPathExtension(source.pathExtension.isEmpty ? "jpg" : source.pathExtension)
+        try data.write(to: url, options: .atomic)
+        cleanupOldPosters(keeping: url)
+        return url
+    }
+
+    /// 保留最近的副本和所有仍在使用的屏幕底图。
     private func cleanupOldPosters(keeping keepURL: URL) {
         do {
             let files = try FileManager.default.contentsOfDirectory(
@@ -6979,7 +6968,7 @@ final class VideoWallpaperManager: ObservableObject {
             // 删除旧的（保留5个 + 当前要保存的）
             let filesToDelete = sortedFiles.dropFirst(5)
             for (url, _) in filesToDelete {
-                if url != keepURL {
+                if url != keepURL, !DesktopWallpaperSyncManager.shared.isRegisteredDesktopCopy(url) {
                     try? FileManager.default.removeItem(at: url)
                     print("[VideoWallpaperManager] Cleaned up old poster: \(url.lastPathComponent)")
                 }
@@ -7157,7 +7146,7 @@ final class VideoWallpaperManager: ObservableObject {
                 // 此处只登记状态；避免三屏同时启动播放器时再触发 WindowServer/桌面壁纸写入。
                 for screen in screensForVideoWallpaperTargets() {
                     if let posterURL = posterURL(for: screen) {
-                        DesktopWallpaperSyncManager.shared.registerWallpaperSet(posterURL, for: screen)
+                        DesktopWallpaperSyncManager.shared.registerWallpaperSet(posterURL, for: screen, videoPoster: posterURL)
                     }
                 }
                 try rebuildWindows()
@@ -7227,7 +7216,7 @@ final class VideoWallpaperManager: ObservableObject {
                     posterURLByScreen[screenID] = globalPosterURL
                     posterURLByScreenFingerprint[screen.wallpaperScreenFingerprint] = globalPosterURL
                     if let globalPosterURL {
-                        DesktopWallpaperSyncManager.shared.registerWallpaperSet(globalPosterURL, for: screen)
+                        DesktopWallpaperSyncManager.shared.registerWallpaperSet(globalPosterURL, for: screen, videoPoster: globalPosterURL)
                     }
                 }
 
@@ -7560,6 +7549,9 @@ final class VideoWallpaperManager: ObservableObject {
         // ⚠️ NSWorkspace 通知可能不在主线程，dispatch 到主线程
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.screensSleeping = true
+            self.staleScreenLockReconcileTask?.cancel()
+            self.pendingWakeRebuildWorkItem?.cancel()
             if self.externalRenderingActive {
                 // helper 直接消费 LockScreenWallpaperService 的统一状态。
                 self.markExternalRendererSuspended()
@@ -7579,6 +7571,8 @@ final class VideoWallpaperManager: ObservableObject {
         // ⚠️ NSWorkspace 通知可能不在主线程，dispatch 到主线程
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.screensSleeping = false
+            self.systemSleeping = false
             // 合盖唤醒常丢失 com.apple.screenIsUnlocked，isScreenLocked 会残留 true
             // 把播放器永久压在 rate=0；用会话状态做单向对账复位。
             self.scheduleStaleScreenLockReconcile(source: "screensWake")
@@ -7678,6 +7672,9 @@ final class VideoWallpaperManager: ObservableObject {
         // 系统休眠前暂停所有播放
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.systemSleeping = true
+            self.staleScreenLockReconcileTask?.cancel()
+            self.pendingWakeRebuildWorkItem?.cancel()
             if self.externalRenderingActive {
                 // helper 直接消费 LockScreenWallpaperService 的统一状态。
                 self.markExternalRendererSuspended()
@@ -7696,6 +7693,9 @@ final class VideoWallpaperManager: ObservableObject {
         // 系统唤醒后防抖重建并恢复播放
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.systemSleeping = false
+            if LockScreenWallpaperService.hasAwakeDisplay { self.screensSleeping = false }
+            guard !self.screensSleeping else { return }
             self.scheduleStaleScreenLockReconcile(source: "systemWake")
             AppLogger.error(.wallpaper, "视频唤醒恢复开始", metadata: [
                 "source": "systemWake",
@@ -7804,7 +7804,7 @@ final class VideoWallpaperManager: ObservableObject {
     private func clearStaleScreenLockIfSessionUnlocked(source: String) -> Bool {
         guard isScreenLocked, !externalRenderingActive, !isTerminating else { return false }
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
-              let sessionScreenLocked = session["CGSSessionScreenIsLocked"] as? Bool,
+              let sessionScreenLocked = LockScreenWallpaperService.sessionLockStatus(session),
               !sessionScreenLocked else {
             return false
         }
@@ -9137,6 +9137,7 @@ final class VideoWallpaperManager: ObservableObject {
                             if let currentItem = player.currentItem {
                                 if currentItem.status == .failed { return }
                                 if currentItem.status == .readyToPlay {
+                                    guard !self.nativePlaybackInterrupted else { return }
                                     self.applyPlayerAudioPolicy(player, muted: self.isMuted, volume: screenVolume)
                                     player.preroll(
                                         atRate: Float(self.playbackRate(forScreenID: targetScreenID))
@@ -9462,6 +9463,7 @@ final class VideoWallpaperManager: ObservableObject {
                       !self.globalTransitionDidBeginCommit,
                       self.pendingGlobalTransitionPlayer === player else { return }
                 if let currentItem = player.currentItem, currentItem.status == .readyToPlay {
+                    guard !self.nativePlaybackInterrupted else { return }
                     self.applyPlayerAudioPolicy(player, muted: self.isMuted, volume: self.volume)
                     player.preroll(
                         atRate: Float(self.playbackRate(for: videoURL))
@@ -10637,6 +10639,7 @@ final class VideoWallpaperManager: ObservableObject {
                             return
                         }
                         if currentItem.status == .readyToPlay {
+                            guard !self.nativePlaybackInterrupted else { return }
                             self.applyPlayerAudioPolicy(player, muted: self.isMuted, volume: warmupVolume)
                             if self.shouldPlayNativeVideo(for: screenID) {
                                 self.playWallpaperPlayer(player, screenID: screenID)
@@ -11221,6 +11224,7 @@ final class VideoWallpaperManager: ObservableObject {
 
     /// 隐藏预览图
     private func hidePosterImage(for screenID: String) {
+        guard !nativePlaybackInterrupted else { return }
         if externalRenderingActive {
             guard !externalPendingCommitScreenIDs.contains(screenID),
                   !externalIsPaused(screenID: screenID),
@@ -11447,6 +11451,10 @@ final class WallpaperCrossTypeTransitionCoordinator {
 
     func invalidatePendingRequests(on screens: [NSScreen]) {
         _ = beginRequest(on: screens)
+    }
+
+    func generation(for screenID: String) -> UInt64 {
+        transitionOwnership.generation(for: screenID)
     }
 
     func isCurrent(_ token: RequestToken) -> Bool {
@@ -12733,13 +12741,34 @@ extension NSWorkspace {
     /// 设置桌面壁纸到指定屏幕的**所有 Spaces**（而不仅是当前 active Space）。
     /// 无需用户在系统设置中开启「在所有空间显示」，AppKit 会按所有 Space UUID 逐一写入，
     /// 并配合 `DesktopWallpaperSyncManager` 兜底新创建的 Space。
-    func setDesktopImageURLForAllSpaces(_ url: URL, for screen: NSScreen, options: [DesktopImageOptionKey: Any] = [:]) throws {
+    @MainActor
+    func setDesktopImageURLForAllSpaces(_ url: URL, for screen: NSScreen,
+                                        options: [DesktopImageOptionKey: Any] = [:],
+                                        restoringOriginal: Bool = false,
+                                        isCurrent: @escaping @MainActor () -> Bool = { true }) throws {
         // Rendering opt-in for an isolated test never authorizes changing the
         // user's persisted system wallpaper or broadcasting production events.
         guard !BackgroundRuntimeRole.isIsolatedTest else { throw CocoaError(.featureUnsupported) }
+        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileReadNoSuchFile) }
+        guard restoringOriginal || (isCurrent() && DesktopWallpaperSyncManager.permitsWrite(to: screen)) else {
+            throw CancellationError()
+        }
+        let before = desktopImageURL(for: screen)
         var merged = options
         merged[Self.desktopImageAllSpacesOptionKey] = NSNumber(value: true)
-        try setDesktopImageURL(url, for: screen, options: merged)
+        var retried = false
+        do {
+            try setDesktopImageURL(url, for: screen, options: merged)
+        } catch {
+            // 非公开选项不受支持时仍可走公开的当前桌面接口。
+            guard !restoringOriginal, isCurrent(), DesktopWallpaperSyncManager.permitsWrite(to: screen) else { throw error }
+            try setDesktopImageURL(url, for: screen, options: options)
+            retried = true
+        }
+        if BackgroundRuntimeRole.isHelper, !restoringOriginal {
+            DesktopWallpaperSyncManager.shared.monitorWrite(url, on: screen, options: options,
+                before: before, alreadyRetried: retried, isCurrent: isCurrent)
+        }
 
         // 触发系统桌面壁纸刷新通知，促使所有已有 Spaces 同步新壁纸
         // 同时帮助状态栏根据新壁纸重新计算深色/浅色外观

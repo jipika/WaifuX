@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os.log
 
@@ -43,6 +44,7 @@ enum AppLogModule: String, CaseIterable {
     case ui          = "UI"
     case grid        = "Grid"        // RecyclableGridView 相关
     case wallpaper   = "Wallpaper"
+    case screenSaver = "ScreenSaver" // 仅低频的同步与组件刷新结果
     case media       = "Media"
     case anime       = "Anime"
     case video       = "Video"
@@ -344,7 +346,7 @@ final class AppLogger: @unchecked Sendable {
     }
 
     /// Release 构建里除 `.error` 之外仍然落盘的模块（低频关键链路）。
-    private static let releasePersistedModules: Set<AppLogModule> = [.startup, .performance, .directConnect]
+    private static let releasePersistedModules: Set<AppLogModule> = [.startup, .performance, .directConnect, .screenSaver]
 
     /// 等已入队的文件写入全部落盘。只给「写完日志立刻 exit」的路径用
     /// （例如 Helper 拿不到单实例锁）：文件写入走异步队列，不等就退出会丢最后几行。
@@ -900,13 +902,13 @@ final class AppLogger: @unchecked Sendable {
         if !inspectPIDs.isEmpty {
             let pidArg = inspectPIDs.sorted().map(String.init).joined(separator: ",")
             text += "\n$ ps -o pid,ppid,%cpu,etime,rss,command -p \(pidArg)\n"
-            text += captureCommand("/bin/ps", ["-o", "pid,ppid,%cpu,etime,rss,command", "-p", pidArg], timeout: 3, maxBytes: 64 * 1024)
+            text += captureCommand("/bin/ps", ["-o", "pid,ppid,%cpu,etime,rss,command", "-p", pidArg], timeout: 3, maxBytes: 64 * 1024).report
         }
         // 默认注册与「修复后台服务」换上的备用注册都打出来：哪一份在用、哪一份 spawn failed 一眼可见。
         for jobLabel in [BackgroundAgentWire.bundleIdentifier, BackgroundAgentWire.relinkedLabel] {
             let label = "gui/\(getuid())/\(jobLabel)"
             text += "\n$ launchctl print \(label)\n"
-            text += captureCommand("/bin/launchctl", ["print", label], timeout: 3, maxBytes: 64 * 1024)
+            text += captureCommand("/bin/launchctl", ["print", label], timeout: 3, maxBytes: 64 * 1024).report
         }
         guard let output = try? FileHandle(forWritingTo: destination) else { return 0 }
         defer { try? output.close() }
@@ -915,60 +917,11 @@ final class AppLogger: @unchecked Sendable {
         return 1
     }
 
-    /// 追加屏保组件、screensaver.json 与系统 legacyScreenSaver / ScreenSaverEngine 进程快照。
+    /// 宿主可加载其他组件，单独列出 WaifuX 自己的生命周期证据。
     private static func appendScreenSaverState(to destination: URL) -> Int {
-        let fm = FileManager.default
-        let formatter = ISO8601DateFormatter()
-        let home = fm.homeDirectoryForCurrentUser
-        let saversDir = home.appendingPathComponent("Library/Screen Savers", isDirectory: true)
-        let configURL = home
-            .appendingPathComponent("Library/Application Support/WaifuX", isDirectory: true)
-            .appendingPathComponent("screensaver.json")
-
-        var text = "\n--- SCREEN SAVER STATE ---\n目录: \(saversDir.path)\n"
-        if let items = try? fm.contentsOfDirectory(
-            at: saversDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ), !items.isEmpty {
-            let sorted = items.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            for item in sorted {
-                let bundle = Bundle(url: item)
-                let bundleID = bundle?.bundleIdentifier ?? "-"
-                let version = bundle?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
-                let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                let mtimeStr = mtime.map { formatter.string(from: $0) } ?? "-"
-                text += "  - \(item.lastPathComponent) | id=\(bundleID), build=\(version), mtime=\(mtimeStr)\n"
-            }
-        } else {
-            text += "  已安装 .saver: 无\n"
+        let text = SaverDiagnostics.summary(home: FileManager.default.homeDirectoryForCurrentUser, uid: getuid()) {
+            captureCommand($0, $1, timeout: 3, maxBytes: 512 * 1024, includeErrors: false)
         }
-
-        text += "\n配置文件: \(configURL.path)\n"
-        if let data = try? Data(contentsOf: configURL), !data.isEmpty {
-            let snippet = String(decoding: data.prefix(64 * 1024), as: UTF8.self)
-            text += snippet
-            if !snippet.hasSuffix("\n") { text += "\n" }
-        } else {
-            text += "  [无配置或不可读]\n"
-        }
-
-        // 只读抓取 legacyScreenSaver / ScreenSaverEngine 进程行，确认是否残留后台高占用。
-        let psRaw = captureCommand("/bin/ps", ["-axo", "pid,ppid,%cpu,etime,rss,command"], timeout: 3, maxBytes: 512 * 1024)
-        let psLines = psRaw.split(separator: "\n", omittingEmptySubsequences: false)
-        let headerLine = psLines.first.map(String.init) ?? ""
-        let matched = psLines.dropFirst().filter { line in
-            let lower = line.lowercased()
-            return lower.contains("legacyscreensaver") || lower.contains("screensaverengine")
-        }.map(String.init)
-        text += "\n屏保宿主进程:\n"
-        if matched.isEmpty {
-            text += "  无运行中的 legacyScreenSaver / ScreenSaverEngine\n"
-        } else {
-            if !headerLine.isEmpty { text += "  \(headerLine)\n" }
-            for line in matched { text += "  \(line)\n" }
-        }
-
         guard let output = try? FileHandle(forWritingTo: destination) else { return 0 }
         defer { try? output.close() }
         output.seekToEndOfFile()
@@ -976,33 +929,29 @@ final class AppLogger: @unchecked Sendable {
         return 1
     }
 
-    /// 跑一条只读诊断命令，输出写临时文件再读回（不用管道，避免缓冲区写满卡死），带超时。
-    private static func captureCommand(_ executable: String, _ arguments: [String], timeout: TimeInterval, maxBytes: Int) -> String {
-        let fm = FileManager.default
-        let capture = fm.temporaryDirectory.appendingPathComponent("waifux-diag-\(UUID().uuidString).txt")
-        guard fm.createFile(atPath: capture.path, contents: nil),
-              let handle = try? FileHandle(forWritingTo: capture) else { return "[跳过] 无法创建临时文件\n" }
-        defer { try? fm.removeItem(at: capture) }
+    /// 匿名临时文件避免管道堵塞及留下原始诊断。超时后不再无期限 waitUntilExit。
+    private static func captureCommand(_ executable: String, _ arguments: [String], timeout: TimeInterval,
+                                       maxBytes: Int, includeErrors: Bool = true) -> DiagnosticCapture {
+        guard let file = tmpfile() else { return .failed }
+        defer { fclose(file) }
+        let handle = FileHandle(fileDescriptor: fileno(file), closeOnDealloc: false)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = handle
-        process.standardError = handle
-        do { try process.run() } catch {
-            try? handle.close()
-            return "[跳过] 启动失败: \(error.localizedDescription)\n"
-        }
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline { usleep(50_000) }
-        let timedOut = process.isRunning
-        if timedOut { process.terminate() }
-        process.waitUntilExit()
-        try? handle.close()
-        let data = (try? Data(contentsOf: capture)) ?? Data()
-        var text = String(decoding: data.prefix(maxBytes), as: UTF8.self)
-        if !text.hasSuffix("\n") { text += "\n" }
-        text += "[exit \(process.terminationStatus)\(timedOut ? ", 超时已终止" : "")]\n"
-        return text
+        process.standardError = includeErrors ? handle : FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        do {
+            try process.run()
+            guard done.wait(timeout: .now() + timeout) == .success else {
+                if process.isRunning { process.terminate() }
+                return .timedOut
+            }
+            try handle.seek(toOffset: 0)
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            return .finished(data.prefix(maxBytes), status: process.terminationStatus, truncated: data.count > maxBytes)
+        } catch { return .failed }
     }
 
     private static func appendSkipped(_ title: String, reason: String, to destination: URL) {
@@ -1010,6 +959,157 @@ final class AppLogger: @unchecked Sendable {
         defer { try? output.close() }
         output.seekToEndOfFile()
         output.write(Data("\n--- \(title) ---\n[跳过] \(reason)\n".utf8))
+    }
+}
+
+// MARK: - 只读诊断
+
+private enum DiagnosticCapture {
+    case failed, timedOut
+    case finished(Data, status: Int32, truncated: Bool)
+
+    /// 旧的 Helper 段保留工具输出；屏保段只处理成功且完整的记录。
+    var report: String {
+        switch self {
+        case .failed: return "[跳过] 采集失败\n"
+        case .timedOut: return "[跳过] 采集超时\n"
+        case let .finished(data, status, truncated):
+            return String(decoding: data, as: UTF8.self) + "\n[exit \(status)\(truncated ? ", 截断" : "")]\n"
+        }
+    }
+
+    var complete: String? {
+        guard case let .finished(data, 0, false) = self,
+              data.isEmpty || data.last == 10 else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+private enum SaverDiagnostics {
+    static let identifier = "com.waifux.app.screensaver"
+
+    static func summary(home: URL, uid: uid_t, capture: (String, [String]) -> DiagnosticCapture) -> String {
+        let directory = home.appendingPathComponent("Library/Screen Savers")
+        let config = home.appendingPathComponent("Library/Application Support/WaifuX/screensaver.json")
+        let ps = capture("/bin/ps", ["-xww", "-U", String(uid), "-o", "uid=", "-o", "pid=",
+                                     "-o", "%cpu=", "-o", "rss=", "-o", "comm="])
+        let predicate = "subsystem == \"\(identifier)\" AND category == \"Lifecycle\""
+        let log = capture("/usr/bin/log", ["show", "--last", "1h", "--style", "ndjson", "--predicate", predicate])
+        return """
+
+        --- SCREEN SAVER STATE ---
+        用户目录 WaifuX .saver: \(installed(in: directory))
+        配置: \(configuration(at: config))
+        本用户屏保宿主（不代表已加载 WaifuX）: \(hosts(ps.complete, uid: uid))
+        WaifuX 组件事件（近 1 小时，最多 32 条）: \(events(log.complete))
+
+        """
+    }
+
+    /// 仅从普通文件读取。屏保配置与 Info.plist 都有硬上限，不跟随文件链接。
+    private static func read(_ url: URL) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw CocoaError(errno == ENOENT ? .fileReadNoSuchFile : .fileReadUnknown) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let limit = 64 * 1024
+        guard info.st_size <= limit else { throw CocoaError(.fileReadTooLarge) }
+        let data = try file.read(upToCount: limit + 1) ?? Data()
+        guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
+        return data
+    }
+
+    private static func installed(in directory: URL) -> String {
+        let items: [URL]
+        do {
+            items = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isSymbolicLinkKey], options: .skipsHiddenFiles)
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile { return "无" }
+        catch { return "未知" }
+        var builds: [String] = []
+        var incomplete = false
+        let savers = items.filter { $0.pathExtension.lowercased() == "saver" }
+        for item in savers.prefix(32) {
+            guard (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { continue }
+            guard let data = try? read(item.appendingPathComponent("Contents/Info.plist")),
+                  let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            else { incomplete = true; continue }
+            guard info["CFBundleIdentifier"] as? String == identifier else { continue }
+            let build = info["CFBundleVersion"] as? String ?? ""
+            builds.append(build.wholeMatch(of: #/[0-9]{1,10}(?:\.[0-9]{1,10}){0,2}/#) == nil ? "未知" : build)
+        }
+        incomplete = incomplete || savers.count > 32
+        guard !builds.isEmpty else { return incomplete ? "未知" : "无" }
+        return "id=\(identifier) build=\(builds.sorted().joined(separator: ","))" + (incomplete ? "（未完整检查）" : "")
+    }
+
+    private struct Configuration: Decodable {
+        enum Kind: String, Decodable { case video, image }
+        struct Entry: Decodable { let kind: Kind }
+        let version: Int
+        let kind: Kind
+        let renderPath: String
+        let followsDesktopWallpaper: Bool?
+        let wallpaperByDisplay: [String: Entry]?
+    }
+
+    private static func configuration(at url: URL) -> String {
+        do {
+            let data = try read(url)
+            guard !data.isEmpty else { return "空文件" }
+            let config = try JSONDecoder().decode(Configuration.self, from: data)
+            guard config.version == 1 else { return "版本不支持" }
+            guard !config.renderPath.isEmpty else { return "损坏" }
+            return "version=1 kind=\(config.kind.rawValue) follow=\(config.followsDesktopWallpaper ?? true) displays=\(config.wallpaperByDisplay?.count ?? 0)"
+        } catch CocoaError.fileReadNoSuchFile { return "缺失" }
+        catch CocoaError.fileReadTooLarge { return "超出上限" }
+        catch is DecodingError { return "损坏" }
+        catch { return "不可读" }
+    }
+
+    private static func hosts(_ text: String?, uid: uid_t) -> String {
+        guard let text, !text.isEmpty else { return "未知" }
+        var rows: [String] = []
+        var sawUser = false
+        for line in text.split(separator: "\n") {
+            let fields = line.split(maxSplits: 4, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard fields.count == 5, let owner = uid_t(fields[0]) else { return "未知" }
+            guard owner == uid else { continue }
+            sawUser = true
+            let comm = fields[4]
+            let name = comm.hasPrefix("/") ? (comm.split(separator: "/", omittingEmptySubsequences: false).last ?? comm) : comm
+            guard name == "legacyScreenSaver" || name == "ScreenSaverEngine" else { continue }
+            guard let pid = Int32(fields[1]), pid > 0, let cpu = Double(fields[2]), cpu.isFinite, cpu >= 0,
+                  let rss = UInt64(fields[3]) else { return "未知" }
+            rows.append("\(name) pid=\(pid) cpu%=\(cpu) rssKiB=\(rss)")
+        }
+        guard sawUser else { return "未知" }
+        return rows.isEmpty ? "无" : "\(rows.count)\n  " + rows.prefix(16).joined(separator: "\n  ")
+    }
+
+    private struct Record: Decodable {
+        let subsystem, category, timestamp, eventMessage: String
+        let processID: Int32
+    }
+
+    /// 结构化日志逐条校验，不复制工具的原始行、进程路径或其他字段。
+    private static func events(_ text: String?) -> String {
+        guard let text else { return "未知" }
+        var rows: [String] = []
+        let decoder = JSONDecoder()
+        for line in text.split(separator: "\n") {
+            guard let record = try? decoder.decode(Record.self, from: Data(line.utf8)),
+                  record.subsystem == identifier, record.category == "Lifecycle", record.processID > 0,
+                  record.timestamp.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{1,9}[+-][0-9]{4}/#) != nil,
+                  let message = record.eventMessage.wholeMatch(of: #/WXSS pid=([1-9][0-9]{0,9}) event=(start|video|image|suspend|resume|dismiss|stop)/#),
+                  Int32(message.1) == record.processID else { continue }
+            rows.append("\(record.timestamp) WXSS pid=\(record.processID) event=\(message.2)")
+        }
+        if rows.isEmpty { return text.isEmpty ? "未见事件" : "未知（无可验证事件）" }
+        return "\n  " + rows.suffix(32).joined(separator: "\n  ")
     }
 }
 

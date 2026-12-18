@@ -1187,7 +1187,8 @@ enum SceneOfflineBakeService {
     static func applyTransitionPosterAsSystemDesktop(
         _ posterURL: URL,
         screens: [NSScreen],
-        reason: String
+        reason: String,
+        isCurrent: @escaping @MainActor () -> Bool = { true }
     ) async -> Bool {
         let targets: [RealtimePosterTarget] = screens.compactMap { screen in
             guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -1203,7 +1204,7 @@ enum SceneOfflineBakeService {
             )
         }
         guard targets.count == screens.count, !targets.isEmpty else { return false }
-        return await applyPreparedDesktopPoster(posterURL, targets: targets, reason: reason) != nil
+        return await applyPreparedDesktopPoster(posterURL, targets: targets, reason: reason, isCurrent: isCurrent) != nil
     }
 
     // MARK: - Scene 交接精确过渡图（逐屏结果）
@@ -1545,7 +1546,8 @@ enum SceneOfflineBakeService {
     private static func applyPreparedDesktopPoster(
         _ posterURL: URL,
         targets: [RealtimePosterTarget],
-        reason: String
+        reason: String,
+        isCurrent: @escaping @MainActor () -> Bool = { true }
     ) async -> URL? {
         let displayIDs = Set(targets.map(\.displayID))
         let screens = NSScreen.screens.filter { screen in
@@ -1562,25 +1564,20 @@ enum SceneOfflineBakeService {
             .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
             .allowClipping: true
         ]
-        let beforeSnapshot = targetScreens.map { screen in
-            let current = NSWorkspace.shared.desktopImageURL(for: screen)?
-                .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
-            return "\(screen.wallpaperScreenIdentifier)=\(current)"
-        }.joined(separator: ",")
-        var applied = false
+        var applied = 0
         for screen in targetScreens {
             do {
                 try NSWorkspace.shared.setDesktopImageURLForAllSpaces(
                     posterURL,
                     for: screen,
-                    options: fillOptions
+                    options: fillOptions, isCurrent: isCurrent
                 )
                 DesktopWallpaperSyncManager.shared.registerWallpaperSet(
                     posterURL,
                     for: screen,
                     options: fillOptions
                 )
-                applied = true
+                applied += 1
             } catch {
                 AppLogger.error(.wallpaper, "[ScenePosterDiag] 前置底图写桌面抛错", metadata: [
                     "reason": reason,
@@ -1591,51 +1588,17 @@ enum SceneOfflineBakeService {
                 print("[ScenePosterDiag] 前置底图写桌面失败(\(reason)) \(screen.localizedName): \(error.localizedDescription)")
             }
         }
-        guard applied else { return nil }
-
-        // 等系统状态读回一致：桌面壁纸真正切过去才算「设置完成」。
-        let expectedURL = posterURL.resolvingSymlinksInPath().standardizedFileURL
-        let expected = expectedURL.path
-        let deadline = Date().addingTimeInterval(2.0)
-        let fallbackDeadline = Date().addingTimeInterval(0.6)
-        var didFallbackSingleSpaceWrite = false
-        while Date() < deadline {
-            guard !Task.isCancelled else { return nil }
-            let mismatchedScreens = targetScreens.filter { screen in
-                guard let current = NSWorkspace.shared.desktopImageURL(for: screen) else { return true }
-                return current.resolvingSymlinksInPath().standardizedFileURL.path != expected
-            }
-            if mismatchedScreens.isEmpty {
-                // 再等一个合成节拍，让 WindowServer 真正画出来。
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, targetScreens.allSatisfy({
-                    NSWorkspace.shared.desktopImageURL(for: $0)?.resolvingSymlinksInPath().standardizedFileURL.path == expected
-                }) else { return nil }
-                print("[ScenePosterDiag] 前置底图已确认生效(\(reason)): \(posterURL.lastPathComponent)")
-                return posterURL
-            }
-            if !didFallbackSingleSpaceWrite, Date() >= fallbackDeadline {
-                didFallbackSingleSpaceWrite = true
-                for screen in mismatchedScreens {
-                    try? NSWorkspace.shared.setDesktopImageURL(expectedURL, for: screen, options: fillOptions)
-                }
-            }
-            try? await Task.sleep(nanoseconds: 30_000_000)
-        }
-        let actualSnapshot = targetScreens.map { screen in
-            let current = NSWorkspace.shared.desktopImageURL(for: screen)?
-                .resolvingSymlinksInPath().standardizedFileURL.path ?? "nil"
-            return "\(screen.wallpaperScreenIdentifier)=\(current)"
-        }.joined(separator: ",")
-        AppLogger.error(.wallpaper, "[ScenePosterDiag] 前置底图写入后读回超时", metadata: [
-            "reason": reason,
-            "expected": expected,
-            "before": beforeSnapshot,
-            "actual": actualSnapshot,
-            "singleSpaceFallback": didFallbackSingleSpaceWrite ? "1" : "0"
-        ])
-        print("[ScenePosterDiag] ⚠️ 前置底图写入后状态未确认(\(reason)): \(posterURL.lastPathComponent)")
-        return nil
+        guard applied == targetScreens.count,
+              await DesktopWallpaperSyncManager.shared.confirmed(posterURL, on: targetScreens),
+              isCurrent() else { return nil }
+        // 读回后仍给 WindowServer 留出一个合成节拍。
+        try? await Task.sleep(for: .milliseconds(150))
+        guard isCurrent(), !Task.isCancelled, targetScreens.allSatisfy({
+            DesktopWallpaperSyncManager.permitsWrite(to: $0) &&
+            NSWorkspace.shared.desktopImageURL(for: $0)?.resolvingSymlinksInPath().standardizedFileURL.path
+                == posterURL.resolvingSymlinksInPath().standardizedFileURL.path
+        }) else { return nil }
+        return posterURL
     }
 
     /// 实时渲染桌面后配套生成离线 MP4。
@@ -3059,7 +3022,9 @@ enum SceneOfflineBakeService {
         var appliedTargetScreens: [NSScreen] = []
         for screen in targetScreens {
             do {
-                try NSWorkspace.shared.setDesktopImageURLForAllSpaces(posterURL, for: screen, options: fillOptions)
+                try NSWorkspace.shared.setDesktopImageURLForAllSpaces(posterURL, for: screen, options: fillOptions) {
+                    generation.map { $0 == companionBakeGeneration } ?? true
+                }
                 DesktopWallpaperSyncManager.shared.registerWallpaperSet(posterURL, for: screen, options: fillOptions)
                 appliedScreens += 1
                 appliedTargetScreens.append(screen)

@@ -12,6 +12,37 @@
 import CoreMedia
 import CoreGraphics
 
+/// Access under sourceFrameLock. A fade owns a temporary permission to keep
+/// ticking; no other callback can turn a pending pause back into playback.
+struct VideoRendererPlaybackIntent: Sendable {
+    enum Change: Equatable, Sendable { case pause, resume, rampDown, rampUp }
+
+    private(set) var policy: PlaybackPolicy = .full
+    private(set) var rampGeneration: UInt64 = 0
+    private(set) var fadingOut = false
+    var paused: Bool { policy == .paused && !fadingOut }
+
+    mutating func apply(_ target: PlaybackPolicy, animated: Bool) -> Change? {
+        guard target != policy || (fadingOut && !animated) else { return nil }
+        let wasPaused = policy == .paused
+        policy = target
+        rampGeneration &+= 1
+        fadingOut = target == .paused && animated
+        if target == .paused { return fadingOut ? .rampDown : .pause }
+        return animated && wasPaused ? .rampUp : .resume
+    }
+
+    mutating func finishFade(generation: UInt64? = nil) -> Bool {
+        guard fadingOut, generation == nil || generation == rampGeneration else { return false }
+        return apply(.paused, animated: false) == .pause
+    }
+
+    func permitsPlayback(ramp: UInt64?) -> Bool {
+        if let ramp { return ramp == rampGeneration && !paused }
+        return policy != .paused
+    }
+}
+
 final class VideoRenderer: @unchecked Sendable {
     let displayLayer: AVSampleBufferDisplayLayer
     let timebase: CMTimebase
@@ -28,10 +59,8 @@ final class VideoRenderer: @unchecked Sendable {
     // render queue or MainActor while holding it. Layer writes stay on main.
     private let sourceFrameLock = NSLock()
     private var sourceFrameReadiness = VideoSourceFrameReadiness()
-    private(set) var isPaused: Bool {
-        get { sourceFrameLock.withLock { sourceFrameReadiness.isPaused } }
-        set { sourceFrameLock.withLock { sourceFrameReadiness.isPaused = newValue } }
-    }
+    private var intent = VideoRendererPlaybackIntent()
+    var isPaused: Bool { sourceFrameLock.withLock { sourceFrameReadiness.isPaused } }
     private var readyForDisplayObserver: (any NSObjectProtocol)?
     private var primeMedia: VideoSourceFrameReadiness.MediaToken?
     private var primeExpiry: DispatchWorkItem?
@@ -41,19 +70,21 @@ final class VideoRenderer: @unchecked Sendable {
         let media: VideoSourceFrameReadiness.MediaToken
         let generation: UInt64
         let isPrime: Bool
+        let removeImage: Bool
     }
     private var imageRemovalInFlight = false
     private var pendingMediaReset: MediaReset?
+    private var clearedSource: VideoSourceFrameReadiness.SourceToken?
     private static let maximumPrimeSamples = 8
     private static let primeTimeout: TimeInterval = 2
-    private var currentPolicy: PlaybackPolicy = .full
-    private var rampGeneration: UInt64 = 0
     private var rampTimer: (any DispatchSourceTimer)?
     private var deepPauseTimer: (any DispatchSourceTimer)?
     private var recoveryWorkItem: DispatchWorkItem?
     private var recoveryPolicy = VideoPlaybackRecoveryPolicy()
     private var playbackGeneration: UInt64 = 0
     private var readerHasDeliveredFrame = false
+    private var feedSuspended = false
+    private var rebuildOnResume = false
     private var hasStarted = false
     private var preloadTask: Task<Void, Never>?
     private var replacementTask: Task<Void, Never>?
@@ -70,7 +101,7 @@ final class VideoRenderer: @unchecked Sendable {
     private let replacementCoverLayer = CALayer()
     private var coverImageGeneration: UInt64 = 0
     private var coverImageTask: Task<Void, Never>?
-    private var coverImageURL: URL?
+    private var coverSource: VideoSourceFrameReadiness.SourceToken?
     /// 最近解码的首帧海报缓存（同一 URL 在热切换遮片与底图之间复用，避免重复创建 AVAssetImageGenerator）。
     private var cachedPoster: (url: URL, image: CGImage)?
 
@@ -213,6 +244,7 @@ final class VideoRenderer: @unchecked Sendable {
         }
         let source = sourceFrameReadiness.requestSource(asset.url)!
         sourceFrameReadiness.install(source)
+        clearedSource = source // This newly created layer has no previous owner.
         if #available(macOS 14.4, *) {
             readyForDisplayObserver = NotificationCenter.default.addObserver(
                 forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
@@ -304,7 +336,7 @@ final class VideoRenderer: @unchecked Sendable {
     var installedSourceURL: URL? {
         sourceFrameLock.withLock {
             guard let source = sourceFrameReadiness.installedSource,
-                  sourceFrameReadiness.isInstalled(source) else { return nil }
+                  sourceFrameReadiness.isCurrentRequest(source) else { return nil }
             return source.url
         }
     }
@@ -320,8 +352,20 @@ final class VideoRenderer: @unchecked Sendable {
     func isSourceFrameReady(for videoURL: URL) async -> Bool {
         guard !Task.isCancelled else { return false }
         guard #available(macOS 14.4, *) else { return false }
-        if refreshSourceFrameReadiness(for: videoURL) { return true }
-        let source = sourceFrameLock.withLock { sourceFrameReadiness.claimPrime(for: videoURL) }
+        // In particular a same-URL replacement cannot use or re-prime the
+        // previous installed generation while its own tracks are loading.
+        guard let expected = sourceFrameLock.withLock({ sourceFrameReadiness.requestedSource }),
+              expected.url == videoURL else { return false }
+        if refreshSourceFrameReadiness(for: videoURL) {
+            return sourceFrameLock.withLock {
+                sourceFrameReadiness.isCurrentRequest(expected) && sourceFrameReadiness.isInstalled(expected)
+                    && sourceFrameReadiness.isReady(for: videoURL)
+            }
+        }
+        let source = sourceFrameLock.withLock { () -> VideoSourceFrameReadiness.SourceToken? in
+            guard sourceFrameReadiness.isCurrentRequest(expected), sourceFrameReadiness.isInstalled(expected) else { return nil }
+            return sourceFrameReadiness.claimPrime(for: videoURL)
+        }
         if let source {
             queue.async { [weak self] in self?.beginSourceFramePrime(for: source) }
         }
@@ -343,18 +387,25 @@ final class VideoRenderer: @unchecked Sendable {
             if !visibleVideoReady {
                 extLogAggregated(key: "source-frame-not-ready", interval: 2,
                     "  [SourceFrame] layer not ready \(sourceFrameReadiness.diagnostic)")
+                _ = sourceFrameReadiness.observeLayerReady(false, for: media)
+                return (false, media)
             }
             guard sourceFrameReadiness.observeLayerReady(visibleVideoReady, for: media),
                   sourceFrameReadiness.revealVideo(media) else { return (false, nil) }
             return (sourceFrameReadiness.isReady(for: media.source.url), media)
         }
         if let media = result.1 {
+            guard result.0 else {
+                restoreBackground(for: media)
+                return false
+            }
+            guard sourceFrameLock.withLock({ sourceFrameReadiness.isCurrentMedia(media) }) else { return false }
             // Layer mutations stay on MainActor, outside the state lock.
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             stillFrameLayer.opacity = 0
             stillFrameLayer.contents = nil
-            clearReplacementCover()
+            clearReplacementCover(for: media.source)
             // 真实视频帧已就绪：将视频层切为不透明并隐藏底图，
             // 让 WindowServer 跳过每帧与底层静态图的 Alpha 混合合成。
             displayLayer.isOpaque = true
@@ -368,6 +419,20 @@ final class VideoRenderer: @unchecked Sendable {
             }
         }
         return result.0
+    }
+
+    /// The opaque fast path is valid only while video is actually displayable.
+    /// Keep any still / replacement cover intact until we have fresh evidence.
+    @MainActor
+    private func restoreBackground(for media: VideoSourceFrameReadiness.MediaToken?) {
+        guard sourceFrameLock.withLock({
+            !sourceFrameReadiness.stopped && sourceFrameReadiness.media == media && !sourceFrameReadiness.layerReady
+        }), displayLayer.isOpaque || (backgroundFrameLayer.contents != nil && backgroundFrameLayer.opacity == 0) else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.isOpaque = false
+        if backgroundFrameLayer.contents != nil { backgroundFrameLayer.opacity = 1 }
+        CATransaction.commit()
     }
 
     /// Runs only on queue. Do not change pause intent or run the timebase at 1.
@@ -447,7 +512,6 @@ final class VideoRenderer: @unchecked Sendable {
                 return
             }
             self.recreatePlayback(removeDisplayedImage: false)
-            CMTimebaseSetRate(self.timebase, rate: self.isPaused ? 0.0 : 1.0)
         }
     }
 
@@ -481,7 +545,7 @@ final class VideoRenderer: @unchecked Sendable {
         cancelImageTasks()
         imageTaskLock.lock()
         cachedPoster = nil
-        coverImageURL = nil
+        coverSource = nil
         imageTaskLock.unlock()
         DispatchQueue.main.async { [self, viewportLayer, displayLayer, backgroundFrameLayer, stillFrameLayer, replacementCoverLayer] in
             if let observer = readyForDisplayObserver {
@@ -499,28 +563,63 @@ final class VideoRenderer: @unchecked Sendable {
         }
     }
 
-    func pause() {
-        guard !isPaused else { return }
-        isPaused = true
-        CMTimebaseSetRate(timebase, rate: 0.0)
-        generateStillFrame()
-        queue.async { [weak self] in
-            guard let self, self.isRunning, self.isPaused else { return }
-            self.scheduleDeepPause()
+    func pause() { applyPolicy(.paused) }
+    func resume() { applyPolicy(.full) }
+
+    /// Serialize every positive rate with synchronous hard-pause publication.
+    /// In particular, a timer which passed its queue guard before pause() must
+    /// not be able to write a stale positive rate after pause() returns.
+    private func setPlaybackRate(_ rate: Double, ramp: UInt64? = nil) {
+        guard currentReader != nil, primeMedia == nil else { return }
+        sourceFrameLock.withLock {
+            guard !sourceFrameReadiness.stopped, sourceFrameReadiness.playbackStarted,
+                  intent.permitsPlayback(ramp: ramp) else { return }
+            CMTimebaseSetRate(timebase, rate: rate)
         }
     }
 
-    func resume() {
-        isPaused = false
-        queue.async { [weak self] in
-            guard let self, self.isRunning, !self.isPaused else { return }
-            self.cancelDeepPauseTimer()
-            // A prime has a deliberately advanced frozen timestamp and no loop
-            // preload. Normal resume rebuilds it instead of playing that queue.
-            if self.currentReader == nil || self.primeMedia != nil {
-                self.recreatePlayback(removeDisplayedImage: false)
+    private func pauseOnQueue() {
+        cancelRamp()
+        guard hasStarted, primeMedia == nil else { return }
+        recoveryWorkItem?.cancel()
+        recoveryWorkItem = nil
+        if currentReader != nil {
+            suspendFeed()
+            if readerHasDeliveredFrame, currentReader?.asset === asset { generateStillFrameOnQueue() }
+            scheduleDeepPause()
+        }
+        // A pause racing the first enqueue must not strand a cold layer. Read
+        // the actual property before spending this source's one frozen prime.
+        refreshPausedFrame()
+    }
+
+    private func refreshPausedFrame() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPaused, let url = self.installedSourceURL,
+                  !self.refreshSourceFrameReadiness(for: url) else { return }
+            let claimed = self.sourceFrameLock.withLock { () -> VideoSourceFrameReadiness.SourceToken? in
+                guard self.sourceFrameReadiness.installedSource == self.sourceFrameReadiness.requestedSource else { return nil }
+                return self.sourceFrameReadiness.claimPrime(for: url)
             }
-            CMTimebaseSetRate(self.timebase, rate: 1.0)
+            if let source = claimed {
+                self.queue.async { [weak self] in self?.beginSourceFramePrime(for: source) }
+            }
+        }
+    }
+
+    private func resumeOnQueue(ramp: UInt64?) {
+        guard hasStarted else { return }
+        cancelDeepPauseTimer()
+        // A prime advances a frozen timestamp and has no loop preload. Never
+        // play that queue on resume; rebuild after the last outstanding flush.
+        if rebuildOnResume || primeMedia != nil || currentReader?.status != .reading {
+            recreatePlayback(removeDisplayedImage: false)
+        } else {
+            if feedSuspended, let media = sourceFrameLock.withLock({ sourceFrameReadiness.media }) {
+                if nextReader == nil { prepareNextReader() }
+                feedFromCurrentReader(media: media)
+            }
+            if let ramp { startRampUp(generation: ramp) } else { setPlaybackRate(1.0) }
         }
         // Keep a foreign still visible until CURRENT video is actually ready.
         DispatchQueue.main.async { [weak self] in self?.refreshSourceFrameReadiness() }
@@ -545,10 +644,17 @@ final class VideoRenderer: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
             self.cancelRamp()
+            self.rebuildOnResume = true // A retained image is useful; a sleeping decoder may no longer be.
+            if self.finishFade() { return }
+            guard !self.isPaused else {
+                // Repeated wake notifications should neither reschedule the
+                // deep pause nor replace an already ready retained frame.
+                self.refreshPausedFrame()
+                return
+            }
             self.cancelDeepPauseTimer()
             self.recoveryPolicy.recordSuccessfulFrame()
             self.recreatePlayback(removeDisplayedImage: false)
-            CMTimebaseSetRate(self.timebase, rate: self.isPaused ? 0.0 : 1.0)
             extLog("  [Renderer] 显示器唤醒后已重建解码管线")
         }
     }
@@ -562,7 +668,7 @@ final class VideoRenderer: @unchecked Sendable {
         cancelImageTasks()
         // 先挂新源首帧遮片：用户点下去立刻看到新壁纸，旧帧被挡住，
         // 不必等 loadTracks → flush → reader 这一整条链跑完。
-        showReplacementCover(for: videoURL)
+        showReplacementCover(for: source)
         queue.async { [weak self] in
             guard let self, self.isRunning,
                   self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentRequest(source) }) else { return }
@@ -575,15 +681,18 @@ final class VideoRenderer: @unchecked Sendable {
             self.replacementTask = Task.detached(priority: .userInitiated) { [weak self] in
                 func restoreInstalledSource(after failure: String) {
                     self?.queue.async { [weak self] in
-                        guard let self, self.isRunning, self.replacementGeneration == generation else { return }
+                        guard let self, self.isRunning, self.replacementGeneration == generation,
+                              self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentRequest(source) }) else { return }
                         self.replacementTask = nil
                         // 新源没装上，遮片必须撤掉，否则会一直盖着恢复后的旧视频。
-                        DispatchQueue.main.async { [weak self] in self?.clearReplacementCover() }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentRequest(source) }) else { return }
+                            self.clearReplacementCover(for: source)
+                        }
                         // The pending URL never installed; the previous installed
                         // source is still the media owner. Rebuild it so a failed
                         // load cannot freeze playback or poison later recovery.
                         self.recreatePlayback(removeDisplayedImage: false)
-                        CMTimebaseSetRate(self.timebase, rate: self.isPaused ? 0.0 : 1.0)
                         extLog("  [Renderer] ⚠️ 热切换源加载失败，恢复原视频: \(failure)")
                     }
                 }
@@ -618,7 +727,6 @@ final class VideoRenderer: @unchecked Sendable {
                         self.sourceFrameReadiness.isPaused ? self.sourceFrameReadiness.claimPrimeForInstalledSource() : nil
                     }
                     self.recreatePlayback(primeSource: pausedPrime)
-                    CMTimebaseSetRate(self.timebase, rate: self.isPaused ? 0.0 : 1.0)
                     // Do not hide the old still or substitute a freshly extracted
                     // poster. refreshSourceFrameReadiness reveals real new video.
                     extLog("[Renderer] ✅ 热切换视频已安装: \(newAsset.url.lastPathComponent)")
@@ -630,29 +738,37 @@ final class VideoRenderer: @unchecked Sendable {
     // MARK: - Policy
 
     func applyPolicy(_ policy: PlaybackPolicy, animated: Bool = false) {
-        guard policy != currentPolicy else { return }
-        let oldPolicy = currentPolicy
-        currentPolicy = policy
+        let transition = sourceFrameLock.withLock { () -> (VideoRendererPlaybackIntent.Change, UInt64)? in
+            guard !sourceFrameReadiness.stopped, let change = intent.apply(policy, animated: animated) else { return nil }
+            sourceFrameReadiness.isPaused = intent.paused
+            if intent.paused { CMTimebaseSetRate(timebase, rate: 0) }
+            return (change, intent.rampGeneration)
+        }
+        guard let (change, generation) = transition else { return }
         queue.async { [weak self] in
-            guard let self else { return }
-            self.rampGeneration &+= 1
+            guard let self, self.isRunning,
+                  self.sourceFrameLock.withLock({ self.intent.rampGeneration == generation }) else { return }
             self.cancelRamp()
+            switch change {
+            case .pause: self.pauseOnQueue()
+            case .rampDown: self.startRampDown(generation: generation)
+            case .resume: self.resumeOnQueue(ramp: nil)
+            case .rampUp: self.resumeOnQueue(ramp: generation)
+            }
         }
+    }
 
-        switch policy {
-        case .paused:
-            if animated {
-                rampDown()
-            } else {
-                pause()
-            }
-        case .full, .reduced, .minimal:
-            if animated, oldPolicy == .paused {
-                rampUp()
-            } else {
-                resume()
-            }
+    /// A wake / reset interrupts the fade at its destination, never at full speed.
+    @discardableResult
+    private func finishFade(generation: UInt64? = nil) -> Bool {
+        let finished = sourceFrameLock.withLock {
+            guard !sourceFrameReadiness.stopped, intent.finishFade(generation: generation) else { return false }
+            sourceFrameReadiness.isPaused = true
+            CMTimebaseSetRate(timebase, rate: 0)
+            return true
         }
+        if finished { pauseOnQueue() }
+        return finished
     }
 
     // MARK: - Ramp（类 Apple 锁屏过渡动画）
@@ -669,20 +785,18 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// 逐步降低 timebase 速率到零，然后冻结。
     /// 使用平滑缓入曲线使减速看起来自然。
-    private func rampDown() {
-        queue.async { [weak self] in self?.startRampDown() }
-    }
-
-    private func startRampDown() {
-        guard isRunning, !isPaused else { return }
+    private func startRampDown(generation: UInt64) {
+        guard hasStarted, currentReader != nil, primeMedia == nil, !feedSuspended else {
+            finishFade(generation: generation)
+            return
+        }
         let totalSteps = Int(Self.rampDuration / Self.rampStepInterval)
         var step = 0
 
-        let generation = rampGeneration
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.rampStepInterval, repeating: Self.rampStepInterval)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isRunning, self.rampGeneration == generation, self.rampTimer === timer else {
+            guard let self, self.isRunning, self.rampTimer === timer else {
                 timer.cancel()
                 return
             }
@@ -691,14 +805,12 @@ final class VideoRenderer: @unchecked Sendable {
             // 缓入：慢开始，快结束 → rate 开始时下降缓慢
             let eased = Self.easeInOut(progress)
             let rate = max(1.0 - eased, 0.0)
-            CMTimebaseSetRate(self.timebase, rate: rate)
+            self.setPlaybackRate(rate, ramp: generation)
 
             if step >= totalSteps {
                 timer.cancel()
                 self.rampTimer = nil
-                self.isPaused = true
-                self.generateStillFrame()
-                self.scheduleDeepPause()
+                self.finishFade(generation: generation)
             }
         }
         rampTimer = timer
@@ -707,34 +819,17 @@ final class VideoRenderer: @unchecked Sendable {
 
     /// 逐步将 timebase 速率从零提升到 1.0。
     /// 使用平滑缓出曲线使加速看起来自然。
-    private func rampUp() {
-        isPaused = false
-        queue.async { [weak self] in self?.startRampUp() }
-        DispatchQueue.main.async { [weak self] in self?.refreshSourceFrameReadiness() }
-    }
-
-    private func startRampUp() {
-        guard isRunning, !isPaused else { return }
-        cancelDeepPauseTimer()
-
-        if currentReader == nil || primeMedia != nil {
-            // No useful queue for a ramp after deep pause or a bounded prime.
-            recreatePlayback(removeDisplayedImage: false)
-            CMTimebaseSetRate(timebase, rate: 1.0)
-            return
-        }
-
+    private func startRampUp(generation: UInt64) {
         let totalSteps = Int(Self.rampDuration / Self.rampStepInterval)
         var step = 0
 
         // 立即启动，避免速率为 0 时出现死帧
-        CMTimebaseSetRate(timebase, rate: 0.01)
+        setPlaybackRate(0.01, ramp: generation)
 
-        let generation = rampGeneration
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.rampStepInterval, repeating: Self.rampStepInterval)
         timer.setEventHandler { [weak self] in
-            guard let self, self.isRunning, self.rampGeneration == generation, self.rampTimer === timer else {
+            guard let self, self.isRunning, self.rampTimer === timer else {
                 timer.cancel()
                 return
             }
@@ -742,7 +837,7 @@ final class VideoRenderer: @unchecked Sendable {
             let progress = Double(step) / Double(totalSteps)
             let eased = Self.easeInOut(progress)
             let rate = min(eased, 1.0)
-            CMTimebaseSetRate(self.timebase, rate: rate)
+            self.setPlaybackRate(rate, ramp: generation)
 
             if step >= totalSteps {
                 timer.cancel()
@@ -810,10 +905,32 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     /// 在渲染队列上从头重建播放管线。由深度暂停唤醒和错误恢复路径使用。
-    /// 从零重启时间线 — 调用者负责恢复 timebase 速率。
-    private func recreatePlayback(primeSource initialPrime: VideoSourceFrameReadiness.SourceToken? = nil, removeDisplayedImage: Bool = true) {
-        var primeSource = initialPrime
+    /// Only the current reader can restart the clock, after its flush completes.
+    private func recreatePlayback(primeSource initialPrime: VideoSourceFrameReadiness.SourceToken? = nil,
+                                  removeDisplayedImage requestedRemoval: Bool = true) {
         guard isRunning else { return }
+        finishFade()
+        // A wake/resume can supersede a replacement before its destructive
+        // flush starts (or after a frozen prime times out). A new source token
+        // must never inherit the previous source's retained image as proof.
+        let removeDisplayedImage = requestedRemoval || sourceFrameLock.withLock {
+            sourceFrameReadiness.installedSource != clearedSource
+        }
+        var primeSource = initialPrime
+        guard let media = sourceFrameLock.withLock({ () -> VideoSourceFrameReadiness.MediaToken? in
+            if sourceFrameReadiness.isPaused || !sourceFrameReadiness.playbackStarted {
+                guard let source = sourceFrameReadiness.installedSource else { return nil }
+                if primeSource == nil { primeSource = sourceFrameReadiness.claimPrime(for: source.url) }
+                // Preserve a ready image or an already claimed/finished prime.
+                // A media reset alone must never refill the per-source budget.
+                guard primeSource == source else { return nil }
+            } else if let claimed = primeSource {
+                sourceFrameReadiness.finishPrime(claimed)
+                primeSource = nil
+            }
+            return sourceFrameReadiness.beginMedia(requiresImageRemoval: removeDisplayedImage)
+        }) else { return }
+        rebuildOnResume = false
         cancelSourceFramePrime()
         recoveryWorkItem?.cancel()
         recoveryWorkItem = nil
@@ -831,23 +948,7 @@ final class VideoRenderer: @unchecked Sendable {
         nextOutput = nil
         ptsOffset = .zero
         lastEnqueuedEnd = .zero
-        // Paused/idle first-frame preparation needs its own bounded path. If
-        // this rebuild did not explicitly claim it, preserve the caller's rate.
-        CMTimebaseSetTime(timebase, time: .zero)
-        if primeSource == nil {
-            let shouldPrime = sourceFrameLock.withLock { () -> Bool in
-                guard let source = sourceFrameReadiness.installedSource else { return false }
-                return (sourceFrameReadiness.isPaused || !sourceFrameReadiness.playbackStarted)
-                    && !sourceFrameReadiness.isReady(for: source.url)
-            }
-            if shouldPrime {
-                sourceFrameLock.withLock { sourceFrameReadiness.finishPrimeRequest() }
-                primeSource = sourceFrameLock.withLock { sourceFrameReadiness.claimPrimeForInstalledSource() }
-            }
-        }
-        guard let media = sourceFrameLock.withLock({
-            sourceFrameReadiness.beginMedia(requiresImageRemoval: removeDisplayedImage)
-        }) else { return }
+        CMTimebaseSetRate(timebase, rate: 0)
         if primeSource == media.source {
             primeMedia = media
             primeSampleCount = 0
@@ -860,17 +961,11 @@ final class VideoRenderer: @unchecked Sendable {
             queue.asyncAfter(deadline: deadline, execute: expiry)
         }
 
-        if removeDisplayedImage {
-            removeOldImage(for: MediaReset(media: media, generation: generation, isPrime: primeSource != nil))
-        } else {
-            // Same-source recovery keeps the retained frame visible; only new
-            // samples will replace it. Do not flash poster or black content.
-            sourceFrameLock.withLock { sourceFrameReadiness.didRemoveOldImage(media) }
-            installCurrentReader(for: media)
-        }
+        removeOldImage(for: MediaReset(media: media, generation: generation,
+                                       isPrime: primeSource != nil, removeImage: removeDisplayedImage))
     }
 
-    private func removeOldImage(for reset: MediaReset) {
+    private func removeOldImage(for reset: MediaReset, backgroundPrepared: Bool = false) {
         guard isRunning, playbackGeneration == reset.generation,
               sourceFrameLock.withLock({ sourceFrameReadiness.isCurrentMedia(reset.media) }) else { return }
         // Coalesce resets while a previous flush is still completing. Otherwise
@@ -880,23 +975,19 @@ final class VideoRenderer: @unchecked Sendable {
             pendingMediaReset = reset
             return
         }
-        imageRemovalInFlight = true
-        // 即将移除当前显示帧：恢复半透明与底图可见，防止新帧就绪前闪黑。
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isRunning,
-                  self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentMedia(reset.media) && !self.sourceFrameReadiness.layerReady }) else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.displayLayer.isOpaque = false
-            if self.backgroundFrameLayer.contents != nil {
-                self.backgroundFrameLayer.opacity = 1
+        if reset.removeImage && !backgroundPrepared {
+            // Commit the fallback before dropping the old frame. Never wait on
+            // main from the render queue: stop() can synchronously wait on us.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentMedia(reset.media) }) else { return }
+                self.restoreBackground(for: reset.media)
+                CATransaction.flush()
+                self.queue.async { [weak self] in self?.removeOldImage(for: reset, backgroundPrepared: true) }
             }
-            CATransaction.commit()
+            return
         }
-        // SDK AVFoundation.apinotes explicitly imports the selector as
-        // flush(removingDisplayedImage:completionHandler:), available macOS 14.
-        // Merely flush() preserves the old displayed image/ready flag.
-        renderer.flush(removingDisplayedImage: true, completionHandler: { [weak self] in
+        imageRemovalInFlight = true
+        let completed: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.queue.async { [weak self] in
                 guard let self else { return }
@@ -910,14 +1001,22 @@ final class VideoRenderer: @unchecked Sendable {
                       self.sourceFrameLock.withLock({ self.sourceFrameReadiness.didRemoveOldImage(reset.media) }) else { return }
                 // A timed-out prime must not start reading from a late flush callback.
                 if reset.isPrime, self.primeMedia != reset.media { return }
+                self.clearedSource = reset.media.source
                 self.installCurrentReader(for: reset.media)
             }
-        })
+        }
+        if reset.removeImage {
+            renderer.flush(removingDisplayedImage: true, completionHandler: completed)
+        } else {
+            // Retaining the image still requires dropping queued old timestamps.
+            renderer.flush(removingDisplayedImage: false, completionHandler: completed)
+        }
     }
 
-    /// Called only AFTER this media generation's remove-displayed-image flush.
+    /// Called only AFTER this media generation's flush.
     private func installCurrentReader(for media: VideoSourceFrameReadiness.MediaToken) {
         if primeHasExpired(for: media) { finishSourceFramePrime(for: media); return }
+        if primeMedia == nil, isPaused { refreshPausedFrame(); return }
         guard let reader = try? AVAssetReader(asset: asset) else {
             extLog("  [Renderer] 重建时创建 reader 失败 — 保留静态底图")
             scheduleRecovery(reason: "创建 reader 失败")
@@ -934,6 +1033,8 @@ final class VideoRenderer: @unchecked Sendable {
             return
         }
         if primeHasExpired(for: media) { finishSourceFramePrime(for: media); return }
+        CMTimebaseSetTime(timebase, time: .zero)
+        setPlaybackRate(1.0)
         // The one-shot prime never preloads a second decoder/reader or loops.
         if primeMedia == nil { prepareNextReader() }
         feedFromCurrentReader(media: media)
@@ -944,7 +1045,7 @@ final class VideoRenderer: @unchecked Sendable {
     private func prepareNextReader() {
         let generation = playbackGeneration
         queue.async { [weak self] in
-            guard let self, isRunning, playbackGeneration == generation else { return }
+            guard let self, isRunning, playbackGeneration == generation, !isPaused else { return }
 
             let nextURL = variantSelector?()
             if let nextURL, nextURL != asset.url {
@@ -960,7 +1061,7 @@ final class VideoRenderer: @unchecked Sendable {
                     guard let self else { return }
                     nonisolated(unsafe) let loadedTrack = track
                     queue.async { [weak self] in
-                        guard let self, isRunning, playbackGeneration == generation else { return }
+                        guard let self, isRunning, playbackGeneration == generation, !isPaused else { return }
                         preloadTask = nil
                         installNextReader(asset: newAsset, track: loadedTrack)
                     }
@@ -989,7 +1090,7 @@ final class VideoRenderer: @unchecked Sendable {
     /// 在循环边界处交换到预加载的 next reader。
     /// 使用时间偏移实现无缝继续 — 无需 flush，无需重置 timebase。
     private func swapToNextReader() {
-        guard isRunning else { return }
+        guard isRunning, !isPaused else { return }
         renderer.stopRequestingMediaData()
         playbackGeneration &+= 1
         preloadTask?.cancel()
@@ -1011,7 +1112,6 @@ final class VideoRenderer: @unchecked Sendable {
                 applyAspectFillLayout(for: no.track)
                 generateBackgroundFrame(for: nrAsset)
                 recreatePlayback()
-                CMTimebaseSetRate(timebase, rate: isPaused ? 0 : 1)
                 extLog("  [Renderer] 已切换变体: \(nrAsset.url.lastPathComponent)")
                 return
             }
@@ -1047,7 +1147,19 @@ final class VideoRenderer: @unchecked Sendable {
 
     // MARK: - Playback Loop（播放循环）
 
+    /// Stop callbacks immediately but keep a usable short-pause reader. A
+    /// queued callback (including a loop swap) may outlive stopRequesting.
+    private func suspendFeed() {
+        guard !feedSuspended else { return }
+        feedSuspended = true
+        renderer.stopRequestingMediaData()
+        playbackGeneration &+= 1
+        preloadTask?.cancel()
+        preloadTask = nil
+    }
+
     private func feedFromCurrentReader(media: VideoSourceFrameReadiness.MediaToken) {
+        feedSuspended = false
         let generation = playbackGeneration
         renderer.requestMediaDataWhenReady(on: queue) { [weak self] in
             guard let self, isRunning else {
@@ -1055,6 +1167,7 @@ final class VideoRenderer: @unchecked Sendable {
                 return
             }
             guard playbackGeneration == generation else { return }
+            if primeMedia == nil, isPaused { suspendFeed(); return }
             guard sourceFrameLock.withLock({ sourceFrameReadiness.isCurrentMedia(media) }) else {
                 renderer.stopRequestingMediaData()
                 return
@@ -1075,6 +1188,7 @@ final class VideoRenderer: @unchecked Sendable {
             }
 
             while renderer.isReadyForMoreMediaData {
+                if primeMedia == nil, isPaused { suspendFeed(); return }
                 if primeHasExpired(for: media) { finishSourceFramePrime(for: media); return }
                 // Backpressure is only a feeding limit, NEVER readiness proof.
                 // Only displayable samples consume the budget; a corrupt stream
@@ -1118,14 +1232,21 @@ final class VideoRenderer: @unchecked Sendable {
                     // its first real frame within the deadline. The 2s deadline
                     // bounds a genuinely corrupt stream.
                     if primeMedia == media, displayable { primeSampleCount += 1 }
-                    let preflight: (isCurrent: Bool, oldImageRemoved: Bool, firstFrameEnqueued: Bool)? =
+                    let preflight: (paused: Bool, oldImageRemoved: Bool, firstFrameEnqueued: Bool)? =
                         sourceFrameLock.withLock {
                             guard sourceFrameReadiness.isCurrentMedia(media) else { return nil }
-                            return (true, sourceFrameReadiness.oldImageRemoved,
+                            return (sourceFrameReadiness.isPaused, sourceFrameReadiness.oldImageRemoved,
                                     sourceFrameReadiness.firstFrameEnqueued)
                         }
                     guard let preflight else {
                         renderer.stopRequestingMediaData()
+                        return
+                    }
+                    if primeMedia == nil, preflight.paused {
+                        // copyNextSampleBuffer already advanced past a possibly
+                        // essential reference sample. Resume from an IDR instead.
+                        rebuildOnResume = true
+                        suspendFeed()
                         return
                     }
                     guard preflight.oldImageRemoved else {
@@ -1160,6 +1281,7 @@ final class VideoRenderer: @unchecked Sendable {
                         DispatchQueue.main.async { [weak self] in self?.refreshSourceFrameReadiness() }
                     }
                 } else {
+                    if primeMedia == nil, isPaused { suspendFeed(); return }
                     // A one-shot prime must not advance to the next loop or retry.
                     if primeMedia == media {
                         releasePrimeReaders()
@@ -1228,23 +1350,15 @@ final class VideoRenderer: @unchecked Sendable {
             // recovery retry loop while the user's pause intent is in force.
             finishSourceFramePrime(for: media)
             sourceFrameLock.withLock { sourceFrameReadiness.invalidateMedia() }
+            DispatchQueue.main.async { [weak self] in self?.restoreBackground(for: nil) }
             playbackGeneration &+= 1
             extLog("  [Renderer] 首帧 prime 失败，保留暂停/底图: \(reason)")
             return
         }
         sourceFrameLock.withLock { sourceFrameReadiness.invalidateMedia() }
+        DispatchQueue.main.async { [weak self] in self?.restoreBackground(for: nil) }
         renderer.stopRequestingMediaData()
         renderer.flush()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isRunning else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            self.displayLayer.isOpaque = false
-            if self.backgroundFrameLayer.contents != nil {
-                self.backgroundFrameLayer.opacity = 1
-            }
-            CATransaction.commit()
-        }
         currentReader?.cancelReading()
         nextReader?.cancelReading()
         currentReader = nil
@@ -1255,6 +1369,7 @@ final class VideoRenderer: @unchecked Sendable {
         preloadTask = nil
         playbackGeneration &+= 1
         CMTimebaseSetRate(timebase, rate: 0.0)
+        guard !finishFade(), !isPaused else { return }
         let generation = playbackGeneration
         switch recoveryPolicy.recordFailure() {
         case .stop:
@@ -1264,11 +1379,8 @@ final class VideoRenderer: @unchecked Sendable {
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.isRunning, self.playbackGeneration == generation else { return }
                 self.recoveryWorkItem = nil
+                guard !self.finishFade(), !self.isPaused else { return }
                 self.recreatePlayback(removeDisplayedImage: false)
-                // Image-removing flush is asynchronous; currentReader is still
-                // nil here even for a healthy rebuild. Restore intent now rather
-                // than leaving normal recovery permanently frozen at rate zero.
-                CMTimebaseSetRate(self.timebase, rate: self.isPaused ? 0.0 : 1.0)
             }
             recoveryWorkItem = work
             queue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -1293,7 +1405,7 @@ final class VideoRenderer: @unchecked Sendable {
     private func inflightCoverTask(for url: URL) -> Task<Void, Never>? {
         imageTaskLock.lock()
         defer { imageTaskLock.unlock() }
-        return coverImageURL == url ? coverImageTask : nil
+        return coverSource?.url == url ? coverImageTask : nil
     }
 
     private func cachedPosterImage(for url: URL) -> CGImage? {
@@ -1382,13 +1494,14 @@ final class VideoRenderer: @unchecked Sendable {
     /// 用户点了新壁纸就立刻把它的首帧盖上去。旧视频帧仍在 displayLayer 里，
     /// 但被这张遮片挡住，直到新源真实出帧（reveal）后移除。
     /// 生成失败时不动遮片：宁可继续显示旧帧，也不要闪黑。
-    private func showReplacementCover(for videoURL: URL) {
+    private func showReplacementCover(for source: VideoSourceFrameReadiness.SourceToken) {
+        let videoURL = source.url
         imageTaskLock.lock()
         coverImageGeneration &+= 1
         let generation = coverImageGeneration
         let oldTask = coverImageTask
         coverImageTask = nil
-        coverImageURL = videoURL
+        coverSource = source
         let reusableImage = cachedPoster?.url == videoURL ? cachedPoster?.image : nil
         imageTaskLock.unlock()
         oldTask?.cancel()
@@ -1400,11 +1513,7 @@ final class VideoRenderer: @unchecked Sendable {
                 let current = self.coverImageGeneration == generation
                 self.imageTaskLock.unlock()
                 guard current else { return }
-                let stillRequested = self.sourceFrameLock.withLock { () -> Bool in
-                    guard let requested = self.sourceFrameReadiness.requestedSource else { return false }
-                    return requested.url == videoURL
-                }
-                guard stillRequested, self.isRunning else { return }
+                guard self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentRequest(source) }) else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.replacementCoverLayer.contents = reusableImage
@@ -1435,11 +1544,7 @@ final class VideoRenderer: @unchecked Sendable {
                 self.imageTaskLock.unlock()
                 guard current else { return }
                 // 期间又切了一张，或者这个请求已经不是当前源 → 不要盖错图。
-                let stillRequested = self.sourceFrameLock.withLock { () -> Bool in
-                    guard let requested = self.sourceFrameReadiness.requestedSource else { return false }
-                    return requested.url == videoURL
-                }
-                guard stillRequested, self.isRunning else { return }
+                guard self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isCurrentRequest(source) }) else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 self.replacementCoverLayer.contents = cgImage
@@ -1455,12 +1560,16 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     /// 只在主线程调用（与其它 CALayer 写入一致）。
-    private func clearReplacementCover() {
+    private func clearReplacementCover(for source: VideoSourceFrameReadiness.SourceToken? = nil) {
         imageTaskLock.lock()
+        if let source, source != coverSource {
+            imageTaskLock.unlock()
+            return
+        }
         coverImageGeneration &+= 1
         let oldTask = coverImageTask
         coverImageTask = nil
-        coverImageURL = nil
+        coverSource = nil
         imageTaskLock.unlock()
         oldTask?.cancel()
         CATransaction.begin()
@@ -1471,10 +1580,6 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     // MARK: - Still Frame（静帧）
-
-    private func generateStillFrame() {
-        queue.async { [weak self] in self?.generateStillFrameOnQueue() }
-    }
 
     private func generateStillFrameOnQueue() {
         guard isRunning, let source = sourceFrameLock.withLock({ () -> VideoSourceFrameReadiness.SourceToken? in

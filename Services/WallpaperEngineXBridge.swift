@@ -46,6 +46,28 @@ private func legacyCLICapturePath(for screen: Int) -> String {
     return "/tmp/wallpaperengine-cli-capture-s\(screen).png"
 }
 
+/// 只取当前工程内的预览首帧。不要进入 item 级高清封面缓存或锁屏源。
+private enum WebDesktopPreview {
+    static func jpeg(in root: URL, candidate: URL?) -> Data? {
+        guard root.isFileURL, let candidate, candidate.isFileURL else { return nil }
+        let directory = root.resolvingSymlinksInPath().standardizedFileURL
+        let file = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard file.path.hasPrefix(directory.path + "/"),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 1280
+              ] as CFDictionary) else { return nil }
+        let data = NSMutableData()
+        guard let output = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(output, image, nil)
+        return CGImageDestinationFinalize(output) ? data as Data : nil
+    }
+}
+
 /// Web 实时壁纸预热期间采集的海报候选。
 ///
 /// 分数只用于避开全黑、过曝开场和低信息量转场帧；它不影响实时渲染本身。
@@ -278,7 +300,9 @@ final class WallpaperEngineXBridge: ObservableObject {
     // MARK: - Published State
 
     /// 当前是否由 wallpaper-wgpu 接管桌面壁纸
-    @Published private(set) var isControllingExternalEngine = false
+    @Published private(set) var isControllingExternalEngine = false {
+        didSet { if oldValue != isControllingExternalEngine { desktopPresentationChanged() } }
+    }
     @Published private(set) var isExternalPaused = false
     /// 每次每屏渲染状态变化时递增，供依赖具体壁纸路径的 UI 刷新。
     @Published private(set) var renderStateChangeCount: UInt64 = 0
@@ -288,7 +312,14 @@ final class WallpaperEngineXBridge: ObservableObject {
     // MARK: - 进程管理
 
     /// 每个屏幕的 wallpaper-wgpu 进程信息（key = screenID）
-    private var screenProcesses: [String: ScreenProcessInfo] = [:]
+    private var screenProcesses: [String: ScreenProcessInfo] = [:] {
+        didSet { if oldValue.keys != screenProcesses.keys { desktopPresentationChanged() } }
+    }
+
+    private func desktopPresentationChanged() {
+        guard BackgroundRuntimeRole.isHelper, !BackgroundRuntimeRole.isIsolatedTest else { return }
+        LockScreenWallpaperService.shared.scheduleDesktopOwnershipUpdate()
+    }
     /// 渲染器运行期健康巡检循环（alpha 卡死 / 外部 SIGSTOP / 残留 overlay 遮挡）。
     private var rendererHealthLoop: Task<Void, Never>?
     /// 巡检日志节流（key = 事件:screenID，60s 内同类只记一次）。
@@ -350,10 +381,13 @@ final class WallpaperEngineXBridge: ObservableObject {
         let info: ScreenProcessInfo
         let state: ScreenRenderState?
     }
-    private var activeRenderKind: RenderKind?
+    private var activeRenderKind: RenderKind? {
+        didSet { if oldValue != activeRenderKind { desktopPresentationChanged() } }
+    }
     private var screenRenderStates: [String: ScreenRenderState] = [:] {
         didSet {
             renderStateChangeCount &+= 1
+            desktopPresentationChanged()
         }
     }
     /// 每个进程的终止 watchdog（key = pid）
@@ -375,8 +409,8 @@ final class WallpaperEngineXBridge: ObservableObject {
     private var launchGeneration: UInt64 = 0
     /// 烘焙静态资源同步代次：新的 setWallpaper 会递增，旧后台任务自动作废
     private var bakedStaticUpdateGeneration: UInt64 = 0
-    /// 交替写烘焙静态图，避免 macOS 因路径不变缓存旧图
-    private var bakedStaticDesktopSlot = 0
+    /// 预览和高清图分开轮换，各工程之间不干扰。
+    private var desktopSlots: [String: Int] = [:]
     /// Web 海报收尾令牌（按屏）。每次 scheduleWebPosterCapture 给目标屏换新令牌；
     /// 旧收尾任务在每个 await 之后核对，令牌变了就既不写桌面也不发 goOpaque，
     /// 防止 A 的海报晚到盖掉 B、或 A 的 goOpaque 打到 B 的新窗口上。
@@ -388,8 +422,6 @@ final class WallpaperEngineXBridge: ObservableObject {
     /// 菜单栏 backdrop 懒采样约 10s 一次，转不透明会挂起壁纸层；
     /// 此前写完 1s 就转，采样节拍没到 → 菜单栏停在上一张。留出 1.5 个采样周期。
     private static let webOpaqueHoldAfterDesktopWrite: UInt64 = 15_000_000_000
-    /// 写桌面后读回确认 desktopImageURL 的最长等待。
-    private static let webDesktopReadbackTimeout: TimeInterval = 2
 
     // MARK: - 线程安全的进程终止事件管道
 
@@ -2903,15 +2935,15 @@ final class WallpaperEngineXBridge: ObservableObject {
         crossTypeRequest: WallpaperCrossTypeTransitionCoordinator.RequestToken,
         samplingReady: Bool = false
     ) async throws {
-        guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens,
-            token: token, crossTypeRequest: crossTypeRequest) else { return }
+        guard targetScreens.contains(where: { isWebPosterFinalizeCurrent(path: path, targetScreens: [$0],
+            token: token, crossTypeRequest: crossTypeRequest) }) else { return }
         if samplingReady {
             try await Task.sleep(nanoseconds: Self.webOpaqueHoldAfterDesktopWrite)
         }
         for screen in targetScreens {
-            guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens,
+            guard isWebPosterFinalizeCurrent(path: path, targetScreens: [screen],
                 token: token, crossTypeRequest: crossTypeRequest),
-                  let index = Self.legacyCLIScreenIndex(for: screen) else { return }
+                  let index = Self.legacyCLIScreenIndex(for: screen) else { continue }
             _ = await sendGoOpaqueToWebDaemon(screen: index)
         }
     }
@@ -2924,6 +2956,10 @@ final class WallpaperEngineXBridge: ObservableObject {
     ) -> Bool {
         let screenIDs = Set(targetScreens.map(\.wallpaperScreenIdentifier))
         guard !isTerminating, !Task.isCancelled, !screenIDs.isEmpty,
+              targetScreens.allSatisfy({ target in NSScreen.screens.contains {
+                  $0.wallpaperScreenIdentifier == target.wallpaperScreenIdentifier &&
+                  $0.wallpaperScreenFingerprint == target.wallpaperScreenFingerprint
+              } }),
               isCurrentWebWallpaper(path: path, on: screenIDs) else { return false }
         return screenIDs.allSatisfy {
             webPosterFinalizeTokens[$0] == token
@@ -3881,7 +3917,11 @@ final class WallpaperEngineXBridge: ObservableObject {
         path: String, targetScreens: [NSScreen],
         crossTypeRequest: WallpaperCrossTypeTransitionCoordinator.RequestToken
     ) async throws {
-        guard !targetScreens.isEmpty else { return }
+        let targetScreens = targetScreens.filter {
+            WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(crossTypeRequest, on: $0)
+                && isCurrentWebWallpaper(path: path, on: [$0.wallpaperScreenIdentifier])
+        }
+        guard !targetScreens.isEmpty, !isTerminating, !Task.isCancelled else { return }
         let token = UUID()
         for screen in targetScreens { webPosterFinalizeTokens[screen.wallpaperScreenIdentifier] = token }
         defer {
@@ -3892,23 +3932,52 @@ final class WallpaperEngineXBridge: ObservableObject {
         let contentRoot = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: URL(fileURLWithPath: path))
         let record = webPosterRecord(for: contentRoot)
         let cacheItemID = record?.item.id ?? SceneOfflineBakeService.stableOrphanCacheItemID(contentRootPath: contentRoot.path)
-        var posterURL: URL?
-        var bakedVideo: (url: URL, itemID: String)?
-        if let record, let artifact = SceneOfflineBakeService.usableArtifact(from: record) {
-            let videoURL = URL(fileURLWithPath: artifact.videoPath)
-            bakedVideo = (videoURL, record.item.id)
-            posterURL = await ensureSceneBakePosterAndNotify(itemID: record.item.id, videoURL: videoURL)
-        } else {
-            posterURL = VideoThumbnailCache.shared.cachedSceneBakePosterFileURLIfExists(itemID: cacheItemID)
-            if posterURL == nil {
+        let bakedVideo = SceneOfflineBakeService.usableArtifact(from: record).map {
+            (url: URL(fileURLWithPath: $0.videoPath), itemID: cacheItemID)
+        }
+        var posterURL = VideoThumbnailCache.shared.cachedSceneBakePosterFileURLIfExists(
+            itemID: cacheItemID, forLocalVideo: bakedVideo?.url)
+        // 解码与高清采样并行。高清就绪后，即使预览解码较迟也不能降级。
+        var previewTask: Task<Void, Never>?
+        if posterURL == nil, targetScreens.contains(where: { DesktopWallpaperSyncManager.permitsWrite(to: $0) }) {
+            previewTask = Task { @MainActor [weak self] in
+                let jpeg = await Task.detached(priority: .userInitiated) {
+                    WebDesktopPreview.jpeg(in: contentRoot, candidate: MediaItem.resolveLocalWorkshopPreviewImage(from: contentRoot))
+                }.value
+                guard let self, let jpeg, !Task.isCancelled else { return }
+                let screens = targetScreens.filter {
+                    self.isWebPosterFinalizeCurrent(path: path, targetScreens: [$0], token: token, crossTypeRequest: crossTypeRequest)
+                        && DesktopWallpaperSyncManager.permitsWrite(to: $0)
+                }
+                guard !screens.isEmpty else { return }
+                let preview = self.desktopSlot(for: path, preview: true, fileExtension: "jpg")
+                do {
+                    try jpeg.write(to: preview, options: .atomic)
+                    _ = self.submitDesktopCover(preview, targetScreens: screens) { [weak self] screen in
+                        self?.isWebPosterFinalizeCurrent(path: path, targetScreens: [screen], token: token,
+                            crossTypeRequest: crossTypeRequest) == true
+                    }
+                } catch {
+                    AppLogger.warn(.wallpaper, "[WebPoster] 临时预览不可用", metadata: ["error": error.localizedDescription])
+                }
+            }
+        }
+        defer { previewTask?.cancel() }
+        var samplingReady = false
+        do {
+            if let bakedVideo {
+                posterURL = await ensureSceneBakePosterAndNotify(itemID: bakedVideo.itemID, videoURL: bakedVideo.url) ?? posterURL
+            } else if posterURL == nil {
                 posterURL = try await captureWebPoster(
                     path: path, contentRoot: contentRoot, cacheItemID: cacheItemID,
                     targetScreens: targetScreens, token: token, crossTypeRequest: crossTypeRequest
                 )
             }
-        }
-        var samplingReady = false
-        do {
+            if posterURL != nil { previewTask?.cancel() }
+            let targetScreens = targetScreens.filter {
+                isWebPosterFinalizeCurrent(path: path, targetScreens: [$0], token: token, crossTypeRequest: crossTypeRequest)
+            }
+            guard !targetScreens.isEmpty else { return }
             if bakedVideo != nil || posterURL != nil {
                 let writtenPosterURL = try await syncWebPosterToStaticTargets(
                     posterURL, path: path, targetScreens: targetScreens, token: token,
@@ -3923,8 +3992,11 @@ final class WallpaperEngineXBridge: ObservableObject {
                 } else {
                     extensionSourcePublished = false
                 }
-                samplingReady = VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled
-                    && (writtenPosterURL != nil || extensionSourcePublished)
+                if let writtenPosterURL {
+                    samplingReady = await DesktopWallpaperSyncManager.shared.confirmed(writtenPosterURL, on: targetScreens)
+                } else {
+                    samplingReady = VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled && extensionSourcePublished
+                }
             }
         } catch {
             // A failed extension report must not leave the Web layer translucent forever.
@@ -3949,8 +4021,11 @@ final class WallpaperEngineXBridge: ObservableObject {
         targetScreens: [NSScreen], token: UUID,
         crossTypeRequest: WallpaperCrossTypeTransitionCoordinator.RequestToken
     ) async throws -> URL? {
-        guard let posterScreen = targetScreens.first(where: { $0 == NSScreen.main }) ?? targetScreens.first,
-              let screenIndex = Self.legacyCLIScreenIndex(for: posterScreen) else { return nil }
+        func currentScreens() -> [NSScreen] {
+            targetScreens.filter {
+                isWebPosterFinalizeCurrent(path: path, targetScreens: [$0], token: token, crossTypeRequest: crossTypeRequest)
+            }
+        }
         try await Task.sleep(nanoseconds: 7_000_000_000)
         let fileManager = FileManager.default
         let sampleDirectory = fileManager.temporaryDirectory.appendingPathComponent("WaifuX/WebPosterSamples", isDirectory: true)
@@ -3960,16 +4035,17 @@ final class WallpaperEngineXBridge: ObservableObject {
         try fileManager.createDirectory(at: sampleDirectory, withIntermediateDirectories: true)
         var bestCandidate: WebPosterCaptureCandidate?
         for sampleIndex in 0..<4 {
-            guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens, token: token, crossTypeRequest: crossTypeRequest) else {
+            let screens = currentScreens()
+            guard let posterScreen = screens.first(where: { $0 == NSScreen.main }) ?? screens.first,
+                  let screenIndex = Self.legacyCLIScreenIndex(for: posterScreen) else {
                 throw CancellationError()
             }
             let captureURL = URL(fileURLWithPath: legacyCLICapturePath(for: screenIndex))
             try? fileManager.removeItem(at: captureURL)
             do {
                 let status = try await Self.runLegacyCLIClientCommand(["capture", String(screenIndex)], timeoutSeconds: 3)
-                guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens, token: token, crossTypeRequest: crossTypeRequest) else {
-                    throw CancellationError()
-                }
+                guard isWebPosterFinalizeCurrent(path: path, targetScreens: [posterScreen], token: token,
+                    crossTypeRequest: crossTypeRequest), Self.legacyCLIScreenIndex(for: posterScreen) == screenIndex else { continue }
                 if status == 0, fileManager.fileExists(atPath: captureURL.path) {
                     let sampleURL = sampleDirectory.appendingPathComponent("\(samplePrefix)-\(sampleIndex).png")
                     try fileManager.copyItem(at: captureURL, to: sampleURL)
@@ -3987,16 +4063,12 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             if sampleIndex < 3 { try await Task.sleep(nanoseconds: 1_500_000_000) }
         }
-        guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens, token: token, crossTypeRequest: crossTypeRequest) else {
-            throw CancellationError()
-        }
+        guard !currentScreens().isEmpty else { throw CancellationError() }
         guard let bestCandidate else { return nil }
         let posterURL = await VideoThumbnailCache.shared.wallpaperEnginePosterJPEGFileURL(
             forImageFile: bestCandidate.url, itemID: cacheItemID, forceRegenerate: true
         )
-        guard isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens, token: token, crossTypeRequest: crossTypeRequest) else {
-            throw CancellationError()
-        }
+        guard !currentScreens().isEmpty else { throw CancellationError() }
         if let posterURL, let record = webPosterRecord(for: contentRoot) {
             NotificationCenter.default.post(
                 name: .sceneOfflineBakeThumbnailDidUpdate, object: record.item.id, userInfo: ["thumbnailURL": posterURL]
@@ -4090,7 +4162,7 @@ final class WallpaperEngineXBridge: ObservableObject {
 
     /// Web MP4 烘焙完成时立即复用成片；实时渲染无需重启，锁屏只切换其本地解码源。
     private func syncCompletedWebBakeIfActive(_ artifact: SceneBakeArtifact) {
-        guard activeRenderKind == .web else { return }
+        guard !isTerminating, isControllingExternalEngine else { return }
         guard let record = MediaLibraryService.shared.downloadedItems.first(where: {
             $0.sceneBakeArtifact?.videoPath == artifact.videoPath
                 && $0.sceneBakeArtifact?.renderer == .wallpaperEngineWeb
@@ -4170,7 +4242,10 @@ final class WallpaperEngineXBridge: ObservableObject {
         guard let posterURL,
               isWebPosterFinalizeCurrent(path: path, targetScreens: targetScreens,
                 token: token, crossTypeRequest: crossTypeRequest) else { return nil }
-        return applyBakedStaticImage(posterURL, for: path, targetScreens: targetScreens, updateGeneration: nil)
+        return applyBakedStaticImage(posterURL, for: path, targetScreens: targetScreens, updateGeneration: nil) { [weak self] screen in
+            self?.isWebPosterFinalizeCurrent(path: path, targetScreens: [screen],
+                token: token, crossTypeRequest: crossTypeRequest) == true
+        }
     }
 
     private func isCurrentWebWallpaper(path: String, on screenIDs: Set<String>) -> Bool {
@@ -5632,9 +5707,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         processPendingTermination()
         let state = renderState(for: screen)
         if state?.renderKind == .web {
-            return isControllingExternalEngine
-                && activeRenderKind == .web
-                && Self.isLegacyDaemonRunning
+            return isControllingExternalEngine && Self.activeWebDaemonPID() != nil
         }
 
         let screenID = screen.wallpaperScreenIdentifier
@@ -6352,7 +6425,20 @@ final class WallpaperEngineXBridge: ObservableObject {
         let layer: Int
         let alpha: Double
         let onScreen: Bool
-        let bounds: String
+        let bounds: CGRect
+
+        // CGWindow、CGDisplayBounds 和 AX 都用全局左上角坐标。仅容忍缩放后的点数取整。
+        static func fits(_ frame: CGRect, display: CGRect) -> Bool {
+            !frame.isEmpty && !display.isEmpty && !frame.isInfinite && !display.isInfinite
+                && abs(frame.minX - display.minX) <= 2 && abs(frame.minY - display.minY) <= 2
+                && abs(frame.maxX - display.maxX) <= 2 && abs(frame.maxY - display.maxY) <= 2
+        }
+
+        static func missingDisplays(_ displays: [String: CGRect], windows: [Self], layer: Int) -> [String: CGRect] {
+            displays.filter { _, display in
+                !windows.contains { $0.onScreen && $0.alpha > 0 && $0.layer == layer && fits($0.bounds, display: display) }
+            }
+        }
     }
 
     /// CGWindowList 里该进程的全部顶层窗口。optionAll 才能看到不在当前 Space 的窗口；
@@ -6363,19 +6449,80 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
         return list.compactMap { window in
             guard window[kCGWindowOwnerPID as String] as? Int == Int(pid) else { return nil }
-            let bounds = window[kCGWindowBounds as String] as? [String: Any]
-            let x = (bounds?["X"] as? NSNumber)?.intValue ?? 0
-            let y = (bounds?["Y"] as? NSNumber)?.intValue ?? 0
-            let width = (bounds?["Width"] as? NSNumber)?.intValue ?? 0
-            let height = (bounds?["Height"] as? NSNumber)?.intValue ?? 0
+            let bounds = window[kCGWindowBounds as String] as? [String: Any] ?? [:]
             return DesktopWindowSnapshot(
                 windowID: window[kCGWindowNumber as String] as? Int ?? 0,
                 layer: window[kCGWindowLayer as String] as? Int ?? 0,
                 alpha: window[kCGWindowAlpha as String] as? Double ?? -1,
                 onScreen: window[kCGWindowIsOnscreen as String] as? Bool ?? false,
-                bounds: "\(x),\(y),\(width)x\(height)"
+                bounds: CGRect(dictionaryRepresentation: bounds as CFDictionary) ?? .null
             )
         }
+    }
+
+    private static func accessibilityFrame(_ window: AXUIElement) -> CGRect? {
+        func attribute(_ name: String, type: AXValueType) -> AXValue? {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, name as CFString, &raw) == .success,
+                  let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            let value = raw as! AXValue
+            return AXValueGetType(value) == type ? value : nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard let position = attribute(kAXPositionAttribute, type: .cgPoint),
+              let dimensions = attribute(kAXSizeAttribute, type: .cgSize),
+              AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(dimensions, .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
+    }
+
+    /// Web 共用 daemon。只补救仍由当前请求管理、能唯一对应到离屏窗口的显示器。
+    private func reassertWebWindows(pid: pid_t) {
+        guard BackgroundRuntimeRole.isHelper, !BackgroundRuntimeRole.isIsolatedTest,
+              !isTerminating, !isDisplayAsleep, !Task.isCancelled, isControllingExternalEngine,
+              !VideoWallpaperManager.shared.isScreenLocked else { return }
+        var displays: [String: CGRect] = [:]
+        for screen in NSScreen.screens {
+            let id = screen.wallpaperScreenIdentifier
+            guard let state = renderState(for: screen), state.renderKind == .web,
+                  WallpaperScreenIdentity.fingerprintsMatch(state.screenFingerprint, screen.wallpaperScreenFingerprint),
+                  !sceneHandoffInFlightScreenIDs.contains(id), activeDesktopSamples[id] == nil,
+                  let owner = webCrossTypeRequests[id],
+                  WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(owner, screenID: id),
+                  let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
+            let bounds = CGDisplayBounds(number.uint32Value)
+            if !bounds.isEmpty { displays[id] = bounds }
+        }
+        guard !displays.isEmpty else { return }
+        let layer = Int(CGWindowLevelForKey(isImmersionModeActive ? .screenSaverWindow : .desktopWindow))
+        let before = Self.desktopWindows(ownedBy: pid)
+        let missing = DesktopWindowSnapshot.missingDisplays(displays, windows: before, layer: layer)
+        guard !missing.isEmpty else { return }
+        let trusted = AXIsProcessTrusted()
+        AppLogger.warn(.wallpaper, "Web 壁纸窗口未出现在当前空间", metadata: [
+            "pid": pid, "screens": missing.keys.sorted().joined(separator: ","), "axTrusted": trusted
+        ])
+        // 无授权、列表不可用或窗口归属不明时，由 daemon 自身的 Space 通知处理。
+        guard trusted, !before.isEmpty, Self.activeWebDaemonPID() == pid else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.2)
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
+              let windows = raw as? [AXUIElement] else { return }
+        let frames = windows.compactMap { window in Self.accessibilityFrame(window).map { (window, $0) } }
+        var raised = 0
+        for (_, display) in missing {
+            let candidates = before.filter { DesktopWindowSnapshot.fits($0.bounds, display: display) }
+            let matches = frames.filter { DesktopWindowSnapshot.fits($0.1, display: display) }
+            guard candidates.count == 1, let candidate = candidates.first, !candidate.onScreen,
+                  candidate.layer == layer, candidate.alpha > 0,
+                  matches.count == 1, let window = matches.first?.0 else { continue }
+            if AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success { raised += 1 }
+        }
+        let remaining = DesktopWindowSnapshot.missingDisplays(missing, windows: Self.desktopWindows(ownedBy: pid), layer: layer)
+        AppLogger.debug(.wallpaper, "Web 壁纸窗口恢复复查", metadata: [
+            "pid": pid, "raised": raised, "remaining": remaining.keys.sorted().joined(separator: ",")
+        ])
     }
 
     /// 指定进程是否有至少一个窗口位于当前 Space
@@ -6412,20 +6559,8 @@ final class WallpaperEngineXBridge: ObservableObject {
             Self.raiseRendererProcessWindowsIfNeeded(pid: info.pid)
         }
 
-        let hasActiveWeb = screenRenderStates.values.contains { $0.renderKind == .web }
-            || (screenRenderStates.isEmpty && activeRenderKind == .web)
-        if hasActiveWeb, let daemonPID = Self.activeWebDaemonPID() {
-            let visible = Self.rendererProcessHasOnscreenWindow(pid: daemonPID)
-            if !visible {
-                AppLogger.error(.wallpaper, "Renderer reassert on space change", metadata: [
-                    "role": "web",
-                    "pid": daemonPID,
-                    "screenCount": screenCount,
-                    "displaysHaveSeparateSpaces": separateSpaces,
-                    "onscreen": visible
-                ])
-            }
-            Self.raiseRendererProcessWindowsIfNeeded(pid: daemonPID)
+        if !webRenderScreenIDs.isEmpty, let daemonPID = Self.activeWebDaemonPID() {
+            reassertWebWindows(pid: daemonPID)
         }
     }
 
@@ -6437,11 +6572,8 @@ final class WallpaperEngineXBridge: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(delayNanoseconds))
                 if Task.isCancelled { return }
                 guard let self else { return }
-                let hasActiveWeb = self.screenRenderStates.values.contains { $0.renderKind == .web }
-                    || (self.screenRenderStates.isEmpty && self.activeRenderKind == .web)
-                guard hasActiveWeb, Self.activeWebDaemonPID() == pid else { return }
-                guard !Self.rendererProcessHasOnscreenWindow(pid: pid) else { continue }
-                Self.raiseRendererProcessWindowsIfNeeded(pid: pid)
+                guard !self.webRenderScreenIDs.isEmpty, Self.activeWebDaemonPID() == pid else { break }
+                self.reassertWebWindows(pid: pid)
             }
             self?.rendererWindowGuardTasks.removeValue(forKey: pid)
         }
@@ -6481,8 +6613,17 @@ final class WallpaperEngineXBridge: ObservableObject {
 
     /// 壁纸路径的缓存 key，用于记录最近一次使用的烘焙静态资源路径。
     private static func bakedStaticCacheKey(for path: String) -> String {
-        let hash = abs(path.hashValue)
-        return "baked_static_\(hash)"
+        "baked_static_" + SceneOfflineBakeService.stableOrphanCacheItemID(contentRootPath: path)
+    }
+
+    private func desktopSlot(for path: String, preview: Bool, fileExtension: String) -> URL {
+        let key = Self.bakedStaticCacheKey(for: path) + (preview ? "_preview" : "")
+        let slot = 1 - desktopSlots[key, default: 0]
+        desktopSlots[key] = slot
+        let cacheDir = URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent("Library/Caches/com.waifux.wallpaperengine/baked-static-wallpapers")
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        return cacheDir.appendingPathComponent("\(key)_s\(slot)").appendingPathExtension(fileExtension.isEmpty ? "jpg" : fileExtension)
     }
 
     /// 后台同步已有 scene 烘焙封面。
@@ -6506,6 +6647,10 @@ final class WallpaperEngineXBridge: ObservableObject {
             return
         }
 
+        let owners = targetScreens.reduce(into: [String: UInt64]()) { owners, screen in
+            let id = screen.wallpaperScreenIdentifier
+            owners[id] = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id)
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard self.bakedStaticUpdateGeneration == generation else { return }
@@ -6517,10 +6662,16 @@ final class WallpaperEngineXBridge: ObservableObject {
                 print("[WallpaperEngineXBridge] Scene 烘焙封面读取不到，不更新系统桌面/锁屏")
                 return
             }
+            let remaining = targetScreens.filter { screen in
+                let id = screen.wallpaperScreenIdentifier
+                return self.currentWallpaperPath(for: screen) == path
+                    && owners[id] == WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id)
+            }
+            guard !remaining.isEmpty else { return }
             if self.applyBakedStaticImage(
                 existing,
                 for: path,
-                targetScreens: targetScreens,
+                targetScreens: remaining,
                 updateGeneration: generation
             ) != nil {
                 print("[WallpaperEngineXBridge] ✅ 已使用烘焙静态资源: \(existing.lastPathComponent)")
@@ -6583,15 +6734,16 @@ final class WallpaperEngineXBridge: ObservableObject {
     }
 
     /// 把已有烘焙封面设为系统桌面壁纸。
-    /// - Returns: 真正写入系统桌面的图片 URL；nil 表示本次没有写系统桌面
-    ///   （动态锁屏接管 / 系统壁纸同步关闭 / 文件缺失 / generation 已失效）。
-    ///   调用方可用返回值配合 `waitForDesktopImageApplied` 等待系统生效后再显示渲染器。
+    /// 只返回提交路径。真正可用须等待逐屏读回确认。
     private func applyBakedStaticImage(
         _ imageURL: URL,
         for path: String,
-        targetScreens: [NSScreen]?,
-        updateGeneration: UInt64?
+        targetScreens: [NSScreen],
+        updateGeneration: UInt64?,
+        isCurrent: @escaping @MainActor (NSScreen) -> Bool = { _ in true }
     ) -> URL? {
+        guard !targetScreens.isEmpty, !isTerminating, !Task.isCancelled,
+              targetScreens.allSatisfy({ isCurrent($0) }) else { return nil }
         if let updateGeneration, bakedStaticUpdateGeneration != updateGeneration {
             return nil
         }
@@ -6611,39 +6763,35 @@ final class WallpaperEngineXBridge: ObservableObject {
             return nil
         }
 
+        let slotURL = desktopSlot(for: path, preview: false, fileExtension: imageURL.pathExtension)
+        let applyURL: URL
+        do {
+            try Data(contentsOf: imageURL, options: .mappedIfSafe).write(to: slotURL, options: .atomic)
+            applyURL = slotURL
+        } catch {
+            applyURL = imageURL
+            print("[WallpaperEngineXBridge] ⚠️ 复制烘焙封面到交替路径失败，改用原路径: \(error.localizedDescription)")
+        }
+        return submitDesktopCover(applyURL, targetScreens: targetScreens) { [weak self] screen in
+            guard let self, !self.isTerminating, isCurrent(screen) else { return false }
+            return updateGeneration.map { $0 == self.bakedStaticUpdateGeneration } ?? true
+        }
+    }
+
+    private func submitDesktopCover(_ applyURL: URL, targetScreens: [NSScreen],
+                                    isCurrent: @escaping @MainActor (NSScreen) -> Bool) -> URL? {
         let fillOptions: [NSWorkspace.DesktopImageOptionKey: Any] = [
             .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
             .allowClipping: true
         ]
-        // 交替复制一份再 setDesktop，避免系统缓存固定路径旧图
-        bakedStaticDesktopSlot = 1 - bakedStaticDesktopSlot
-        let cacheDir = URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Caches/com.waifux.wallpaperengine/baked-static-wallpapers")
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let slotURL = cacheDir.appendingPathComponent("\(cacheKey)_s\(bakedStaticDesktopSlot)\(imageURL.pathExtension.isEmpty ? ".jpg" : ".\(imageURL.pathExtension)")")
-        try? FileManager.default.removeItem(at: slotURL)
-        do {
-            try FileManager.default.copyItem(at: imageURL, to: slotURL)
-        } catch {
-            // 复制失败则直接用原文件
-            print("[WallpaperEngineXBridge] ⚠️ 复制烘焙封面到交替路径失败，改用原路径: \(error.localizedDescription)")
-        }
-        let applyURL = FileManager.default.fileExists(atPath: slotURL.path) ? slotURL : imageURL
-
-        var appliedURL: URL?
-        let screens: [NSScreen]
-        if let targetScreens, !targetScreens.isEmpty {
-            screens = targetScreens
-        } else {
-            let active = activeTargetScreens()
-            screens = active.isEmpty ? NSScreen.screens : active
-        }
-        for screen in screens {
+        var submitted = 0
+        for screen in targetScreens {
             do {
-                try NSWorkspace.shared.setDesktopImageURLForAllSpaces(applyURL, for: screen, options: fillOptions)
+                try NSWorkspace.shared.setDesktopImageURLForAllSpaces(applyURL, for: screen, options: fillOptions) {
+                    isCurrent(screen)
+                }
                 DesktopWallpaperSyncManager.shared.registerWallpaperSet(applyURL, for: screen, options: fillOptions)
-                print("[WallpaperEngineXBridge] ✅ 烘焙封面壁纸已设置 (screen: \(screen.localizedName)) source=\(applyURL.lastPathComponent)")
-                appliedURL = applyURL
+                submitted += 1
             } catch {
                 AppLogger.error(.wallpaper, "设置烘焙封面系统壁纸失败", metadata: [
                     "screen": screen.localizedName,
@@ -6653,11 +6801,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 print("[WallpaperEngineXBridge] ⚠️ 设置静态壁纸失败 (screen: \(screen.localizedName)): \(error.localizedDescription)")
             }
         }
-        if appliedURL != nil {
-            // poster 已写入系统壁纸。Scene 窗口由渲染器在 show 时以不透明方式
-            // 创建（不再走 alpha=0.99999 半透明契约）；Web/视频端仍各自保持既有行为。
-        }
-        return appliedURL
+        return submitted == targetScreens.count ? applyURL : nil
     }
 
     /// 读取图片平均亮度（0~255）。用于拒绝把「首帧还是黑的」poster 写成桌面底图：
@@ -7839,7 +7983,7 @@ extension WallpaperEngineXBridge {
                 if useSystemDesktop && !useExtensionSource {
                     let desktopStarted = Date()
                     let ok = await SceneOfflineBakeService.applyTransitionPosterAsSystemDesktop(
-                        url, screens: [screen], reason: "sceneHandoff"
+                        url, screens: [screen], reason: "sceneHandoff", isCurrent: isCurrent
                     )
                     guard isCurrent() else { endSceneHandoff(tx); return nil }
                     AppLogger.error(.wallpaper, "[SceneHandoff] 过渡图写系统桌面", metadata: [

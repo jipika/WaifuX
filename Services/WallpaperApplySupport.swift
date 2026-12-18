@@ -39,6 +39,8 @@ struct WallpaperApplyProgressState: Equatable, Sendable {
 struct WallpaperTransitionOwnership: Sendable {
     private var generations: [String: UInt64] = [:]
 
+    func generation(for screenID: String) -> UInt64 { generations[screenID] ?? 0 }
+
     mutating func begin(screenIDs: Set<String>) -> [String: UInt64] {
         var request: [String: UInt64] = [:]
         for id in screenIDs {

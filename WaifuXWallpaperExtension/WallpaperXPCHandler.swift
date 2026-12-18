@@ -91,11 +91,9 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
     private let ownedContextLock = NSLock()
     private var ownedContexts: [UInt32: UInt64] = [:]
     private var connectionInvalidated = false
-    private var connectionPresentationMode: String?
-    private var previousPresentationMode = "default"
-    /// 上次收到 presentationMode == "locked" 的时间。用于防止 screenIsUnlocked
-    /// DistributedNotification 偶发丢失导致 isScreenLocked 永久卡死。
-    private var lastLockedUpdate: Date = .distantPast
+    // An update may precede the first acquire. Never apply the last mode from
+    // an unrelated display or a previously invalidated context to a new one.
+    private var pendingPresentation: (wallpaperID: String?, displayID: UInt32?, mode: String)?
 
     /// 本连接是否服务过至少一个 XPC 方法。SpiralRecovery 用它区分
     /// 「agent 空转的空连接」与「服务过方法的正常断开」。
@@ -121,10 +119,13 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
         guard !connectionInvalidated else { return nil }
         let generation = WallpaperState.shared.beginContextSetup(context)
         ownedContexts[context.contextId] = generation
-        if let mode = connectionPresentationMode {
+        if let pending = pendingPresentation,
+           pending.wallpaperID == nil || pending.wallpaperID == context.wallpaperID,
+           pending.displayID == nil || pending.displayID == context.displayID {
             WallpaperState.shared.updatePresentationRoles(ownedBy: ownedContexts,
-                wallpaperID: context.wallpaperID, displayID: context.displayID, mode: mode)
+                wallpaperID: context.wallpaperID, displayID: context.displayID, mode: pending.mode)
         }
+        pendingPresentation = nil
         return generation
     }
 
@@ -652,9 +653,9 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
                 let committed = WallpaperState.shared.commitRenderer(contextId: contextId, generation: generation, renderer: renderer, videoID: instanceID)
                 guard committed.committed else { renderer.stop(); return }
                 committed.previous?.stop()
-                renderer.start()
-                // 应用当前 policy，避免锁屏/暂停状态下新 renderer 自动播放。
+                // Set pause intent before start, including acquire during display sleep.
                 WaifuXWallpaperExtension.recomputeAndApplyPolicy()
+                renderer.start()
                 writeSnapshotCacheIfPossible(videoURL: videoURL, videoID: instanceID, displayID: displayID, rootLayer: rootLayer)
                 WallpaperPrefs.shared.setActive(true)
                 extLog("  [Acquire] ✅ 本地回退渲染已启动 display=\(displayID) video=\(videoURL.lastPathComponent)")
@@ -740,10 +741,8 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
                 let committed = WallpaperState.shared.commitRenderer(contextId: contextId, generation: generation, renderer: renderer, videoID: instanceID)
                 guard committed.committed else { renderer.stop(); return }
                 committed.previous?.stop()
-                renderer.start()
-                // 应用当前 policy（可能正处于锁屏 / userPaused / display paused 等暂停状态），
-                // 否则新 renderer 会一直满速跑到下一次 update() 才被拉回。
                 WaifuXWallpaperExtension.recomputeAndApplyPolicy()
+                renderer.start()
                 writeSnapshotCacheIfPossible(videoURL: pendingURL, videoID: instanceID, displayID: displayID, rootLayer: rootLayer)
                 WallpaperPrefs.shared.setActive(true)
                 extLog("  [Acquire] ✅ 待处理视频渲染已启动 display=\(displayID) video=\(pendingURL.lastPathComponent)")
@@ -1088,78 +1087,26 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
             }
         }
 
-        // Attribute raw mode only to contexts owned by this XPC connection and
-        // addressed by this update; never infer desktop from process-global mode.
+        // Raw modes are role hints, not session transitions. Desktop and lock
+        // connections can both deliver stale updates during a handoff.
         ownedContextLock.lock()
-        connectionPresentationMode = presentationMode
+        if ownedContexts.isEmpty, !connectionInvalidated {
+            pendingPresentation = (wallpaperIDString, geometry.displayID, presentationMode)
+        }
         WallpaperState.shared.updatePresentationRoles(ownedBy: ownedContexts,
             wallpaperID: wallpaperIDString, displayID: geometry.displayID, mode: presentationMode)
-        ownedContextLock.unlock()
-
-        if presentationMode == "locked" {
-            WallpaperState.shared.isScreenLocked = true
-            lastLockedUpdate = Date()
-        } else if presentationMode == "active",
-                  WallpaperState.shared.isScreenLocked,
-                  Date().timeIntervalSince(lastLockedUpdate) > 3.0 {
-            // 自愈：screenIsUnlocked DistributedNotification 偶发会丢失，导致 isScreenLocked
-            // 卡死为 true，桌面壁纸永远走 "locked" policy 不再播放。
-            // 看到 presentationMode 持续 active 超过 3s 就强制清除，恢复桌面播放。
-            WallpaperState.shared.isScreenLocked = false
-            extLog("[Update] 自愈：presentationMode 持续 active，强制清 isScreenLocked")
-        }
-        // 注意：不在每个 active update 都设置 isScreenLocked = false。
-        // screenIsLocked/screenIsUnlocked 的 DistributedNotification 才是锁屏状态的正确信源；
-        // WallpaperAgent 在锁屏过渡期间会发 update("active")，此时不应该立刻覆盖 isScreenLocked。
-
-        let prefs = WallpaperPrefs.shared
-        let hostUnavailable = prefs.isAppHostTerminated
-            && !WallpaperState.shared.isScreenLocked
-            && !WallpaperState.shared.isDisplayAsleep
-        let effectivePresentationMode = PlaybackPolicy.effectivePresentationMode(
-            agentMode: presentationMode,
-            isScreenLocked: WallpaperState.shared.isScreenLocked,
-            hostUnavailable: hostUnavailable
-        )
-        let effectiveActivityState = hostUnavailable ? "active" : activityState
-        // Preserve the agent's raw mode so the unlock notification can remove
-        // the lock override without waiting for another XPC update.
-        if presentationMode != "?" { WallpaperState.shared.presentationMode = presentationMode }
-        if activityState != "?" { WallpaperState.shared.activityState = activityState }
-
-        let power = PowerMonitor.shared.currentState
-        let basePolicy = PlaybackPolicy.compute(
-            presentationMode: effectivePresentationMode,
-            activityState: effectiveActivityState,
-            userPaused: prefs.userPaused,
-            alwaysPauseDesktop: prefs.effectiveAlwaysPauseDesktop,
-            pauseWhenOccluded: false,
-            desktopOccluded: false,
-            powerState: power,
-            pauseOnBattery: prefs.pauseOnBattery
-        )
-
-        let modeChanged = effectivePresentationMode != previousPresentationMode
-        let animated = prefs.effectiveAlwaysPauseDesktop
-            && effectiveActivityState == "active"
-            && modeChanged
-
-        // Per-display policy plus per-connection ownership: a lock-screen update
-        // must not pause or resume an unrelated desktop/preview renderer.
-        ownedContextLock.lock()
         let policyOwners = ownedContexts
         ownedContextLock.unlock()
-        WallpaperState.shared.forEachActiveContext(ownedBy: policyOwners, wallpaperID: wallpaperIDString, displayID: geometry.displayID) { displayID, renderer in
-            let isDisplayPaused = displayID.flatMap { prefs.isDisplayPaused($0) } ?? false
-            let effectivePolicy: PlaybackPolicy = isDisplayPaused ? .paused : basePolicy
-            renderer.applyPolicy(effectivePolicy, animated: animated)
-        }
 
-        previousPresentationMode = effectivePresentationMode
-        extLog(
-            "=== UPDATE === mode: \(presentationMode) -> \(effectivePresentationMode), "
-                + "activity: \(activityState) -> \(effectiveActivityState)"
-        )
+        DispatchQueue.main.async { [presentationMode, activityState] in
+            // Recheck ownership after queueing, including reused context IDs.
+            WallpaperState.shared.forEachActiveContext(ownedBy: policyOwners,
+                wallpaperID: wallpaperIDString, displayID: geometry.displayID) { _, renderer in
+                WaifuXWallpaperExtension.recordAgentHint(for: renderer, mode: presentationMode, activity: activityState)
+            }
+            WaifuXWallpaperExtension.recomputeAndApplyPolicy()
+        }
+        extLog("=== UPDATE === mode: \(presentationMode), activity: \(activityState)")
         reply(nil)
     }
 
@@ -1179,6 +1126,8 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
         let remaining = WallpaperState.shared.activeContextCount
         if remaining == 0 {
             WallpaperPrefs.shared.setActive(false)
+        } else if cleanedCount > 0 {
+            DispatchQueue.main.async { WaifuXWallpaperExtension.recomputeAndApplyPolicy() }
         }
         extLog("=== INVALIDATE === (identifier: \(identifier ?? "nil"), cleaned: \(cleanedCount), remaining: \(remaining))")
         reply(nil)

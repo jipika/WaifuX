@@ -341,6 +341,10 @@ enum SaverSharedCropPrefs {
             cache.withLock { $0 = CacheState() }
             return nil
         }
+        return settings(forDisplayKey: key, at: url)
+    }
+
+    static func settings(forDisplayKey key: String, at url: URL) -> SaverCropSettings? {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         guard let attrs else {
             cache.withLock { $0 = CacheState() }
@@ -359,9 +363,8 @@ enum SaverSharedCropPrefs {
         }
         guard let data = try? Data(contentsOf: url),
               let dict = try? JSONDecoder().decode([String: SaverCropSettings].self, from: data) else {
-            cache.withLock {
-                $0 = CacheState(path: url.path, modificationDate: mtime, fileSize: size, settings: [:])
-            }
+            // 只缓存成功解码的值；权限恢复或瞬时读取失败后，即使文件属性未变也要重试。
+            cache.withLock { $0 = CacheState() }
             return nil
         }
         cache.withLock {
@@ -384,7 +387,7 @@ enum SaverSharedCropPrefs {
 /// 屏保宿主可能在没有 App 环境的情况下启动，这里统一解析真实用户主目录。
 enum SaverHomeDirectory {
     static var url: URL {
-        if let record = getpwuid(getuid()), let path = String(validatingUTF8: record.pointee.pw_dir) {
+        if let record = getpwuid(getuid()), let path = String(validatingCString: record.pointee.pw_dir) {
             return URL(fileURLWithPath: path, isDirectory: true)
         }
         return FileManager.default.homeDirectoryForCurrentUser

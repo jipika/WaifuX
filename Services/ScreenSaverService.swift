@@ -91,7 +91,7 @@ final class ScreenSaverService: ObservableObject {
         let kind: Kind
         /// 屏保真正渲染的文件。
         let renderURL: URL
-        /// 源文件 / 工程目录，仅用于展示与日志。
+        /// 源文件 / 工程目录，仅用于配置与展示。
         let sourceURL: URL
     }
 
@@ -174,7 +174,7 @@ final class ScreenSaverService: ObservableObject {
         guard followsDesktopWallpaper, manualApplyGeneration == nil else { return false }
         guard let candidates = desktopCandidatesByDisplayKey() else {
             invalidatePendingSync()
-            print("[ScreenSaverService] 当前没有可用作屏保的桌面壁纸 (\(reason))，保留现有配置")
+            AppLogger.throttled(.info, .screenSaver, key: "saver.sync.retained", "无可用桌面壁纸，保留屏保配置")
             return false
         }
         if !force, isConfigured(as: candidates) {
@@ -194,24 +194,8 @@ final class ScreenSaverService: ObservableObject {
                     syncTask = nil
                 }
             }
-            do {
-                try await apply(candidates, generation: generation)
-                let titles = candidates.values.map(\.title).sorted().joined(separator: " / ")
-                print("[ScreenSaverService] 屏保已逐屏跟随桌面壁纸 (\(reason)): \(titles)")
-                AppLogger.info(.wallpaper, "[ScreenSaverService] 屏保已同步", metadata: [
-                    "reason": reason,
-                    "titles": titles,
-                    "installed": String(isInstalled)
-                ])
-            } catch is CancellationError {
-                // 桌面壁纸已经再次变化；新任务负责写入最终配置。
-            } catch {
-                print("[ScreenSaverService] 屏保同步失败 (\(reason)): \(error.localizedDescription)")
-                AppLogger.error(.wallpaper, "[ScreenSaverService] 屏保同步失败", metadata: [
-                    "reason": reason,
-                    "error": error.localizedDescription
-                ])
-            }
+            // 自动与手动同步共用 apply 的结果日志；取消时由新任务写入最终配置。
+            try? await apply(candidates, generation: generation)
         }
         return true
     }
@@ -496,7 +480,11 @@ final class ScreenSaverService: ObservableObject {
         guard BackgroundRuntimeRole.isHelper, !BackgroundRuntimeRole.isIsolatedTest else { return }
         let existingURLs = installedManagedSaverURLs
         isInstalled = !existingURLs.isEmpty
-        guard isInstalled, let bundledURL = bundledSaverURL else { return }
+        guard isInstalled else { return }
+        guard let bundledURL = bundledSaverURL else {
+            AppLogger.warn(.screenSaver, "屏保组件刷新跳过：缺少内嵌组件")
+            return
+        }
         let needsRefresh: Bool = {
             if existingURLs.contains(where: { $0 != installedURL }) { return true }
             guard let installedFingerprint = try? fingerprint(of: installedURL),
@@ -508,26 +496,37 @@ final class ScreenSaverService: ObservableObject {
             }
             return installedFingerprint != bundledFingerprint
         }()
-        guard needsRefresh else { return }
+        guard needsRefresh else {
+            AppLogger.info(.screenSaver, "屏保组件无需刷新")
+            return
+        }
         do {
             try installLocally()
-            let build = Bundle(url: bundledURL)?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-            print("[ScreenSaverService] 已安装的屏保组件已刷新到最新构建 \(build)")
-            AppLogger.info(.wallpaper, "[ScreenSaverService] 屏保组件已刷新", metadata: ["build": build])
+            AppLogger.info(.screenSaver, "屏保组件已刷新")
         } catch {
-            print("[ScreenSaverService] 更新已安装屏保组件失败: \(error.localizedDescription)")
-            AppLogger.error(.wallpaper, "[ScreenSaverService] 刷新屏保组件失败", metadata: [
-                "error": error.localizedDescription
-            ])
+            AppLogger.error(.screenSaver, "屏保组件刷新失败", metadata: ["code": (error as NSError).code])
         }
     }
 
     // MARK: - 配置
 
-    /// 把每块屏的桌面壁纸写成按屏条目。本屏候选不可用（未烘焙 / 媒体丢失）时
-    /// 保留该屏上一份条目，宁旧勿黑；顶层字段保留为主屏条目，兼容尚未刷新的
-    /// 旧版屏保组件（它们只读顶层）。屏保立即热重载；未安装组件时也会写。
+    /// 触发原因也可能包含壁纸 ID。正式版只记录状态、数量和数字错误码。
     private func apply(_ candidates: [String: Candidate], generation: UUID) async throws {
+        do {
+            let written = try await writeDesktopEntries(candidates, generation: generation)
+            AppLogger.throttled(.info, .screenSaver, key: "saver.sync.written", "屏保已同步",
+                                metadata: ["written": written, "requested": candidates.count, "installed": isInstalled])
+        } catch {
+            if !(error is CancellationError) {
+                AppLogger.throttled(.error, .screenSaver, key: "saver.sync.failed", "屏保同步失败",
+                                    metadata: ["code": (error as NSError).code])
+            }
+            throw error
+        }
+    }
+
+    /// 不可用的屏保留上一份条目；顶层保留主屏条目兼容旧组件。未安装组件时也会写。
+    private func writeDesktopEntries(_ candidates: [String: Candidate], generation: UUID) async throws -> Int {
         guard !BackgroundRuntimeRole.isIsolatedTest else { throw CancellationError() }
         let previousObject = currentConfigurationObject()
         var entries: [String: Any] = (previousObject?["wallpaperByDisplay"] as? [String: Any]) ?? [:]
@@ -535,10 +534,7 @@ final class ScreenSaverService: ObservableObject {
         var writtenKeys: Set<String> = []
         for key in candidates.keys.sorted() {
             guard let candidate = candidates[key] else { continue }
-            guard fm.fileExists(atPath: candidate.renderURL.path) else {
-                print("[ScreenSaverService] \(key) 的屏保候选媒体丢失，保留现有条目: \(candidate.title)")
-                continue
-            }
+            guard fm.fileExists(atPath: candidate.renderURL.path) else { continue }
             let stagedURL = try await stage(candidate, generation: generation)
             entries[key] = Self.entryObject(for: candidate, stagedURL: stagedURL)
             stagedURLs.append(stagedURL)
@@ -551,6 +547,7 @@ final class ScreenSaverService: ObservableObject {
         }
         try commitWallpaper(primaryEntry: primaryEntry, entries: entries, followsDesktop: true,
                             stagedURLs: stagedURLs, previousObject: previousObject)
+        return writtenKeys.count
     }
 
     private func stage(_ candidate: Candidate, generation: UUID) async throws -> URL {

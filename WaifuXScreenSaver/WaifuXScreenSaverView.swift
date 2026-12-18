@@ -17,6 +17,12 @@ import ScreenSaver
 final class WaifuXScreenSaverView: ScreenSaverView {
 
     private static let logger = Logger(subsystem: "com.waifux.app.screensaver", category: "Rendering")
+    private static let lifecycleLog = Logger(subsystem: "com.waifux.app.screensaver", category: "Lifecycle")
+    private enum Event: String { case start, video, image, suspend, resume, dismiss, stop }
+    private func record(_ event: Event) {
+        guard !isPreview else { return }
+        Self.lifecycleLog.notice("WXSS pid=\(getpid(), privacy: .public) event=\(event.rawValue, privacy: .public)")
+    }
 
     /// 主程序写入配置后广播的通知名。
     static let configurationChangedNotification = Notification.Name("com.waifux.app.screensaver.configurationChanged")
@@ -25,11 +31,9 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     private var configuration: SaverConfiguration?
     private var didLoadWallpaper = false
-    /// 宿主通过 startAnimation / stopAnimation 声明的运行状态。
-    private var isAnimatingWallpaper = false
-    /// 在宿主仍保持 animating 时，由屏保自身因退场/解锁/息屏/遮挡/桌面覆盖而主动暂停解码。
+    private var playbackGate = SaverPlaybackGate()
+    private var isAnimatingWallpaper: Bool { playbackGate.isRunning }
     private var isPlaybackSuspended = false
-    private var resumeAfterReattach = false
     private var isWaitingForLayout = false
     private var wallpaperLoadWorkItem: DispatchWorkItem?
     private var configurationReload: DispatchWorkItem?
@@ -38,11 +42,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
     private var distributedLifecycleObservers: [NSObjectProtocol] = []
     private var workspaceLifecycleObservers: [NSObjectProtocol] = []
     private var windowOcclusionObserver: NSObjectProtocol?
-    private var playbackGate = SaverPlaybackGate(
-        isLegacySaverHost: ProcessInfo.processInfo.processName.lowercased().contains("legacyscreensaver")
-    )
-    private var explicitUnlockObservedAt: Date?
-    private static let staleSessionLockGracePeriod: TimeInterval = 3.0
+    private var sleepRevision: UInt64 = 0
     private var lastNormalizedScreenSize = CGSize.zero
 
     // MARK: - 渲染层
@@ -105,76 +105,43 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { lastNormalizedScreenSize = .zero }
+        guard isAnimatingWallpaper else { return }
+        // 临时脱窗仍接收退场通知。重挂不是一次新的宿主启动。
         updateWindowOcclusionObserver()
-        if window == nil {
-            lastNormalizedScreenSize = .zero
-            playbackGate.hasWindow = false
-            playbackGate.isWindowOccluded = false
-            removeSystemObservers()
-            if isAnimatingWallpaper {
-                stopAnimation()
-                resumeAfterReattach = true
-            } else {
-                releaseWallpaper()
-            }
-        } else {
-            playbackGate.hasWindow = true
-            refreshOcclusionState()
-            installLifecycleObserversIfNeeded()
-            if resumeAfterReattach {
-                // 只恢复曾经真正启动过的视图；系统设置创建的未启动缩略图不能自行播视频。
-                resumeAfterReattach = false
-                startAnimation()
-            } else if isAnimatingWallpaper {
-                reconcilePlaybackGate(reason: "viewDidMoveToWindow")
-            }
-        }
+        reconcilePlaybackGate()
     }
 
     override func startAnimation() {
-        playbackGate.hasWindow = window != nil
-        playbackGate.isPreviewView = isPreview
-        playbackGate.isFullScreen = isFullScreenHostWindow
-        playbackGate.dismissedSinceStart = false
-        refreshDynamicGateSignals()
-        guard !isAnimatingWallpaper else {
-            reconcilePlaybackGate(reason: "startAnimation")
-            return
+        if !isAnimatingWallpaper {
+            playbackGate.start(preview: isPreview)
+            isPlaybackSuspended = false
+            installLifecycleObserversIfNeeded()
+            record(.start)
+            super.startAnimation()
         }
-        isAnimatingWallpaper = true
-        playbackGate.isAnimating = true
-        isPlaybackSuspended = false
-        installLifecycleObserversIfNeeded()
-        reconcilePlaybackGate(reason: "startAnimation")
+        reconcilePlaybackGate()
     }
 
     override func stopAnimation() {
-        resumeAfterReattach = false
-        playbackGate.isAnimating = false
-        let wasAnimating = isAnimatingWallpaper
-        isAnimatingWallpaper = false
+        guard isAnimatingWallpaper || super.isAnimating else { return }
+        playbackGate.stop()
         isPlaybackSuspended = false
-        configurationRequestID = UUID()
-        configurationReload?.cancel()
-        configurationReload = nil
         removeSystemObservers()
         releaseWallpaper()
-        if wasAnimating || super.isAnimating {
-            super.stopAnimation()
-        }
+        super.stopAnimation()
+        record(.stop)
     }
 
     override func layout() {
         super.layout()
         normalizeFullScreenBoundsIfNeeded()
-        playbackGate.isFullScreen = isFullScreenHostWindow
-        playbackGate.isPreviewView = isPreview
         guard hasValidBounds else {
             releaseWallpaper()
             return
         }
         if isAnimatingWallpaper {
-            reconcilePlaybackGate(reason: "layout")
+            reconcilePlaybackGate(sampleSession: false)
         }
         rootLayer.contentsScale = window?.backingScaleFactor ?? rootLayer.contentsScale
         playerLayer?.contentsScale = rootLayer.contentsScale
@@ -205,13 +172,8 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     override func animateOneFrame() {
         guard isAnimatingWallpaper, window != nil else { return }
-        // 每秒复核一次系统会话/退场/遮挡状态，兜底 Sonoma/Sequoia 丢失 willstop 或
-        // screenIsUnlocked 通知后 legacyScreenSaver 在桌面后台空转解码的问题。
-        refreshDynamicGateSignals()
-        if !playbackGate.shouldPlay {
-            reconcilePlaybackGate(reason: "animateOneFrame")
-            return
-        }
+        reconcilePlaybackGate()
+        guard playbackGate.shouldPlay else { return }
         // 裁剪是用户在 App 里随手拖的，改完不一定触发配置通知；
         // 屏保计时器每秒触发一次；视频帧由 AVPlayerLayer 独立驱动。
         refreshCropIfNeeded()
@@ -226,38 +188,56 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         if window != nil && windowOcclusionObserver == nil {
             updateWindowOcclusionObserver()
         }
-        guard distributedLifecycleObservers.isEmpty else { return }
+        guard workspaceLifecycleObservers.isEmpty else { return }
 
-        let dnc = DistributedNotificationCenter.default()
-        let distributedHandlers: [(Notification.Name, @MainActor (WaifuXScreenSaverView) -> Void)] = [
-            (Notification.Name("com.apple.screensaver.didstart"), { $0.handleScreenSaverDidStart() }),
-            (Notification.Name("com.apple.screensaver.willstop"), { $0.handleSystemDismiss(reason: "screensaver.willstop", isUnlock: false) }),
-            (Notification.Name("com.apple.screensaver.didstop"), { $0.handleSystemDismiss(reason: "screensaver.didstop", isUnlock: false) }),
-            (Notification.Name("com.apple.screenIsLocked"), { $0.handleScreenDidLock() }),
-            (Notification.Name("com.apple.screenIsUnlocked"), { $0.handleSystemDismiss(reason: "screenIsUnlocked", isUnlock: true) })
-        ]
-        distributedLifecycleObservers = distributedHandlers.map { name, handler in
-            dnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    handler(self)
+        let generation = playbackGate.generation
+        if !isPreview {
+            distributedLifecycleObservers = ["com.apple.screensaver.willstop", "com.apple.screensaver.didstop",
+                                             "com.apple.screenIsUnlocked"].map { name in
+                DistributedNotificationCenter.default().addObserver(forName: .init(name), object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.playbackGate.acceptsDismissal(generation) else { return }
+                        self.record(.dismiss)
+                        self.stopAnimation()
+                    }
                 }
             }
         }
-
-        let ws = NSWorkspace.shared.notificationCenter
-        let workspaceHandlers: [(Notification.Name, @MainActor (WaifuXScreenSaverView) -> Void)] = [
-            (NSWorkspace.screensDidSleepNotification, { $0.handleSleep(reason: "screensDidSleep") }),
-            (NSWorkspace.willSleepNotification, { $0.handleSleep(reason: "willSleep") }),
-            (NSWorkspace.screensDidWakeNotification, { $0.handleWake(reason: "screensDidWake") }),
-            (NSWorkspace.didWakeNotification, { $0.handleWake(reason: "didWake") })
+        let events: [(Notification.Name, SaverPlaybackGate.Interruption)] = [
+            (NSWorkspace.screensDidSleepNotification, .screensSleep), (NSWorkspace.willSleepNotification, .systemSleep),
+            (NSWorkspace.screensDidWakeNotification, .screensWake), (NSWorkspace.didWakeNotification, .systemWake),
+            (NSWorkspace.sessionDidResignActiveNotification, .inactive), (NSWorkspace.sessionDidBecomeActiveNotification, .active)
         ]
-        workspaceLifecycleObservers = workspaceHandlers.map { name, handler in
-            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        workspaceLifecycleObservers = events.map { name, event in
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    handler(self)
+                    guard let self, self.playbackGate.generation == generation else { return }
+                    self.playbackGate.interrupt(event)
+                    switch event {
+                    case .screensSleep, .systemSleep, .screensWake, .systemWake:
+                        self.sleepRevision &+= 1
+                    case .inactive, .active: break
+                    }
+                    if event == .systemWake {
+                        self.checkDisplayAfterWake(generation: generation, revision: self.sleepRevision)
+                    }
+                    self.reconcilePlaybackGate()
                 }
+            }
+        }
+    }
+
+    /// 系统唤醒不代表屏幕已经亮起。若没有单独的亮屏通知，只对本次唤醒做有限复查。
+    private func checkDisplayAfterWake(generation: UUID, revision: UInt64) {
+        for delay in [0.25, 1.0, 2.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.playbackGate.generation == generation, self.sleepRevision == revision,
+                      let screen = self.window?.screen,
+                      let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+                      CGDisplayIsOnline(id) != 0, CGDisplayIsAsleep(id) == 0 else { return }
+                self.sleepRevision &+= 1
+                self.playbackGate.interrupt(.screensWake)
+                self.reconcilePlaybackGate()
             }
         }
     }
@@ -298,125 +278,43 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.refreshOcclusionState()
-                self.reconcilePlaybackGate(reason: "occlusionChanged")
+                self.reconcilePlaybackGate()
             }
         }
     }
 
-    private func refreshOcclusionState() {
-        if let window {
-            playbackGate.isWindowOccluded = !window.occlusionState.contains(.visible)
-        } else {
-            playbackGate.isWindowOccluded = false
-        }
-    }
-
-    private func refreshDynamicGateSignals() {
-        playbackGate.hasWindow = window != nil
-        playbackGate.isPreviewView = isPreview
-        playbackGate.isFullScreen = isFullScreenHostWindow
-        refreshOcclusionState()
-
-        if let session = CGSessionCopyCurrentDictionary() as? [String: Any] {
-            if let onConsole = (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue {
-                playbackGate.isSessionOnConsole = onConsole
-            } else {
-                playbackGate.isSessionOnConsole = true
-            }
-            let sessionLocked = (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
-            // screenIsUnlocked 通知可能比 CGSessionCopyCurrentDictionary() 早到达；
-            // 短宽限期内以显式解锁通知为准，避免陈旧的 locked=true 立即把播放器又拉起来。
-            let withinUnlockGrace = explicitUnlockObservedAt.map {
-                Date().timeIntervalSince($0) < Self.staleSessionLockGracePeriod
-            } ?? false
-            if sessionLocked && !withinUnlockGrace {
-                playbackGate.isScreenLocked = true
-            } else if !sessionLocked {
-                playbackGate.isScreenLocked = false
-                explicitUnlockObservedAt = nil
-            }
-        }
-
-        if playbackGate.isLegacySaverHost && playbackGate.isFullScreen && !playbackGate.isPreviewView {
-            playbackGate.isScreenSaverEngineRunning = !NSRunningApplication
-                .runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine")
-                .isEmpty
-            playbackGate.isWaifuXHelperRunning = !NSRunningApplication
-                .runningApplications(withBundleIdentifier: "com.waifux.app.helper")
-                .isEmpty
-            playbackGate.isSystemSettingsFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences"
-        } else {
-            playbackGate.isScreenSaverEngineRunning = false
-            playbackGate.isWaifuXHelperRunning = false
-            playbackGate.isSystemSettingsFrontmost = false
-        }
-    }
-
-    private func handleScreenSaverDidStart() {
-        playbackGate.isScreenSaverActive = true
-        playbackGate.dismissedSinceStart = false
-        reconcilePlaybackGate(reason: "screensaver.didstart")
-    }
-
-    private func handleScreenDidLock() {
-        explicitUnlockObservedAt = nil
-        playbackGate.isScreenLocked = true
-        playbackGate.dismissedSinceStart = false
-        reconcilePlaybackGate(reason: "screenIsLocked")
-    }
-
-    private func handleSystemDismiss(reason: String, isUnlock: Bool) {
-        if isUnlock {
-            explicitUnlockObservedAt = Date()
-            playbackGate.isScreenLocked = false
-        }
-        playbackGate.isScreenSaverActive = false
-        // 系统设置的非全屏小预览不受全屏屏保退场/解锁通知影响。
-        if playbackGate.isFullScreen && !playbackGate.isPreviewView {
-            playbackGate.dismissedSinceStart = true
-        }
-        reconcilePlaybackGate(reason: reason)
-    }
-
-    private func handleSleep(reason: String) {
-        playbackGate.isDisplayAsleep = true
-        reconcilePlaybackGate(reason: reason)
-    }
-
-    private func handleWake(reason: String) {
-        playbackGate.isDisplayAsleep = false
-        refreshDynamicGateSignals()
-        if playbackGate.isScreenLocked || playbackGate.isScreenSaverActive {
-            playbackGate.dismissedSinceStart = false
-        }
-        reconcilePlaybackGate(reason: reason)
-    }
-
-    /// 统一收敛当前是否应当解码渲染：
-    /// - 应当停止：立即 teardownMedia() 释放 AVQueuePlayer/Looper/Layer，并停掉 ScreenSaverView 计时器（0% CPU）；
-    /// - 应当播放：确保 ScreenSaverView 计时器开启，并调度加载壁纸。
-    private func reconcilePlaybackGate(reason: String) {
+    private func reconcilePlaybackGate(sampleSession: Bool = true) {
         guard isAnimatingWallpaper else { return }
-        refreshDynamicGateSignals()
+        playbackGate.updateWindow(attached: window != nil, fullScreen: isFullScreenHostWindow,
+                                  visible: window?.occlusionState.contains(.visible) == true)
+        if sampleSession, playbackGate.monitorsSession {
+            let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+            let onConsole = session?["kCGSSessionOnConsoleKey"] as? Bool
+            // 登录且位于前台时，解锁后的系统会话字典可能直接移除锁定位。
+            let locked = (session?["CGSSessionScreenIsLocked"] as? Bool)
+                ?? (onConsole == true && session?["kCGSessionLoginDoneKey"] as? Bool == true ? false : nil)
+            let engineRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ScreenSaver.Engine").isEmpty
+            if playbackGate.observedExit(locked: locked, onConsole: onConsole, engineRunning: engineRunning) {
+                record(.dismiss)
+                stopAnimation()
+                return
+            }
+        }
         if playbackGate.shouldPlay {
-            if isPlaybackSuspended {
-                Self.logger.info("Resuming screen saver playback (reason=\(reason))")
-                isPlaybackSuspended = false
-            }
-            if !super.isAnimating {
-                super.startAnimation()
-            }
+            if isPlaybackSuspended { record(.resume) }
+            isPlaybackSuspended = false
+            if !super.isAnimating { super.startAnimation() }
             scheduleWallpaperLoad()
-        } else if !isPlaybackSuspended || didLoadWallpaper || player != nil || super.isAnimating {
-            let suspendReason = playbackGate.suspendReason ?? reason
-            Self.logger.info("Suspending screen saver playback (reason=\(reason), gate=\(suspendReason))")
-            isPlaybackSuspended = true
-            configurationRequestID = UUID()
-            configurationReload?.cancel()
-            configurationReload = nil
-            releaseWallpaper()
-            if super.isAnimating {
+        } else {
+            if !isPlaybackSuspended {
+                isPlaybackSuspended = true
+                releaseWallpaper()
+                record(.suspend)
+            }
+            // 挂窗和系统唤醒有独立回调。遮挡/切换用户则保留低频复核，避免丢通知后无法恢复。
+            if playbackGate.needsTimer {
+                if !super.isAnimating { super.startAnimation() }
+            } else if super.isAnimating {
                 super.stopAnimation()
             }
         }
@@ -426,8 +324,9 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     private func scheduleWallpaperLoad() {
         guard isAnimatingWallpaper, !isPlaybackSuspended, playbackGate.shouldPlay, !didLoadWallpaper, window != nil, wallpaperLoadWorkItem == nil else { return }
+        let generation = playbackGate.generation
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.playbackGate.generation == generation else { return }
             self.wallpaperLoadWorkItem = nil
             self.loadWallpaper()
         }
@@ -440,6 +339,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         layoutSubtreeIfNeeded()
         normalizeFullScreenBoundsIfNeeded()
         layoutSubtreeIfNeeded()
+        guard playbackGate.shouldPlay, !didLoadWallpaper else { return }
         guard hasValidBounds, displayPixelSize() != nil else {
             if !isWaitingForLayout {
                 isWaitingForLayout = true
@@ -463,7 +363,6 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         loadedForDisplayKey = currentDisplayKey
         loadedPlaybackFingerprint = configuration.playbackFingerprint(forDisplayKey: currentDisplayKey)
         pendingContextReload = nil
-        Self.logger.info("Loading wallpaper title=\(entry.title) kind=\(entry.kind.rawValue) path=\(entry.renderURL.path) display=\(self.loadedForDisplayKey ?? "nil")")
         switch entry.kind {
         case .video: loadVideo(entry)
         case .image: loadImage(entry)
@@ -475,6 +374,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     private func observeConfiguration() {
         guard configurationObserver == nil else { return }
+        let generation = playbackGate.generation
         configurationObserver = DistributedNotificationCenter.default().addObserver(
             forName: Self.configurationChangedNotification,
             object: nil,
@@ -482,7 +382,8 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         ) { [weak self] _ in
             // 注册时指定了 queue: .main，这里直接认领主线程语义。
             MainActor.assumeIsolated {
-                self?.reloadConfiguration()
+                guard let self, self.playbackGate.generation == generation else { return }
+                self.reloadConfiguration()
             }
         }
     }
@@ -548,11 +449,14 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         // AVQueuePlayer 对本地文件也可能等到 play 请求后才把首个循环 item
         // 推进到 readyToPlay；先启动解码，随后在就绪回调中至多锁相一次。
         player.playImmediately(atRate: configuration.playbackRate)
+        record(.video)
 
         readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
+            let expected = ObjectIdentifier(layer)
             DispatchQueue.main.async {
-                guard let self, self.playerLayer?.isReadyForDisplay == true else { return }
+                guard let self, let layer = self.playerLayer, ObjectIdentifier(layer) == expected,
+                      layer.isReadyForDisplay else { return }
                 self.updateMediaSize()
                 self.hideMessage()
             }
@@ -600,7 +504,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
     /// 首次就绪时只 seek 一次；重复的 readiness 回调不能打断已播放的视频。
     private func startVideoPlaybackIfNeeded(rate: Float) {
-        guard isAnimatingWallpaper, !playbackStarted else { return }
+        guard playbackGate.shouldPlay, !playbackStarted else { return }
         guard let player else { return }
         playbackStarted = true
         let duration = player.currentItem?.duration.seconds ?? 0
@@ -614,9 +518,10 @@ final class WaifuXScreenSaverView: ScreenSaverView {
             to: target,
             toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
             toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600)
-        ) { [weak self, weak player] _ in
+        ) { [weak self, weak player] finished in
+            guard finished else { return }
             DispatchQueue.main.async {
-                guard let self, let player, self.player === player, self.isAnimatingWallpaper else { return }
+                guard let self, let player, self.player === player, self.playbackGate.shouldPlay else { return }
                 player.playImmediately(atRate: rate)
             }
         }
@@ -680,6 +585,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         layer.frame = bounds
         contentLayer.addSublayer(layer)
         imageLayer = layer
+        record(.image)
         mediaSize = CGSize(width: cgImage.width, height: cgImage.height)
         applyGeometry()
     }
@@ -751,6 +657,7 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         statusObservation?.invalidate()
         statusObservation = nil
         player?.pause()
+        player?.currentItem?.cancelPendingSeeks()
         looper?.disableLooping()
         playerLayer?.player = nil
         playerLayer?.removeFromSuperlayer()
@@ -772,8 +679,8 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         wallpaperLoadWorkItem?.cancel()
         wallpaperLoadWorkItem = nil
         if !isAnimatingWallpaper || window == nil { isWaitingForLayout = false }
-        // 配置/系统观察者由 stopAnimation / viewDidMoveToWindow(window == nil) 统一移除，
-        // 热重载与系统暂停期间保持注册，避免首次热重载后永久失联或无法响应下次锁屏/屏保启动。
+        // 只在本轮正式停止时解绑；临时脱窗、暂停和热重载不丢失退场信号。
+        configurationRequestID = UUID()
         configurationReload?.cancel()
         configurationReload = nil
         teardownMedia()
@@ -877,49 +784,66 @@ final class WaifuXScreenSaverView: ScreenSaverView {
     }
 }
 
-// MARK: - 播放闸门（纯值状态机，便于单测覆盖退场/解锁/息屏/桌面覆盖）
+// MARK: - 屏保会话（只有宿主的 startAnimation 可以开始新一轮）
 
-/// 决定屏保视图当前是否应当解码渲染。
-///
-/// 针对 macOS 14/15 `legacyScreenSaver (墙纸)` 退出屏保或解锁后不调用 `stopAnimation()`
-/// 的系统缺陷，以及用户误开「显示为墙纸」与 `WaifuXHelper` 桌面重叠的场景，
-/// 通过显式事件与会话状态收敛为单一布尔值，避免后台 70%+ CPU 持续硬/软解。
-struct SaverPlaybackGate: Equatable, Sendable {
-    var isAnimating = false
-    var hasWindow = false
-    var isFullScreen = false
-    var isPreviewView = false
-    var isLegacySaverHost = false
-    var isDisplayAsleep = false
-    var isWindowOccluded = false
-    var isSessionOnConsole = true
-    var isScreenLocked = false
-    var isScreenSaverActive = false
-    var dismissedSinceStart = false
-    var isScreenSaverEngineRunning = false
-    var isWaifuXHelperRunning = false
-    var isSystemSettingsFrontmost = false
+struct SaverPlaybackGate: Sendable {
+    enum Interruption: Sendable { case systemSleep, screensSleep, systemWake, screensWake, inactive, active }
+    private(set) var generation = UUID()
+    private(set) var isRunning = false
+    private var preview = false
+    private var wasFullScreen = false
+    private var attached = false
+    private var visible = false
+    private var systemAsleep = false
+    private var screensAsleep = false
+    private var sessionActive = true
+    private var onConsole = true
+    private var sawLock = false
+    private var sawEngine = false
 
-    var suspendReason: String? {
-        if !isAnimating || !hasWindow { return "inactive" }
-        if isDisplayAsleep { return "displayAsleep" }
-        if !isSessionOnConsole { return "offConsole" }
-        if isWindowOccluded { return "windowOccluded" }
-        // 系统设置里的小预览缩略图不受全屏退场或桌面 Helper 覆盖规则影响。
-        if isPreviewView || !isFullScreen { return nil }
-        if dismissedSinceStart { return "systemDismissed" }
-        // 在 legacyScreenSaver 宿主的全屏视图中，若桌面已解锁、既无屏保运行也未处于系统设置预览，
-        // 且 WaifuXHelper 正在接管桌面壁纸，则本视图正被盖在桌面底层或属于未退出的残留实例。
-        if isLegacySaverHost
-            && isWaifuXHelperRunning
-            && !isScreenLocked
-            && !isScreenSaverActive
-            && !isScreenSaverEngineRunning
-            && !isSystemSettingsFrontmost {
-            return "desktopCoveredByHelper"
-        }
-        return nil
+    var monitorsSession: Bool { isRunning && wasFullScreen && !preview }
+    var needsTimer: Bool { isRunning && attached && !systemAsleep && !screensAsleep }
+    var shouldPlay: Bool { needsTimer && sessionActive && onConsole && visible }
+
+    mutating func start(preview: Bool) {
+        guard !isRunning else { return }
+        self = Self()
+        isRunning = true
+        self.preview = preview
     }
 
-    var shouldPlay: Bool { suspendReason == nil }
+    mutating func stop() { self = Self() }
+
+    mutating func updateWindow(attached: Bool, fullScreen: Bool, visible: Bool) {
+        self.attached = attached
+        self.visible = visible
+        // 收起窗口之后再收到退场，仍按这一轮曾经的全屏身份处理。
+        wasFullScreen = wasFullScreen || fullScreen
+    }
+
+    func acceptsDismissal(_ token: UUID) -> Bool { generation == token && monitorsSession }
+
+    mutating func interrupt(_ event: Interruption) {
+        switch event {
+        case .systemSleep: systemAsleep = true
+        case .screensSleep: screensAsleep = true
+        case .systemWake:
+            if systemAsleep { screensAsleep = true }
+            systemAsleep = false
+        case .screensWake: screensAsleep = false; systemAsleep = false
+        case .inactive: sessionActive = false
+        case .active: sessionActive = true
+        }
+    }
+
+    /// 不依赖 didstart 标志、后台服务是否存活或前台应用名称。
+    /// 没有见过锁定/引擎运行，不能从缺少该信号推断屏保已经结束。
+    mutating func observedExit(locked: Bool?, onConsole: Bool?, engineRunning: Bool) -> Bool {
+        guard monitorsSession else { return false }
+        if let onConsole { self.onConsole = onConsole }
+        guard self.onConsole, sessionActive, !screensAsleep, !systemAsleep else { return false }
+        if locked == true { sawLock = true }
+        if engineRunning { sawEngine = true }
+        return locked == false && (sawLock || (sawEngine && !engineRunning))
+    }
 }
