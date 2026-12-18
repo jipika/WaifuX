@@ -39,6 +39,53 @@ enum WallpaperWakeTopologyPolicy {
     }
 }
 
+/// 仅记录本次 Helper 收到成功 set 回执的槽位。恢复记录不是窗口所有权：
+/// 断屏后同一 index 可以被别的显示器复用，重新排序也不会搬动 daemon 内的 WebView。
+private struct WebWallpaperSlots {
+    struct Binding: Equatable {
+        let screenID: String
+        let fingerprint: String
+        let index: Int
+        let token = UUID()
+        var wasDisconnected = false
+    }
+
+    private var bindings: [Int: Binding] = [:]
+
+    func binding(for screenID: String) -> Binding? {
+        bindings.values.first { $0.screenID == screenID }
+    }
+
+    /// set 会先拆除旧窗口。发出前就撤销旧归属，等待期间不能再向它发 pause/stop。
+    mutating func beginSet(at index: Int) -> Binding? {
+        bindings.removeValue(forKey: index)
+    }
+
+    mutating func installed(_ binding: Binding) {
+        bindings[binding.index] = binding
+    }
+
+    mutating func release(_ binding: Binding) -> Bool {
+        guard bindings[binding.index] == binding else { return false }
+        bindings.removeValue(forKey: binding.index)
+        return true
+    }
+
+    /// daemon 在屏数缩减通知中立即释放越界槽，即使下一条通知又恢复了双屏。
+    mutating func trim(to count: Int, onlineIDs: Set<String>) {
+        bindings = bindings.filter { $0.key < count }
+        // 编号仍有效的窗口可继续停在旧的暂停状态。保留清理权，但重连后必须重新 set。
+        for (index, owner) in bindings where !onlineIDs.contains(owner.screenID) {
+            bindings[index]?.wasDisconnected = true
+        }
+    }
+
+    func needsRebind(screenID: String, index: Int, fingerprint: String) -> Bool {
+        guard let owner = bindings[index], !owner.wasDisconnected else { return true }
+        return owner.screenID != screenID || !WallpaperScreenIdentity.fingerprintsMatch(owner.fingerprint, fingerprint)
+    }
+}
+
 private let legacyCLIWebCapturePath = "/tmp/wallpaperengine-cli-capture.png"
 
 /// CLI daemon 的 per-screen 截图路径（与 wallpaperengine-cli.swift 中 primaryCapturePath(for:) 保持一致）
@@ -341,8 +388,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         let path: String
         let renderKind: RenderKind
         let userProperties: String?
-        /// wallpaperengine-cli daemon 使用的屏幕索引；断开后 NSScreen 已消失，
-        /// 仍需靠此索引发 `stop-screen` 收掉 orphan web 渲染。
+        /// 历史索引仅供兼容旧版恢复记录，不能作为 stop-screen 的依据。
         let cliScreenIndex: Int?
 
         init(
@@ -418,6 +464,8 @@ final class WallpaperEngineXBridge: ObservableObject {
     private var webPosterFinalizeTokens: [String: UUID] = [:]
     /// The owner acquired by setWallpaper, never a fresh token acquired by a late poster/bake task.
     private var webCrossTypeRequests: [String: WallpaperCrossTypeTransitionCoordinator.RequestToken] = [:]
+    private var webSlots = WebWallpaperSlots()
+    private var pendingWebCommands: [Int: (id: UUID, task: Task<Void, Never>)] = [:]
     /// 海报写进系统桌面后，Web 窗口保持半透明多久再转不透明。
     /// 菜单栏 backdrop 懒采样约 10s 一次，转不透明会挂起壁纸层；
     /// 此前写完 1s 就转，采样节拍没到 → 菜单栏停在上一张。留出 1.5 个采样周期。
@@ -500,6 +548,8 @@ final class WallpaperEngineXBridge: ObservableObject {
 
     /// 屏幕参数变化（分辨率、显示器热插拔等）时重启渲染进程
     private var screenChangeRestartWorkItem: DispatchWorkItem?
+    private var pendingWebScreenChange = false
+    private var screenChangeGeneration: UInt64 = 0
     private var lastAppliedScreenConfigurations: [ScreenConfigurationSignature] = []
     /// 通知风暴去抖：同签名 15s 内只打一次 ERROR 日志。
     private var lastScreenChangeLogSignature: String?
@@ -991,6 +1041,10 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
         defer {
             releaseSettingFlag()
+            if pendingWebScreenChange, !isSettingWallpaper, !isTerminating {
+                pendingWebScreenChange = false
+                handleScreenParametersChanged()
+            }
             if didReachCompletion, let wakeRecoveryRequestID,
                wakeRecoveryRequests[wakeRecoveryRequestID] != nil {
                 completedWakeRecoveryRequests.insert(wakeRecoveryRequestID)
@@ -1256,15 +1310,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         if renderKind != .web && shouldStopWebForTargets {
             print("[WallpaperEngineXBridge] 目标屏幕原有 Web 壁纸，通过 daemon IPC 逐屏停止")
             for state in targetWebStates {
-                guard let screen = screenForPersistedState(state),
-                      let screenIdx = Self.legacyCLIScreenIndex(for: screen) else {
-                    print("[WallpaperEngineXBridge] ⚠️ Web 目标屏已变化，跳过按屏停止: \(state.screenID)")
-                    continue
-                }
-                if let status = try? await Self.runLegacyCLIClientCommand(["stop-screen", String(screenIdx)]),
-                   status != 0 {
-                    print("[WallpaperEngineXBridge] ⚠️ 按屏停止 Web 壁纸失败 screen=\(screenIdx) exit=\(status)")
-                }
+                await stopWebSlot(for: state.screenID)?.value
                 try ensureSetRequestCurrent()
             }
             for state in targetWebStates {
@@ -1286,7 +1332,10 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
 
         if renderKind == .web {
-            try await setWebWallpaper(path: resolvedPath, targetScreens: effectiveScreens)
+            try await setWebWallpaper(path: resolvedPath, targetScreens: effectiveScreens, isCurrent: {
+                self.wallpaperSwitchGeneration == switchGeneration && !self.isTerminating
+                    && WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(crossTypeRequest)
+            })
             try ensureSetRequestCurrent()
             for screen in effectiveScreens { webCrossTypeRequests[screen.wallpaperScreenIdentifier] = crossTypeRequest }
             recordRenderState(path: resolvedPath, renderKind: renderKind, screens: effectiveScreens, userProperties: userProperties)
@@ -1313,6 +1362,10 @@ final class WallpaperEngineXBridge: ObservableObject {
             }
             if !preserveAutoPauseState {
                 DynamicWallpaperAutoPauseManager.shared.clearForegroundPauseForWallpaperSwitch()
+            } else {
+                // 新 WebView 默认播放。恢复按屏暂停（含手动暂停），再让自动策略重新采样。
+                updateExternalPausedStateFromPerScreenPauses()
+                sendLegacyWebPlaybackCommand("pause", to: effectiveScreenIDs.intersection(perScreenPausedScreenIDs))
             }
             DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
             ensureAudioRelayMatchesActiveWallpaper(projectRoot: resolvedPath)
@@ -2437,6 +2490,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
         guard isControllingExternalEngine else { return }
         isExternalPaused = true
+        if reason == "manual" { webCoveragePauses.removeAll() }
         perScreenPausedScreenIDs.formUnion(managedRenderScreenIDs)
         updateRendererAudioControls(paused: true)
         // 暂停时释放 SCK / MediaRemote；恢复时由 resumeWallpaper 根据当前壁纸重启
@@ -2507,7 +2561,10 @@ final class WallpaperEngineXBridge: ObservableObject {
 
     /// 按屏幕暂停追踪：通过 per-screen API 暂停的屏幕 ID
     /// 与全局 `isExternalPaused` 独立，用于支持 AutoPauseManager 按屏幕暂停/恢复外部引擎
-    private var perScreenPausedScreenIDs: Set<String> = []
+    private var webCoveragePauses: Set<String> = []
+    private var perScreenPausedScreenIDs: Set<String> = [] {
+        didSet { webCoveragePauses.formIntersection(perScreenPausedScreenIDs) }
+    }
 
     private var managedRenderScreenIDs: Set<String> {
         let onlineIDs = Set(NSScreen.screens.map(\.wallpaperScreenIdentifier))
@@ -2546,14 +2603,53 @@ final class WallpaperEngineXBridge: ObservableObject {
         return activeRenderKind == .web ? targetScreenIDs.intersection(onlineIDs) : []
     }
 
+    /// 同一槽位的客户端必须串行：先发出的 pause 也可能晚于后发的 resume / set 到达。
+    @discardableResult
+    private func enqueueWebCommand(at index: Int, _ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = pendingWebCommands[index]?.task
+        let id = UUID()
+        let task = Task { @MainActor in
+            await previous?.value
+            if !self.isTerminating { await operation() }
+            if self.pendingWebCommands[index]?.id == id { self.pendingWebCommands[index] = nil }
+        }
+        pendingWebCommands[index] = (id, task)
+        return task
+    }
+
     private func sendLegacyWebPlaybackCommand(_ command: String, to screenIDs: Set<String>) {
         for screenID in screenIDs {
-            guard let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
-                  let screenIndex = Self.legacyCLIScreenIndex(for: screen) else {
-                continue
+            guard let binding = webSlots.binding(for: screenID), !binding.wasDisconnected else { continue }
+            enqueueWebCommand(at: binding.index) {
+                guard self.webSlots.binding(for: screenID) == binding,
+                      self.perScreenPausedScreenIDs.contains(screenID) == (command == "pause"),
+                      let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
+                      WallpaperScreenIdentity.fingerprintsMatch(binding.fingerprint, screen.wallpaperScreenFingerprint)
+                else { return }
+                _ = try? await Self.runLegacyCLIClientCommand([command, String(binding.index)], timeoutSeconds: 6)
             }
-            Task {
-                try? await Self.runLegacyCLIClientCommand([command, String(screenIndex)])
+        }
+    }
+
+    /// set 之后 daemon 的字典以当时使用的索引为键，主屏或焦点变化不会重排它。
+    private func boundWebIndex(for screen: NSScreen) -> Int? {
+        guard let binding = webSlots.binding(for: screen.wallpaperScreenIdentifier),
+              !binding.wasDisconnected,
+              WallpaperScreenIdentity.fingerprintsMatch(binding.fingerprint, screen.wallpaperScreenFingerprint)
+        else { return nil }
+        return binding.index
+    }
+
+    /// 先同步撤销所有权。同槽的后续 set 必须等 stop 客户端退出，避免迟到的命令拆掉新窗口。
+    @discardableResult
+    private func stopWebSlot(for screenID: String) -> Task<Void, Never>? {
+        guard let binding = webSlots.binding(for: screenID), webSlots.release(binding) else { return nil }
+        let index = binding.index
+        return enqueueWebCommand(at: index) {
+            guard Self.activeWebDaemonPID() != nil else { return }
+            let status = try? await Self.runLegacyCLIClientCommand(["stop-screen", String(index)], timeoutSeconds: 6)
+            if status != 0 {
+                AppLogger.warn(.wallpaper, "Web 按屏停止失败", metadata: ["screenID": screenID, "index": index])
             }
         }
     }
@@ -2637,14 +2733,11 @@ final class WallpaperEngineXBridge: ObservableObject {
             || (activeRenderKind == .web && targetScreenIDs.contains(screenID))
         guard isWebOnScreen else { return }
 
+        if reason == "window-coverage", !perScreenPausedScreenIDs.contains(screenID) { webCoveragePauses.insert(screenID) }
+        if reason == "manual" { webCoveragePauses.remove(screenID) }
         perScreenPausedScreenIDs.insert(screenID)
         print("[WallpaperEngineXBridge] 暂停 web 渲染 屏幕 \(screenID)")
-        if let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
-           let screenIndex = Self.legacyCLIScreenIndex(for: screen) {
-            Task {
-                try? await Self.runLegacyCLIClientCommand(["pause", String(screenIndex)])
-            }
-        }
+        sendLegacyWebPlaybackCommand("pause", to: [screenID])
         updateExternalPausedStateFromPerScreenPauses()
     }
 
@@ -2674,12 +2767,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         perScreenPausedScreenIDs.remove(screenID)
         print("[WallpaperEngineXBridge] 恢复 web 渲染 屏幕 \(screenID)")
 
-        if let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
-           let screenIndex = Self.legacyCLIScreenIndex(for: screen) {
-            Task {
-                try? await Self.runLegacyCLIClientCommand(["resume", String(screenIndex)])
-            }
-        }
+        sendLegacyWebPlaybackCommand("resume", to: [screenID])
         updateExternalPausedStateFromPerScreenPauses()
     }
 
@@ -2709,15 +2797,7 @@ final class WallpaperEngineXBridge: ObservableObject {
             Task { await stopScreenProcess(screenID) }
         } else {
             // web：daemon 保持运行，仅按屏停止；Host 侧对称清理状态。
-            if let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
-               let screenIndex = Self.legacyCLIScreenIndex(for: screen) {
-                Task {
-                    if let status = try? await Self.runLegacyCLIClientCommand(["stop-screen", String(screenIndex)]),
-                       status != 0 {
-                        print("[WallpaperEngineXBridge] ⚠️ 单屏关闭 Web 壁纸失败 screen=\(screenIndex) exit=\(status)")
-                    }
-                }
-            }
+            stopWebSlot(for: screenID)
             screenRenderStates.removeValue(forKey: screenID)
             removeScreenProcess(screenID)
             updateControlStateFromScreenStates()
@@ -2943,7 +3023,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         for screen in targetScreens {
             guard isWebPosterFinalizeCurrent(path: path, targetScreens: [screen],
                 token: token, crossTypeRequest: crossTypeRequest),
-                  let index = Self.legacyCLIScreenIndex(for: screen) else { continue }
+                  let index = boundWebIndex(for: screen) else { continue }
             _ = await sendGoOpaqueToWebDaemon(screen: index)
         }
     }
@@ -3123,8 +3203,8 @@ final class WallpaperEngineXBridge: ObservableObject {
         return try? JSONEncoder().encode(message)
     }
 
-    private func nextWebCropParameters(for screen: NSScreen) -> (screenIndex: Int, parameters: WebCropParameters)? {
-        guard let screenIndex = Self.legacyCLIScreenIndex(for: screen) else { return nil }
+    private func nextWebCropParameters(for screen: NSScreen, installingAt index: Int? = nil) -> (screenIndex: Int, parameters: WebCropParameters)? {
+        guard let screenIndex = index ?? boundWebIndex(for: screen) else { return nil }
         let revision = (webCropRevisionByScreenIndex[screenIndex] ?? 0) &+ 1
         webCropRevisionByScreenIndex[screenIndex] = revision
 
@@ -3325,6 +3405,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         _deinitPIDs.removeAll()
         targetScreenIDs.removeAll()
         targetScreenFingerprints.removeAll()
+        webSlots = WebWallpaperSlots()
         screenRenderStates.removeAll()
         lastAppliedScreenConfigurations.removeAll()
         preserveRestoreState(statesToRestore)
@@ -3368,6 +3449,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         WaifuXPreferences.shared.removeObject(forKey: targetScreenIDsKey)
         WaifuXPreferences.shared.removeObject(forKey: targetScreenFingerprintsKey)
         WaifuXPreferences.shared.removeObject(forKey: screenRenderStatesKey)
+        webSlots = WebWallpaperSlots()
         screenRenderStates.removeAll()
         print("[WallpaperEngineXBridge] ensureStoppedForNonCLIWallpaper: 清理完成")
     }
@@ -3400,21 +3482,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
         let targetState = renderState(for: targetScreen)
         if targetState?.renderKind == .web || (targetState == nil && activeRenderKind == .web) {
-            if let screenIndex = Self.legacyCLIScreenIndex(for: targetScreen) {
-                Task {
-                    do {
-                        let status = try await Self.runLegacyCLIClientCommand([
-                            "stop-screen",
-                            String(screenIndex)
-                        ])
-                        if status != 0 {
-                            print("[WallpaperEngineXBridge] ⚠️ 按屏停止 Web 壁纸失败 screen=\(screenIndex) exit=\(status)")
-                        }
-                    } catch {
-                        print("[WallpaperEngineXBridge] ⚠️ 按屏停止 Web 壁纸失败: \(error.localizedDescription)")
-                    }
-                }
-            }
+            stopWebSlot(for: screenID)
         }
 
         if let info = screenProcesses[screenID] {
@@ -3469,19 +3537,7 @@ final class WallpaperEngineXBridge: ObservableObject {
 
         let targetState = renderState(for: targetScreen)
         if targetState?.renderKind == .web || (targetState == nil && activeRenderKind == .web) {
-            if let screenIndex = Self.legacyCLIScreenIndex(for: targetScreen) {
-                do {
-                    let status = try await Self.runLegacyCLIClientCommand([
-                        "stop-screen",
-                        String(screenIndex)
-                    ])
-                    if status != 0 {
-                        print("[WallpaperEngineXBridge] ⚠️ 黑场交接 stop-screen 失败 screen=\(screenIndex) exit=\(status)")
-                    }
-                } catch {
-                    print("[WallpaperEngineXBridge] ⚠️ 黑场交接 stop-screen 异常: \(error.localizedDescription)")
-                }
-            }
+            await stopWebSlot(for: screenID)?.value
         }
 
         // IPC 已返回后直接清理本地管理状态和可能存在的 Scene 进程。
@@ -3717,7 +3773,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 guard screenRenderStates[screenID]?.renderKind == .web,
                       URL(fileURLWithPath: screenRenderStates[screenID]?.path ?? "")
                         .standardizedFileURL.path == expectedPath,
-                      let screenIndex = Self.legacyCLIScreenIndex(for: screen) else {
+                      let screenIndex = boundWebIndex(for: screen) else {
                     allReady = false
                     break
                 }
@@ -3792,7 +3848,10 @@ final class WallpaperEngineXBridge: ObservableObject {
             throw WallpaperEngineError.executionFailed("没有可用的 Web 壁纸目标显示器")
         }
 
-        let targetIndexes = screens.compactMap(Self.legacyCLIScreenIndex(for:))
+        let ordered = NSScreen.screensOrderedForDisplay
+        let targetIndexes = screens.compactMap { screen in
+            ordered.firstIndex { $0.wallpaperScreenIdentifier == screen.wallpaperScreenIdentifier }
+        }
         guard targetIndexes.count == screens.count else {
             throw WallpaperEngineError.executionFailed("Web 壁纸目标显示器已变化，请重试")
         }
@@ -3817,9 +3876,20 @@ final class WallpaperEngineXBridge: ObservableObject {
             try? FileManager.default.removeItem(atPath: legacyCLICapturePath(for: i))
         }
 
-        for screen in screens {
+        for (screen, index) in zip(screens, targetIndexes) {
+            let screenID = screen.wallpaperScreenIdentifier
             guard isCurrent(), !Task.isCancelled else { throw CancellationError() }
-            guard let initialCrop = nextWebCropParameters(for: screen) else {
+            if let previous = webSlots.binding(for: screenID), previous.index != index {
+                await stopWebSlot(for: screenID)?.value
+            }
+            // 等待时主线程可接收其它控制请求，必须等到本槽真正空闲再同步撤销其归属。
+            while let pending = pendingWebCommands[index] { await pending.task.value }
+            guard isCurrent(), !Task.isCancelled else { throw CancellationError() }
+            let live = NSScreen.screensOrderedForDisplay
+            guard live.indices.contains(index), live[index].wallpaperScreenIdentifier == screenID,
+                  live[index].wallpaperScreenFingerprint == screen.wallpaperScreenFingerprint,
+                  let initialCrop = nextWebCropParameters(for: screen, installingAt: index) else {
+                pendingWebScreenChange = true
                 throw WallpaperEngineError.executionFailed("Web 壁纸目标显示器已变化，请重试")
             }
             guard let cropData = try? JSONEncoder().encode(initialCrop.parameters) else {
@@ -3834,7 +3904,12 @@ final class WallpaperEngineXBridge: ObservableObject {
             ) as? Double ?? 100
             let safeRenderScale = configuredRenderScale.isFinite ? configuredRenderScale : 100
             let renderScalePercent = Int(max(50, min(100, safeRenderScale)))
+            let binding = WebWallpaperSlots.Binding(screenID: screenID,
+                fingerprint: screen.wallpaperScreenFingerprint, index: index)
             willSetScreen(screen)
+            if let displaced = webSlots.beginSet(at: index), displaced.screenID != screenID {
+                pendingWebScreenChange = true
+            }
             let result = try await Self.runLegacyCLIClientCommandDetailed([
                 "set", path, String(initialCrop.screenIndex),
                 "--fps", String(effectiveFPS),
@@ -3854,8 +3929,10 @@ final class WallpaperEngineXBridge: ObservableObject {
                     "wallpaperengine-cli set 失败 (screen=\(initialCrop.screenIndex), exit=\(result.status))\(detail)"
                 )
             }
+            webSlots.installed(binding)
             AppLogger.error(.wallpaper, "setWebWallpaper 单屏完成", metadata: [
                 "path": path,
+                "screenID": screenID,
                 "screenIndex": initialCrop.screenIndex,
                 "fps": effectiveFPS,
                 "renderScale": renderScalePercent
@@ -4037,7 +4114,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         for sampleIndex in 0..<4 {
             let screens = currentScreens()
             guard let posterScreen = screens.first(where: { $0 == NSScreen.main }) ?? screens.first,
-                  let screenIndex = Self.legacyCLIScreenIndex(for: posterScreen) else {
+                  let screenIndex = boundWebIndex(for: posterScreen) else {
                 throw CancellationError()
             }
             let captureURL = URL(fileURLWithPath: legacyCLICapturePath(for: screenIndex))
@@ -4045,7 +4122,7 @@ final class WallpaperEngineXBridge: ObservableObject {
             do {
                 let status = try await Self.runLegacyCLIClientCommand(["capture", String(screenIndex)], timeoutSeconds: 3)
                 guard isWebPosterFinalizeCurrent(path: path, targetScreens: [posterScreen], token: token,
-                    crossTypeRequest: crossTypeRequest), Self.legacyCLIScreenIndex(for: posterScreen) == screenIndex else { continue }
+                    crossTypeRequest: crossTypeRequest), boundWebIndex(for: posterScreen) == screenIndex else { continue }
                 if status == 0, fileManager.fileExists(atPath: captureURL.path) {
                     let sampleURL = sampleDirectory.appendingPathComponent("\(samplePrefix)-\(sampleIndex).png")
                     try fileManager.copyItem(at: captureURL, to: sampleURL)
@@ -4336,8 +4413,8 @@ final class WallpaperEngineXBridge: ObservableObject {
             throw WallpaperEngineError.executionFailed("当前没有运行中的 Web 壁纸")
         }
 
-        let targetIndexes = NSScreen.screensOrderedForDisplay.enumerated().compactMap { index, screen -> Int? in
-            isWebWallpaperOn(screen: screen) ? index : nil
+        let targetIndexes = NSScreen.screens.compactMap { screen -> Int? in
+            isWebWallpaperOn(screen: screen) ? boundWebIndex(for: screen) : nil
         }
         guard !targetIndexes.isEmpty else {
             throw WallpaperEngineError.executionFailed("当前没有可更新属性的 Web 显示器")
@@ -5122,7 +5199,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 path: path,
                 renderKind: renderKind,
                 userProperties: userProperties,
-                cliScreenIndex: renderKind == .web ? Self.legacyCLIScreenIndex(for: screen) : nil
+                cliScreenIndex: renderKind == .web ? webSlots.binding(for: screenID)?.index : nil
             )
         }
         updateControlStateFromScreenStates(preferredPath: path, preferredKind: renderKind)
@@ -5707,7 +5784,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         processPendingTermination()
         let state = renderState(for: screen)
         if state?.renderKind == .web {
-            return isControllingExternalEngine && Self.activeWebDaemonPID() != nil
+            return isControllingExternalEngine && boundWebIndex(for: screen) != nil && Self.activeWebDaemonPID() != nil
         }
 
         let screenID = screen.wallpaperScreenIdentifier
@@ -5889,7 +5966,8 @@ final class WallpaperEngineXBridge: ObservableObject {
                         path: state.path,
                         targetScreens: [screen],
                         userProperties: userProps,
-                        forceRestart: true
+                        forceRestart: true,
+                        preserveAutoPauseState: state.renderKind == .web
                     )
                     print("[WallpaperEngineXBridge] Restored previous live wallpaper for reconnected display: \(screen.localizedName)")
                     return isManaging(screen: screen)
@@ -5923,7 +6001,7 @@ final class WallpaperEngineXBridge: ObservableObject {
 
         invalidateWakeRecovery(screenIDs: [screenID], fingerprints: [fingerprint])
         // 先停掉该屏的运行时（scene 进程 / web daemon），再清持久化
-        await stopRuntimeForDisconnectedScreen(screenID: screenID, fingerprint: fingerprint, preferredCLIIndex: nil)
+        await stopRuntimeForDisconnectedScreen(screenID: screenID, fingerprint: fingerprint)
 
         screenRenderStates = screenRenderStates.filter {
             $0.value.screenID != screenID && $0.value.screenFingerprint != fingerprint
@@ -6033,20 +6111,14 @@ final class WallpaperEngineXBridge: ObservableObject {
         ])
 
         for state in orphanStates {
-            if state.renderKind == .scene {
-                let hadLiveProcess = screenProcesses[state.screenID] != nil
-                    || screenProcesses.values.contains { $0.screenID == state.screenID }
-                if hadLiveProcess { didStopRuntime = true }
-            } else {
-                // web 走 daemon IPC 停止，无进程字典可查，交给底层幂等
+            // 前一屏的异步停止期间，显示器可能重新接入或被新请求接管。
+            guard !isSettingWallpaper, !isDisplayAsleep, wakeRecoveryTask == nil,
+                  !NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == state.screenID
+                      || $0.wallpaperScreenFingerprint == state.screenFingerprint }) else { continue }
+            perScreenPausedScreenIDs.remove(state.screenID)
+            if await stopRuntimeForDisconnectedScreen(screenID: state.screenID, fingerprint: state.screenFingerprint) {
                 didStopRuntime = true
             }
-            await stopRuntimeForDisconnectedScreen(
-                screenID: state.screenID,
-                fingerprint: state.screenFingerprint,
-                preferredCLIIndex: state.cliScreenIndex
-            )
-            perScreenPausedScreenIDs.remove(state.screenID)
         }
 
         for screenID in orphanProcessIDs where screenProcesses[screenID] != nil {
@@ -6056,7 +6128,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
 
         // 目标 ID 集合去掉已不在线的 screenID（fingerprint 保留供重插）
-        targetScreenIDs = targetScreenIDs.intersection(currentScreenIDs)
+        targetScreenIDs = targetScreenIDs.intersection(NSScreen.screens.map(\.wallpaperScreenIdentifier))
         // 仅用仍在线屏 + 保留的 orphan 持久化 state 刷新控制标志
         updateControlStateFromScreenStates()
         ensureAudioRelayMatchesActiveWallpaper()
@@ -6072,81 +6144,29 @@ final class WallpaperEngineXBridge: ObservableObject {
     }
 
     /// 停掉已断开屏的 scene 进程或 web 渲染，保留 `screenRenderStates` 供恢复。
+    @discardableResult
     private func stopRuntimeForDisconnectedScreen(
         screenID: String,
-        fingerprint: String,
-        preferredCLIIndex: Int?
-    ) async {
+        fingerprint: String
+    ) async -> Bool {
+        // 只认仍属于旧屏的运行时。历史索引可能是另一块屏刚刚 set 成功的槽位；
+        // 无绑定时不发命令，也不猜测、遍历其它槽位。
+        let binding = webSlots.binding(for: screenID)
+        let stop = binding?.fingerprint == fingerprint ? stopWebSlot(for: screenID) : nil
+        var stopped = stop != nil
         // scene: wallpaper-wgpu 每屏独立进程
         if screenProcesses[screenID] != nil {
             await stopScreenProcessKeepingRestoreState(screenID)
+            stopped = true
         } else if let matched = screenProcesses.first(where: { entry in
             entry.value.screenID == screenID
                 || screenRenderStates[entry.key]?.screenFingerprint == fingerprint
         }) {
             await stopScreenProcessKeepingRestoreState(matched.key)
+            stopped = true
         }
-
-        // web: 通过 daemon 按屏 stop；断线后 NSScreen 已不在，优先用记录的 cliScreenIndex
-        let wasWeb = screenRenderStates[screenID]?.renderKind == .web
-            || screenRenderStates.values.contains {
-                $0.screenFingerprint == fingerprint && $0.renderKind == .web
-            }
-            || (activeRenderKind == .web && (
-                targetScreenIDs.contains(screenID) || targetScreenFingerprints.contains(fingerprint)
-            ))
-
-        if wasWeb {
-            let indices = resolvedCLIScreenIndicesForDisconnectedScreen(
-                screenID: screenID,
-                fingerprint: fingerprint,
-                preferredCLIIndex: preferredCLIIndex
-            )
-            for index in indices {
-                do {
-                    let status = try await Self.runLegacyCLIClientCommand(["stop-screen", String(index)])
-                    if status != 0 {
-                        print("[WallpaperEngineXBridge] ⚠️ 断屏 stop-screen 失败 screen=\(index) exit=\(status)")
-                    } else {
-                        print("[WallpaperEngineXBridge] ✅ 断屏已 stop-screen index=\(index) (screenID=\(screenID))")
-                    }
-                } catch {
-                    print("[WallpaperEngineXBridge] ⚠️ 断屏 stop-screen 异常 index=\(index): \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    /// 断线后无法再通过 NSScreen 映射索引；综合持久化记录与进程字典推断 cli index。
-    private func resolvedCLIScreenIndicesForDisconnectedScreen(
-        screenID: String,
-        fingerprint: String,
-        preferredCLIIndex: Int?
-    ) -> [Int] {
-        var indices: [Int] = []
-        if let preferredCLIIndex, preferredCLIIndex >= 0 {
-            indices.append(preferredCLIIndex)
-        }
-        if let stored = screenRenderStates[screenID]?.cliScreenIndex, stored >= 0 {
-            indices.append(stored)
-        }
-        for state in screenRenderStates.values where state.screenFingerprint == fingerprint {
-            if let idx = state.cliScreenIndex, idx >= 0 {
-                indices.append(idx)
-            }
-        }
-        // 旧状态无 cliScreenIndex：daemon 以 0..<N 索引屏，断开后
-        // index >= 当前 NSScreen.count 的槽位必为 orphan，best-effort 停掉。
-        if indices.isEmpty {
-            let onlineCount = NSScreen.screens.count
-            let maxProbe = max(onlineCount + 3, 4)
-            if onlineCount < maxProbe {
-                indices.append(contentsOf: onlineCount..<maxProbe)
-            }
-        }
-        // 去重保序
-        var seen = Set<Int>()
-        return indices.filter { seen.insert($0).inserted }
+        await stop?.value
+        return stopped
     }
 
     /// 停止指定屏 scene 进程，但不从 `screenRenderStates` 删除（断屏保留恢复态）。
@@ -6444,9 +6464,13 @@ final class WallpaperEngineXBridge: ObservableObject {
     /// CGWindowList 里该进程的全部顶层窗口。optionAll 才能看到不在当前 Space 的窗口；
     /// optionOnScreenOnly 在 27.2 上会把「AppKit 认为可见、WindowServer 不合成」的窗口直接漏掉。
     private static func desktopWindows(ownedBy pid: pid_t) -> [DesktopWindowSnapshot] {
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
+        desktopWindowSnapshot(ownedBy: pid) ?? []
+    }
+
+    /// nil = 窗口列表不可读；空数组 = 系统列表正常，但该进程没有任何窗口。
+    private static func desktopWindowSnapshot(ownedBy pid: pid_t) -> [DesktopWindowSnapshot]? {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]],
+              !list.isEmpty else { return nil }
         return list.compactMap { window in
             guard window[kCGWindowOwnerPID as String] as? Int == Int(pid) else { return nil }
             let bounds = window[kCGWindowBounds as String] as? [String: Any] ?? [:]
@@ -7211,6 +7235,12 @@ final class WallpaperEngineXBridge: ObservableObject {
             let oldID = oldProcessEntry?.key ?? oldStateEntry?.key
             guard let oldID, oldID != newID else { continue }
 
+            // daemon 的窗口仍指向旧 NSScreenNumber，不能只迁移恢复记录就当作已绑定。
+            if let old = webSlots.binding(for: oldID), old.fingerprint == fingerprint,
+               !NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == oldID }) {
+                stopWebSlot(for: oldID)
+            }
+
             if screenProcesses[newID] == nil,
                let oldProcess = screenProcesses.removeValue(forKey: oldID) {
                 var updatedProcess = oldProcess
@@ -7338,6 +7368,17 @@ final class WallpaperEngineXBridge: ObservableObject {
     }
 
     private func handleScreenParametersChanged() {
+        guard !isTerminating else { return }
+        screenChangeGeneration &+= 1
+        let generation = screenChangeGeneration
+        let screens = NSScreen.screens
+        let onlineIDs = Set(screens.map(\.wallpaperScreenIdentifier))
+        webSlots.trim(to: screens.count, onlineIDs: onlineIDs)
+        // 自动暂停管理器会立即丢弃离线屏的追踪。快速拔插可能跳过延时清理，
+        // 此处必须同步清掉过期的覆盖暂停，否则低覆盖时再也收不到相应的 resume。
+        let disconnected = webCoveragePauses.subtracting(onlineIDs)
+        if !disconnected.isEmpty { perScreenPausedScreenIDs.subtract(disconnected) }
+        if isSettingWallpaper { pendingWebScreenChange = true }
         // 即使当前未接管，也可能只是静态/视频路径；这里仅处理外部引擎。
         // 但若仍有残留 render state / 进程，也要允许 orphan 清理。
         let hasManagedState = isControllingExternalEngine
@@ -7371,10 +7412,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                 "currentScreens": NSScreen.screens.map(\.wallpaperScreenIdentifier).joined(separator: ",")
             ])
         }
-        guard !isSettingWallpaper else {
-            print("[WallpaperEngineXBridge] 忽略屏幕参数通知：壁纸正在设置中")
-            return
-        }
+        guard !isSettingWallpaper else { return }
 
         // macOS 27：显示器参数变化（分辨率/缩放/Windo​​wManager 事件）会把
         // wallpaper-wgpu 的桌面窗口挤出当前 Space（渲染正常但桌面看不到），
@@ -7382,22 +7420,33 @@ final class WallpaperEngineXBridge: ObservableObject {
         reassertRendererWindowsOnCurrentSpace()
 
         let previousConfigurations = lastAppliedScreenConfigurations
-        let statesBeforeRestart = screenRenderStates
-
         relinkTargetScreens()
 
         screenChangeRestartWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            guard !self.isSettingWallpaper, self.wakeRecoveryTask == nil, !self.isDisplayAsleep else { return }
-
             Task { @MainActor in
-                guard self.wakeRecoveryTask == nil, !self.isDisplayAsleep else { return }
+                guard generation == self.screenChangeGeneration, !self.isTerminating,
+                      self.wakeRecoveryTask == nil, !self.isDisplayAsleep else { return }
+                if self.isSettingWallpaper {
+                    self.pendingWebScreenChange = true
+                    return
+                }
                 // 1) 先回收已断屏的 scene 进程 / web daemon（保留 restore 状态）
                 let didCleanOrphans = await self.cleanupOrphanedScreenRuntimes()
-
+                guard generation == self.screenChangeGeneration, !self.isTerminating,
+                      self.wakeRecoveryTask == nil, !self.isDisplayAsleep else { return }
+                if self.isSettingWallpaper {
+                    self.pendingWebScreenChange = true
+                    return
+                }
                 self.relinkTargetScreens()
+                // 外接屏协调器在 1s 时可能已恢复新壁纸，不能重放通知到达时的旧记录。
+                let statesBeforeRestart = self.screenRenderStates
                 let currentConfigurations = self.currentTargetScreenConfigurations()
+                let ordered = NSScreen.screensOrderedForDisplay
+                let webPID = self.webRenderScreenIDs.isEmpty ? nil : Self.activeWebDaemonPID()
+                let webWindows = webPID.flatMap { Self.desktopWindowSnapshot(ownedBy: $0) }
 
                 // 2) 仅重启「仍在线且几何签名变了 / 应有运行时却缺失」的屏。
                 //    拔掉副屏时主屏 scene 几何常不变 → 不 forceRestart。
@@ -7412,8 +7461,24 @@ final class WallpaperEngineXBridge: ObservableObject {
 
                     let state = statesBeforeRestart[screenID]
                         ?? statesBeforeRestart.values.first { $0.screenFingerprint == fingerprint }
-                        ?? self.screenRenderStates[screenID]
-                        ?? self.screenRenderStates.values.first { $0.screenFingerprint == fingerprint }
+
+                    if let state, state.renderKind == .web {
+                        guard WallpaperScreenIdentity.fingerprintsMatch(state.screenFingerprint, fingerprint),
+                              let index = ordered.firstIndex(where: { $0.wallpaperScreenIdentifier == screenID })
+                        else { return false }
+                        if self.webSlots.needsRebind(screenID: screenID, index: index, fingerprint: fingerprint) {
+                            return true
+                        }
+                        // 共享进程存在不代表本屏有窗口。其它 Space 或暂停的窗口仍计入；
+                        // 列表读不到时不据此反复重建。
+                        if let webWindows, let displayID = UInt32(screenID) {
+                            let bounds = CGDisplayBounds(displayID)
+                            if !bounds.isEmpty && !webWindows.contains(where: { DesktopWindowSnapshot.fits($0.bounds, display: bounds) }) {
+                                return true
+                            }
+                        }
+                        return webPID == nil && !Self.isLegacyDaemonRunning
+                    }
 
                     if let state, state.renderKind == .scene {
                         let hasProcess = self.screenProcesses[screenID] != nil
@@ -7467,14 +7532,21 @@ final class WallpaperEngineXBridge: ObservableObject {
                 print("[WallpaperEngineXBridge] 屏幕参数已变更，重启受影响渲染进程")
                 if !statesBeforeRestart.isEmpty {
                     for screen in screensNeedingRestart {
+                        guard generation == self.screenChangeGeneration, !self.isSettingWallpaper,
+                              !self.isTerminating, !self.isDisplayAsleep, self.wakeRecoveryTask == nil else { return }
                         let screenID = screen.wallpaperScreenIdentifier
                         let fingerprint = screen.wallpaperScreenFingerprint
-                        guard let state = statesBeforeRestart[screenID]
-                                ?? statesBeforeRestart.values.first(where: { $0.screenFingerprint == fingerprint })
-                                ?? self.screenRenderStates[screenID]
+                        guard let state = self.screenRenderStates[screenID]
                                 ?? self.screenRenderStates.values.first(where: { $0.screenFingerprint == fingerprint })
                         else {
                             continue
+                        }
+                        if state.renderKind == .web {
+                            guard WallpaperScreenIdentity.fingerprintsMatch(state.screenFingerprint, fingerprint),
+                                  self.pendingCrossTypeTransition == nil,
+                                  FileManager.default.fileExists(atPath: state.path) else { continue }
+                            if let owner = self.webCrossTypeRequests[screenID],
+                               !WallpaperCrossTypeTransitionCoordinator.shared.isCurrent(owner, screenID: screenID) { continue }
                         }
                         let userProps = Self.mergeSceneConfigOverrides(
                             state.userProperties
@@ -7485,7 +7557,8 @@ final class WallpaperEngineXBridge: ObservableObject {
                             path: state.path,
                             targetScreens: [screen],
                             userProperties: userProps,
-                            forceRestart: true
+                            forceRestart: true,
+                            preserveAutoPauseState: state.renderKind == .web
                         )
                     }
                 } else if let path = self.lastWallpaperPath {
