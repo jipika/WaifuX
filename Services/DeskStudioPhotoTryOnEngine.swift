@@ -4,6 +4,7 @@ import Vision
 import CoreImage
 import CoreGraphics
 import ImageIO
+import Accelerate
 import simd
 
 // MARK: - 路线 1 实拍桌面 AI 自动铺垫引擎（CoreML Depth Anything V2 + 逐物体 Vision 精抠 + 真实接触阴影融合）
@@ -576,8 +577,22 @@ public enum DeskStudioPhotoTryOnEngine {
         }
     }
 
+    // Intel macOS 不提供 Swift.Float16；交给 vImage 按源行距解码 FP16，输出紧排的 Float。
+    private static func convertHalfDepth(
+        _ base: UnsafeRawPointer, rowBytes: Int, width: Int, height: Int, into raw: inout [Float]
+    ) -> Bool {
+        var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: base),
+                                height: vImagePixelCount(height), width: vImagePixelCount(width),
+                                rowBytes: rowBytes)
+        return raw.withUnsafeMutableBytes { bytes in
+            var dst = vImage_Buffer(data: bytes.baseAddress, height: src.height, width: src.width,
+                                    rowBytes: width * MemoryLayout<Float>.stride)
+            return vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+        }
+    }
+
     private static func extractDepthGrid(from pb: CVPixelBuffer) -> DeskStudioDepthGrid? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
@@ -592,10 +607,7 @@ public enum DeskStudioPhotoTryOnEngine {
                 for x in 0..<w { raw[y * w + x] = row[x] }
             }
         } else if fmt == kCVPixelFormatType_DepthFloat16 || fmt == kCVPixelFormatType_OneComponent16Half {
-            for y in 0..<h {
-                let row = base.advanced(by: y * bpr).assumingMemoryBound(to: Float16.self)
-                for x in 0..<w { raw[y * w + x] = Float(row[x]) }
-            }
+            guard convertHalfDepth(base, rowBytes: bpr, width: w, height: h, into: &raw) else { return nil }
         } else if fmt == kCVPixelFormatType_OneComponent8 {
             for y in 0..<h {
                 let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
@@ -612,15 +624,21 @@ public enum DeskStudioPhotoTryOnEngine {
         guard shape.count >= 2 else { return nil }
         let h = shape[shape.count - 2]
         let w = shape[shape.count - 1]
+        guard w > 0, h > 0 else { return nil }
         let count = w * h
         var raw = [Float](repeating: 0, count: count)
         switch arr.dataType {
         case .float32:
             let p = arr.dataPointer.assumingMemoryBound(to: Float.self)
             for i in 0..<count { raw[i] = p[i] }
-        case .float16:
-            let p = arr.dataPointer.assumingMemoryBound(to: Float16.self)
-            for i in 0..<count { raw[i] = Float(p[i]) }
+        // vImage 要求行内连续；其他布局交给下方 Core ML 下标读取。
+        case .float16 where arr.strides.last?.intValue == 1:
+            let rowBytes = arr.strides[shape.count - 2].intValue * MemoryLayout<UInt16>.stride
+            let converted = arr.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return false }
+                return convertHalfDepth(base, rowBytes: rowBytes, width: w, height: h, into: &raw)
+            }
+            guard converted else { return nil }
         case .double:
             let p = arr.dataPointer.assumingMemoryBound(to: Double.self)
             for i in 0..<count { raw[i] = Float(p[i]) }
