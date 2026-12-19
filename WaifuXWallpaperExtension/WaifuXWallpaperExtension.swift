@@ -469,6 +469,7 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         }
         PowerMonitor.shared.refreshNow()
         reconcilePlaybackEnvironment(force: true)
+        WallpaperXPCHandler.recheckDisplayGeometry()
         WallpaperState.shared.forEachRenderer { $0.recoverFromDisplayWake() }
         remountRemoteLayersAfterWake(source: source)
         WallpaperXPCHandler.invalidateSnapshotsAfterWake()
@@ -708,6 +709,8 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
                     let replacements = allContexts.compactMap {
                         WallpaperState.shared.beginRendererReplacement(contextId: $0.contextId, expectedRootLayer: $0.rootLayer)
                     }
+                    // 先更新换源代次，再按屏复核；后台队列不直接操作图层。
+                    WallpaperXPCHandler.recheckDisplayGeometry(for: displayID)
                     // Path A: 有 renderer 的 context → 热切换视频
                     var videoTasks: [Task<CommandSourceResult, Never>] = []
                     let contextsWithRenderer = replacements.filter { $0.context.renderer != nil }

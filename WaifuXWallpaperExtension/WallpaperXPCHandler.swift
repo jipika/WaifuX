@@ -197,24 +197,56 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
         return normalizedIdentifier(from: String(describing: object))
     }
 
-    private static func displayMetrics(for displayID: UInt32) -> (size: CGSize, scale: CGFloat)? {
-        for screen in NSScreen.screens {
-            guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  screenNumber.uint32Value == displayID else {
-                continue
+    /// CGDisplayBounds 是当前方向的点数；模式在旋转屏上可能仍按原方向报告。
+    /// 只用同一模式的两组宽高求倍率，不能把旧 NSScreen 的横屏尺寸套到复用编号的竖屏上。
+    private static func displayMetrics(for displayID: UInt32, acquiring: Bool = false) -> (size: CGSize, scale: CGFloat?)? {
+        guard displayID != 0 else { return nil }
+        let size = CGDisplayIsOnline(displayID) != 0 ? CGDisplayBounds(displayID).size : .zero
+        func screenForID() -> NSScreen? {
+            NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
             }
+        }
+        guard ExtDisplayGeometry.isValid(size: size) else {
+            // 枚举过渡期允许先建层并在 acquire 后补查，但不能用旧缓存改写已在显示的图层。
+            guard acquiring, let screen = screenForID(), ExtDisplayGeometry.isValid(size: screen.frame.size) else { return nil }
             return (screen.frame.size, screen.backingScaleFactor)
         }
-
-        let cgDisplayID = CGDirectDisplayID(displayID)
-        let bounds = CGDisplayBounds(cgDisplayID)
-        guard bounds.width > 0, bounds.height > 0 else {
-            let pixelWidth = CGDisplayPixelsWide(cgDisplayID)
-            let pixelHeight = CGDisplayPixelsHigh(cgDisplayID)
-            guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-            return (CGSize(width: pixelWidth, height: pixelHeight), 1.0)
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0, mode.height > 0 {
+            let x = CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+            let y = CGFloat(mode.pixelHeight) / CGFloat(mode.height)
+            if x >= 1, x <= 16, abs(x - y) < 0.001 {
+                return (size, x)
+            }
         }
-        return (bounds.size, 1.0)
+        if let screen = screenForID(), screen.frame.size == size { return (size, screen.backingScaleFactor) }
+        return (size, nil) // 倍率暂不可读，保留当前图层的倍率。
+    }
+
+    // 整个扩展进程只监听一次。回调不持有连接或图层，也不在显示器重配回调里操作 CA。
+    private static let displayObserver: CGError = CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
+        guard !flags.contains(.beginConfigurationFlag) else { return }
+        DispatchQueue.main.async { WallpaperXPCHandler.scheduleDisplayRecheck() }
+    }, nil)
+
+    @MainActor private static var pendingDisplayRecheck: Task<Void, Never>?
+
+    @MainActor private static func scheduleDisplayRecheck() {
+        pendingDisplayRecheck?.cancel()
+        pendingDisplayRecheck = Task { @MainActor in
+            // 去抖后再补查两次。重取当前实例与实时尺寸，不保留旧编号对应的屏幕或媒体。
+            for delay in [250, 750, 2000] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard !Task.isCancelled, !WallpaperState.shared.isDisplayAsleep,
+                      WallpaperState.shared.activeContextCount > 0 else { return }
+                recheckDisplayGeometry()
+            }
+        }
+    }
+
+    static func recheckDisplayGeometry(for displayID: UInt32? = nil) {
+        applyDisplayGeometryUpdate(wallpaperID: nil, displayID: displayID,
+                                   size: nil, scale: nil, recheck: true)
     }
 
     private static func requestDisplayGeometry(from request: Any?) -> (displayID: UInt32?, size: CGSize?, scale: CGFloat?) {
@@ -239,13 +271,19 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
         wallpaperID: String?,
         displayID: UInt32?,
         size requestedSize: CGSize?,
-        scale requestedScale: CGFloat?
+        scale requestedScale: CGFloat?,
+        recheck: Bool = false
     ) {
         let applyBlock: @Sendable () -> Void = {
+            if recheck && WallpaperState.shared.isDisplayAsleep { return }
             // 在主线程取得最新实例，避免排队期间静态图/视频已热切换。
             // wallpaperID 也可对应桌面 + 锁屏两个 context，不能只更新 first。
             let contexts = WallpaperState.shared.activeContextsSnapshot().filter { active in
-                ExtDisplayGeometry.matches(
+                if recheck {
+                    return active.role != .preview && (active.role != .unknown || active.usesDisplayMetrics)
+                        && (displayID == nil || active.displayID == displayID)
+                }
+                return ExtDisplayGeometry.matches(
                     wallpaperID: wallpaperID, displayID: displayID,
                     contextWallpaperID: active.wallpaperID, contextDisplayID: active.displayID,
                     contextDisplayIsActive: active.displayID.map { CGDisplayIsActive($0) != 0 } ?? false)
@@ -254,22 +292,36 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
             let hasTarget = displayID != nil || (wallpaperID != nil && contextDisplayIDs.count == 1)
             // per-display 的 IOSurface 重分配只做一次（surface 是按 display 共享的）
             var reallocatedDisplays = Set<UInt32>()
+            var measured: [UInt32: (size: CGSize, scale: CGFloat?)] = [:]
 
             for active in contexts {
                 let targetDisplayID = displayID ?? active.displayID
                 guard let targetDisplayID else { continue }
 
-                let metrics = Self.displayMetrics(for: targetDisplayID)
+                if recheck && CGDisplayIsActive(targetDisplayID) == 0 { continue }
+                let metrics = measured[targetDisplayID] ?? Self.displayMetrics(for: targetDisplayID)
+                measured[targetDisplayID] = metrics
+                if recheck && metrics == nil { continue }
                 // 无目标的 update 只能逐屏取 metrics，不能把某一屏尺寸广播到其它屏。
-                let targetSize = (hasTarget ? requestedSize : nil) ?? metrics?.size ?? active.rootLayer.bounds.size
+                let explicitSize = (hasTarget ? requestedSize : nil)
+                if active.role == .preview && (wallpaperID == nil || explicitSize == nil) { continue }
+                if active.role == .unknown && !active.usesDisplayMetrics && explicitSize == nil { continue }
+                let targetSize = explicitSize ?? metrics?.size ?? active.rootLayer.bounds.size
                 let targetScale = (hasTarget ? requestedScale : nil) ?? metrics?.scale ?? active.rootLayer.contentsScale
-                guard ExtDisplayGeometry.isValid(size: targetSize), targetScale.isFinite, targetScale > 0 else { continue }
-
+                guard ExtDisplayGeometry.isValid(size: targetSize), targetScale.isFinite, targetScale > 0,
+                      ExtDisplayGeometry.isValid(size: CGSize(width: targetSize.width * targetScale,
+                                                              height: targetSize.height * targetScale)) else { continue }
                 let oldBounds = active.rootLayer.bounds
                 let oldScale = active.rootLayer.contentsScale
                 let needsFrame = abs(oldBounds.width - targetSize.width) > 0.5
                     || abs(oldBounds.height - targetSize.height) > 0.5
                 let needsScale = abs(oldScale - targetScale) > 0.001
+                if recheck && !needsFrame && !needsScale { continue }
+                guard WallpaperState.shared.isContextSetupCurrent(contextId: active.contextId,
+                                                                  generation: active.sourceGeneration) else { continue }
+                if explicitSize != nil, active.role == .unknown, active.usesDisplayMetrics {
+                    WallpaperState.shared.recordRequestedCanvas(for: active)
+                }
 
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -312,7 +364,7 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
                     extLog(
                         "[Geometry] updated context=\(active.contextId) display=\(targetDisplayID) "
                             + "\(Int(oldBounds.width))x\(Int(oldBounds.height))@\(oldScale) -> "
-                            + "\(Int(targetSize.width))x\(Int(targetSize.height))@\(targetScale)"
+                            + "\(Int(targetSize.width))x\(Int(targetSize.height))@\(targetScale) recheck=\(recheck)"
                     )
                 }
             }
@@ -473,12 +525,12 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
             return
         }
 
-        if let did = displayID, let metrics = Self.displayMetrics(for: did) {
+        if let did = displayID, let metrics = Self.displayMetrics(for: did, acquiring: true) {
             if requestGeometry.size == nil {
                 destSize = metrics.size
                 extLog("[acquire] request 无有效目标尺寸，使用 display metrics: display=\(did) size=\(destSize)")
             }
-            if requestGeometry.scale == nil { scaleFactor = metrics.scale }
+            if requestGeometry.scale == nil, let scale = metrics.scale { scaleFactor = scale }
         }
         guard ExtDisplayGeometry.isValid(size: destSize), scaleFactor.isFinite, scaleFactor > 0 else {
             extLog("[acquire] ❌ 无有效显示尺寸 display=\(displayID ?? 0)")
@@ -569,7 +621,8 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
                 caContext: caContext, rootLayer: rootLayer, renderer: nil,
                 displayID: did, videoID: instanceID, contextId: contextId,
                 wallpaperID: wallpaperIDString,
-                role: contextRole, roleIsExplicit: contextRole != .unknown
+                role: contextRole, roleIsExplicit: contextRole != .unknown,
+                usesDisplayMetrics: requestGeometry.size == nil
             )
             guard let generation = beginOwnedContext(placeholder) else {
                 reply(nil, CancellationError())
@@ -579,6 +632,13 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
             caContext.layer = rootLayer
             CATransaction.flush()
             doReply("context ready")
+            // acquire 可能早于本轮重配完成，或扩展启动时已经错过系统通知。
+            DispatchQueue.main.async {
+                if Self.displayObserver != .success {
+                    extLogThrottled(key: "geometry.observer", interval: 600, "[Geometry] display observer unavailable")
+                }
+                Self.scheduleDisplayRecheck()
+            }
 
             Self.startLocalVideoFallbackTask(
                 displayID: did,
@@ -1014,6 +1074,8 @@ final class WallpaperXPCHandler: NSObject, WallpaperExtensionXPCProtocol {
                 Task { @MainActor in completion?(false) }
                 return
             }
+            // 切图未必触发系统 update；按当前物理画布重排，再安装新图。
+            Self.recheckDisplayGeometry(for: displayID)
             var applied = 0
             for replacement in replacements {
                 let active = replacement.context

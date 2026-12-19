@@ -23,6 +23,8 @@ struct ActiveWallpaper: @unchecked Sendable {
     let wallpaperID: String?
     var role: WallpaperContextRole = .unknown
     var roleIsExplicit = false
+    /// 未声明用途的系统实例仅在没有自定画布时跟随显示器。不能靠宽高猜它是桌面还是预览。
+    var usesDisplayMetrics = false
     var sourceGeneration: UInt64 = 0
     var presentedImagePath: String? = nil
 }
@@ -342,6 +344,13 @@ final class WallpaperState: Sendable {
 
     func activeContextsSnapshot() -> [ActiveWallpaper] {
         lock.withLock { Array($0.activeContexts.values) }
+    }
+
+    func recordRequestedCanvas(for context: ActiveWallpaper) {
+        lock.withLock { state in
+            guard state.activeContexts[context.contextId]?.rootLayer === context.rootLayer else { return }
+            state.activeContexts[context.contextId]?.usesDisplayMetrics = false
+        }
     }
 
     /// Only a current, successfully decoded image transaction can record this.
