@@ -2,18 +2,17 @@ import AppKit
 import Kingfisher
 import SwiftUI
 
-// MARK: - 批量换肤工作台（暗色液态玻璃 + 列表内部滚动）
+// MARK: - 批量换肤工作台（固定操作区，列表内部滚动）
 
 struct IconStudioBatchView: View {
     @ObservedObject var viewModel: IconStudioViewModel
-    var onOpenSettings: () -> Void
+    let isVisible: Bool
 
-    @Environment(\.explorePageAtmosphereTint) private var atmosphereTint
     @Namespace private var batchModeNamespace
-
-    private let txt = ArcTextColors(isLightMode: false)
-    private var accentTint: Color { atmosphereTint.primary }
-    private var palette: IconStudioAdaptivePalette { IconStudioAdaptivePalette(tint: accentTint) }
+    @Environment(\.arcIsLightMode) private var isLightMode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
+    private var accentTint: Color { .blue }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,8 +21,8 @@ struct IconStudioBatchView: View {
             VStack(alignment: .leading, spacing: 12) {
                 IconStudioDockPreviewBar(
                     viewModel: viewModel,
-                    isBatchPreviewMode: true,
-                    onOpenSettings: onOpenSettings
+                    isVisible: isVisible,
+                    isBatchPreviewMode: true
                 )
 
                 if viewModel.batchItems.isEmpty {
@@ -36,7 +35,7 @@ struct IconStudioBatchView: View {
                                 BatchPlanRowView(
                                     item: $item,
                                     appOriginalIcon: viewModel.iconImage(for: item.app),
-                                    accentTint: palette.accentBorder,
+                                    accentTint: accentTint,
                                     onPickLocalFile: {
                                         viewModel.pickManualLocalIconForBatchItem(appID: item.id)
                                     }
@@ -46,7 +45,7 @@ struct IconStudioBatchView: View {
 
                                 if item.id != viewModel.batchItems.last?.id {
                                     Rectangle()
-                                        .fill(Color.white.opacity(0.07))
+                                        .fill(txt.border)
                                         .frame(height: 0.5)
                                         .padding(.horizontal, 16)
                                 }
@@ -56,7 +55,6 @@ struct IconStudioBatchView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
-                    .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.66)
                 }
 
                 floatingBottomActionBar
@@ -71,6 +69,23 @@ struct IconStudioBatchView: View {
     // MARK: - 顶部页头与模式切换栏
 
     private var subHeaderBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                batchHeading
+                Spacer(minLength: 12)
+                matchingControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                batchHeading
+                ScrollView(.horizontal, showsIndicators: false) { matchingControls }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    private var batchHeading: some View {
         HStack(alignment: .center, spacing: 12) {
             Button {
                 viewModel.exitBatchMode()
@@ -80,9 +95,11 @@ struct IconStudioBatchView: View {
                     .foregroundStyle(txt.primary.opacity(0.92))
                     .frame(width: 34, height: 34)
                     .contentShape(Circle())
-                    .iconStudioDarkGlassCircle(level: .prominent, blackTintOpacity: 0.18)
+                    .iconStudioControl(in: Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(t("back"))
+            .help(t("back"))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(t("iconStudio.batch.title"))
@@ -101,141 +118,156 @@ struct IconStudioBatchView: View {
                 .lineLimit(1)
             }
             .frame(minWidth: 0, alignment: .leading)
-
-            Spacer(minLength: 12)
-
-            HStack(spacing: 8) {
-                HStack(spacing: 3) {
-                    ForEach(BatchIconSourceMode.allCases) { mode in
-                        let isSelected = viewModel.batchSourceMode == mode
-                        Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                viewModel.batchSourceMode = mode
-                            }
-                            if mode == .macOSIcons {
-                                viewModel.prefillBatchFromCache()
-                            }
-                        } label: {
-                            Text(t(mode.titleKey))
-                                .font(.caption.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? Color.white : txt.secondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 11)
-                                .frame(height: 28)
-                                .background {
-                                    if isSelected {
-                                        IconStudioAccentCapsulePill(tint: accentTint)
-                                            .matchedGeometryEffect(id: "iconStudioBatchMode", in: batchModeNamespace)
-                                    }
-                                }
-                                .contentShape(Capsule(style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .iconStudioDarkControlCapsule(fillOpacity: 0.56)
-
-                if viewModel.batchSourceMode == .macOSIcons {
-                    Menu {
-                        ForEach(IconStyleFilter.allCases) { style in
-                            Button {
-                                viewModel.batchStyleFilter = style
-                                viewModel.prefillBatchFromCache()
-                            } label: {
-                                HStack {
-                                    Text(t(style.titleKey))
-                                    if viewModel.batchStyleFilter == style {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(t(viewModel.batchStyleFilter.titleKey))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(txt.secondary)
-                        }
-                        .foregroundStyle(txt.primary.opacity(0.92))
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.56)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                }
-
-                Button {
-                    viewModel.runBatchSmartMatch(forceRefresh: false)
-                } label: {
-                    Group {
-                        if viewModel.isMatchingBatch {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label(
-                                viewModel.batchSourceMode == .macOSIcons
-                                    ? t("iconStudio.batch.matchNow")
-                                    : t("iconStudio.batch.importPack"),
-                                systemImage: viewModel.batchSourceMode == .macOSIcons ? "wand.and.stars" : "folder.badge.plus"
-                            )
-                        }
-                    }
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .iconStudioAccentSurface(tint: accentTint)
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(viewModel.isMatchingBatch || viewModel.isApplyingBatch)
-                .opacity((viewModel.isMatchingBatch || viewModel.isApplyingBatch) ? 0.55 : 1)
-            }
-            .glassContainer(spacing: 8)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
     }
 
-    // MARK: - 底部暗色悬浮操作条
-
-    private var floatingBottomActionBar: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                if viewModel.isApplyingBatch {
-                    Text(String(format: t("iconStudio.batch.applyingProgress"), viewModel.batchApplyDoneCount, viewModel.batchApplyTotalCount))
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(txt.primary)
-                } else {
-                    Text(String(format: t("iconStudio.batch.readySummary"), viewModel.readyBatchItemsCount, viewModel.batchItems.count))
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(txt.primary)
+    private var matchingControls: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 3) {
+                ForEach(BatchIconSourceMode.allCases) { mode in
+                    let isSelected = viewModel.batchSourceMode == mode
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86)) {
+                            viewModel.batchSourceMode = mode
+                        }
+                        if mode == .macOSIcons {
+                            viewModel.prefillBatchFromCache()
+                        }
+                    } label: {
+                        Text(t(mode.titleKey))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? Color.white : txt.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 11)
+                            .frame(height: 28)
+                            .background {
+                                if isSelected {
+                                    Capsule().fill(accentTint)
+                                        .matchedGeometryEffect(id: "iconStudioBatchMode", in: batchModeNamespace)
+                                }
+                            }
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
+            }
+            .padding(3)
+            .iconStudioControl(in: Capsule(), filled: true)
 
-                Text(
-                    viewModel.batchRequiresAdminCount > 0
-                        ? String(format: t("iconStudio.batch.adminMergedHint"), viewModel.batchRequiresAdminCount)
-                        : t("iconStudio.batch.allDirectWritableHint")
-                )
-                .font(.caption)
-                .foregroundStyle(txt.secondary)
+            if viewModel.batchSourceMode == .macOSIcons {
+                Menu {
+                    ForEach(IconStyleFilter.allCases) { style in
+                        Button {
+                            viewModel.batchStyleFilter = style
+                            viewModel.prefillBatchFromCache()
+                        } label: {
+                            HStack {
+                                Text(t(style.titleKey))
+                                if viewModel.batchStyleFilter == style {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(t(viewModel.batchStyleFilter.titleKey))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(txt.secondary)
+                    }
+                    .foregroundStyle(txt.primary.opacity(0.92))
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .iconStudioControl(in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
 
-            Spacer(minLength: 12)
+            Button {
+                viewModel.runBatchSmartMatch(forceRefresh: false)
+            } label: {
+                Group {
+                    if viewModel.isMatchingBatch {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label(
+                            viewModel.batchSourceMode == .macOSIcons
+                                ? t("iconStudio.batch.matchNow")
+                                : t("iconStudio.batch.importPack"),
+                            systemImage: viewModel.batchSourceMode == .macOSIcons ? "wand.and.stars" : "folder.badge.plus"
+                        )
+                    }
+                }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .iconStudioAccentSurface(tint: accentTint)
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(viewModel.isMatchingBatch || viewModel.isApplyingBatch)
+            .opacity((viewModel.isMatchingBatch || viewModel.isApplyingBatch) ? 0.55 : 1)
+        }
+    }
 
+    // MARK: - 底部操作条
+
+    private var floatingBottomActionBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                planSummary
+                Spacer(minLength: 12)
+                planActions
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                planSummary
+                ScrollView(.horizontal, showsIndicators: false) { planActions }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private var planSummary: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if viewModel.isApplyingBatch {
+                Text(String(format: t("iconStudio.batch.applyingProgress"), viewModel.batchApplyDoneCount, viewModel.batchApplyTotalCount))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(txt.primary)
+            } else {
+                Text(String(format: t("iconStudio.batch.readySummary"), viewModel.readyBatchItemsCount, viewModel.batchItems.count))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(txt.primary)
+            }
+
+            Text(
+                viewModel.batchRequiresAdminCount > 0
+                    ? String(format: t("iconStudio.batch.adminMergedHint"), viewModel.batchRequiresAdminCount)
+                    : t("iconStudio.batch.allDirectWritableHint")
+            )
+            .font(.caption)
+            .foregroundStyle(txt.secondary)
+        }
+    }
+
+    private var planActions: some View {
+        HStack(spacing: 14) {
             HStack(spacing: 8) {
                 Text(t("iconStudio.batch.autoRefreshDock"))
                     .font(.callout)
                     .foregroundStyle(txt.primary.opacity(0.9))
                 MacToggle(isOn: $viewModel.autoRefreshDockAfterBatch)
+                    .accessibilityLabel(t("iconStudio.batch.autoRefreshDock"))
             }
 
             HStack(spacing: 8) {
@@ -247,7 +279,7 @@ struct IconStudioBatchView: View {
                         .foregroundStyle(txt.primary.opacity(0.92))
                         .padding(.horizontal, 13)
                         .frame(height: 34)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.56)
+                        .iconStudioControl(in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
@@ -277,18 +309,7 @@ struct IconStudioBatchView: View {
                 .disabled(viewModel.readyBatchItemsCount == 0 || viewModel.isApplyingBatch)
                 .opacity((viewModel.readyBatchItemsCount == 0 || viewModel.isApplyingBatch) ? 0.45 : 1)
             }
-            .glassContainer(spacing: 8)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .iconStudioDarkPanel(
-            cornerRadius: 18,
-            tint: accentTint,
-            fillOpacity: 0.72,
-            shadowOpacity: 0.24,
-            shadowRadius: 12,
-            shadowY: 4
-        )
     }
 
     private var emptyBatchState: some View {
@@ -301,7 +322,6 @@ struct IconStudioBatchView: View {
                 .foregroundStyle(txt.primary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.62)
     }
 }
 
@@ -313,7 +333,8 @@ private struct BatchPlanRowView: View {
     let accentTint: Color
     let onPickLocalFile: () -> Void
 
-    private let txt = ArcTextColors(isLightMode: false)
+    @Environment(\.arcIsLightMode) private var isLightMode
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
@@ -327,12 +348,13 @@ private struct BatchPlanRowView: View {
                         .foregroundStyle(item.isSelected ? accentTint : txt.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(item.app.name)
+                .accessibilityAddTraits(item.isSelected ? .isSelected : [])
 
                 Image(nsImage: appOriginalIcon)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 30, height: 30)
-                    .opacity(0.88)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.app.name)
@@ -371,7 +393,7 @@ private struct BatchPlanRowView: View {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 13))
                                         .foregroundStyle(txt.secondary)
-                                        .background(Circle().fill(Color(hex: "101318")))
+                                        .background(Circle().fill(Color(nsColor: .windowBackgroundColor)))
                                 }
                                 .buttonStyle(.plain)
                                 .offset(x: 4, y: -4)
@@ -397,7 +419,7 @@ private struct BatchPlanRowView: View {
                                     .diskCacheExpiration(.days(7))
                                     .placeholder {
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Color.white.opacity(0.05))
+                                            .fill(txt.controlFill)
                                     }
                                     .resizable()
                                     .scaledToFit()
@@ -419,6 +441,9 @@ private struct BatchPlanRowView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .help(candidate.appName)
+                        .accessibilityLabel(candidate.appName)
+                        .accessibilityAddTraits(isChosen ? .isSelected : [])
                     }
 
                     if item.matchState == .loading {
@@ -452,11 +477,7 @@ private struct BatchPlanRowView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(txt.primary.opacity(0.85))
                     .frame(width: 30, height: 30)
-                    .background(
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6))
-                    )
+                    .iconStudioControl(in: Circle())
             }
             .buttonStyle(.plain)
             .help(t("iconStudio.batch.pickManualFile"))

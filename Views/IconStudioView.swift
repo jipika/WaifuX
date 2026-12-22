@@ -3,274 +3,19 @@ import Kingfisher
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - 暗色玻璃自适应调色板（确保纯白/浅黄/亮绿/纯黑图标取色下始终保持高对比暗色玻璃）
-
-struct IconStudioAdaptivePalette {
-    /// 用于按钮/选中胶囊底部的暗调氛围色（亮度被强制钳制在暗色高对比区间，绝不出现白底白字）
-    let darkAccentFill: Color
-    /// 用于描边、指示条、勾选框的高辨识度点缀色（不会过黑看不见，也不会惨白刺眼）
-    let accentBorder: Color
-    /// 用于大面板极微弱氛围染色
-    let subtlePanelTint: Color
-
-    init(tint: Color) {
-        let nsColor = NSColor(tint).usingColorSpace(.sRGB) ?? NSColor(srgbRed: 0.35, green: 0.48, blue: 0.68, alpha: 1)
-        var h: CGFloat = 0
-        var s: CGFloat = 0
-        var b: CGFloat = 0
-        var a: CGFloat = 0
-        nsColor.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-
-        if s < 0.14 {
-            // 白 / 灰 / 黑等无彩色图标：回落为沉稳冷灰蓝暗玻璃，避免白底白字或死灰一片
-            self.darkAccentFill = Color(hue: 0.60, saturation: 0.14, brightness: 0.28)
-            self.accentBorder = Color(hue: 0.60, saturation: 0.16, brightness: 0.68)
-            self.subtlePanelTint = Color(hue: 0.60, saturation: 0.10, brightness: 0.42)
-        } else {
-            let clampedFillS = min(max(s, 0.32), 0.68)
-            let clampedFillB = min(max(b * 0.42, 0.22), 0.36)
-            let clampedBorderS = min(max(s, 0.28), 0.72)
-            let clampedBorderB = min(max(b, 0.56), 0.76)
-
-            self.darkAccentFill = Color(hue: Double(h), saturation: Double(clampedFillS), brightness: Double(clampedFillB))
-            self.accentBorder = Color(hue: Double(h), saturation: Double(clampedBorderS), brightness: Double(clampedBorderB))
-            self.subtlePanelTint = Color(hue: Double(h), saturation: Double(min(s, 0.55)), brightness: Double(min(b, 0.52)))
-        }
-    }
-}
-
-// MARK: - 图标工坊统一暗色液态玻璃样式（与顶部 TopNavigationBar 100% 同款原生 Liquid Glass 配方）
+// MARK: - 工坊内容区的轻量控件。窗口顶栏沿用所有列表页的公共样式。
 
 extension View {
-    /// 大面积容器面板：与 TopNavigationBar 同款 `.liquidGlassSurface(.prominent, tint: Color.black.opacity(0.18))` 原生暗色液态玻璃。
-    /// - 面板外框固定不动（列表/图标墙在框内滚动），既拥有真实 Apple Liquid Glass 质感，又不随滚动重采样拖慢帧率；
-    /// - 先 `clipShape` 再 `strokeBorder`，保证圆角高光描边锐利无锯齿。
-    func iconStudioDarkPanel(
-        cornerRadius: CGFloat = 20,
-        tint: Color,
-        fillOpacity: Double = 0.18,
-        shadowOpacity: Double = 0,
-        shadowRadius: CGFloat = 14,
-        shadowY: CGFloat = 6
-    ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let _ = tint
-        let blackTint = min(max(fillOpacity * 0.30, 0.18), 0.28)
-        return self
-            .clipShape(shape)
-            .liquidGlassSurface(.prominent, tint: Color.black.opacity(blackTint), in: shape)
-            .overlay(
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.22),
-                                Color.white.opacity(0.06)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
+    func iconStudioControl<S: InsettableShape>(in shape: S, filled: Bool = false) -> some View {
+        background(Color.primary.opacity(filled ? 0.055 : 0.015), in: shape)
+            .overlay {
+                shape.strokeBorder(Color.primary.opacity(0.105), lineWidth: 0.75)
                     .allowsHitTesting(false)
-            )
-            .shadow(
-                color: Color.black.opacity(shadowOpacity > 0 ? shadowOpacity * 0.65 : 0),
-                radius: shadowRadius,
-                y: shadowY
-            )
-    }
-
-    /// 暗色液态玻璃胶囊（与 TopNavigationBar.swift:697 同款：.prominent + Color.black.opacity(0.18)）
-    func iconStudioDarkGlassCapsule(
-        level: LiquidGlassLevel = .prominent,
-        blackTintOpacity: Double = 0.18,
-        lightweight: Bool = false
-    ) -> some View {
-        self.liquidGlassSurface(
-            level,
-            tint: Color.black.opacity(blackTintOpacity),
-            in: Capsule(style: .continuous),
-            lightweight: lightweight
-        )
-    }
-
-    /// 暗色液态玻璃圆形按钮（与顶栏圆形按钮同款通透暗色玻璃）
-    func iconStudioDarkGlassCircle(
-        level: LiquidGlassLevel = .prominent,
-        blackTintOpacity: Double = 0.18,
-        lightweight: Bool = false
-    ) -> some View {
-        self.liquidGlassSurface(
-            level,
-            tint: Color.black.opacity(blackTintOpacity),
-            in: Circle(),
-            lightweight: lightweight
-        )
-    }
-
-    /// 暗色液态玻璃控制胶囊（与顶部 Tabs 底轨同材质，不再使用平面假灰底）
-    func iconStudioDarkControlCapsule(fillOpacity: Double = 0.18) -> some View {
-        let _ = fillOpacity
-        return self.liquidGlassSurface(
-            .prominent,
-            tint: Color.black.opacity(0.18),
-            in: Capsule(style: .continuous)
-        )
-    }
-
-    /// 暗色液态玻璃控制圆钮
-    func iconStudioDarkControlCircle(fillOpacity: Double = 0.18) -> some View {
-        let _ = fillOpacity
-        return self.liquidGlassSurface(
-            .prominent,
-            tint: Color.black.opacity(0.18),
-            in: Circle()
-        )
-    }
-
-    /// 暗色液态玻璃搜索框胶囊（略沉半档方便输入，同属原生 Liquid Glass 材质）
-    func iconStudioDarkInputCapsule(tint: Color) -> some View {
-        let _ = tint
-        let shape = Capsule(style: .continuous)
-        return self
-            .liquidGlassSurface(.regular, tint: Color.black.opacity(0.26), in: shape)
-            .overlay(
-                shape
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
-                    .allowsHitTesting(false)
-            )
-    }
-
-    /// 自适应暗色液态玻璃点缀胶囊 / 圆角块（主操作按钮专用：原生 Liquid Glass + 暗调收敛氛围色 + 顶栏同款斜向亮边）
-    func iconStudioAccentSurface(
-        tint: Color,
-        cornerRadius: CGFloat? = nil
-    ) -> some View {
-        let palette = IconStudioAdaptivePalette(tint: tint)
-        return Group {
-            if let cornerRadius {
-                let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                self
-                    .liquidGlassSurface(.max, tint: palette.darkAccentFill.opacity(0.62), in: shape)
-                    .overlay(
-                        shape
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.8
-                            )
-                            .allowsHitTesting(false)
-                    )
-            } else {
-                let shape = Capsule(style: .continuous)
-                self
-                    .liquidGlassSurface(.max, tint: palette.darkAccentFill.opacity(0.62), in: shape)
-                    .overlay(
-                        shape
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.34), Color.white.opacity(0.08)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 0.8
-                            )
-                            .allowsHitTesting(false)
-                    )
             }
-        }
     }
 
-    /// 图标墙卡片 hover 专用轻量胶囊（高速滚动划过时不动态创建原生 .glassEffect()，保持 120fps）
-    func iconStudioLightweightHoverAccentCapsule(tint: Color) -> some View {
-        let shape = Capsule(style: .continuous)
-        let palette = IconStudioAdaptivePalette(tint: tint)
-        return self
-            .background {
-                ZStack {
-                    shape.fill(Color(hex: "0C0F14").opacity(0.84))
-                    shape.fill(palette.darkAccentFill.opacity(0.64))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.10), Color.clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                }
-            }
-            .clipShape(shape)
-            .overlay(
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.30), Color.white.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
-                    .allowsHitTesting(false)
-            )
-    }
-}
-
-/// 专用于 `matchedGeometryEffect` 的原生暗色液态玻璃选中胶囊（与顶部 TopNavigationBar 选中「图标」胶囊 100% 同款）
-struct IconStudioAccentCapsulePill: View {
-    let tint: Color
-
-    var body: some View {
-        let shape = Capsule(style: .continuous)
-        let _ = tint
-        Color.clear
-            .liquidGlassSurface(.max, tint: Color.black.opacity(0.18), in: shape)
-            .overlay(
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.34),
-                                Color.white.opacity(0.08)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
-                    .allowsHitTesting(false)
-            )
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
-    }
-}
-
-private struct IconStudioAccentRoundedFill: View {
-    let tint: Color
-    let cornerRadius: CGFloat
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let _ = tint
-        Color.clear
-            .liquidGlassSurface(.max, tint: Color.black.opacity(0.18), in: shape)
-            .overlay(
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.32),
-                                Color.white.opacity(0.08)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
-                    .allowsHitTesting(false)
-            )
+    func iconStudioAccentSurface(tint: Color) -> some View {
+        background(tint.gradient, in: Capsule())
     }
 }
 
@@ -281,39 +26,54 @@ enum IconStudioImageProcessors {
     static let dockAndBatch = DownsamplingImageProcessor(size: CGSize(width: 128, height: 128))
 }
 
-// MARK: - 图标工坊主工作台（暗色液态玻璃 + 模糊取色氛围背景 + 内部滚动与渲染隔离优化）
+// MARK: - 图标工坊主工作台
 
 struct IconStudioView: View {
     @ObservedObject var viewModel: IconStudioViewModel
     var isVisible: Bool = true
     var onOpenSettings: () -> Void
 
-    @StateObject private var exploreAtmosphere = ExploreAtmosphereController(wallpaperMode: false)
     @Environment(\.mainTopBarContentPadding) private var topBarPadding
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Namespace private var appFilterNamespace
     @Namespace private var sourceTabNamespace
+    @StateObject private var atmosphere = ExploreAtmosphereController(wallpaperMode: false)
+    @State private var trial = StudioDockTrial()
+    @State private var showsPermission = false
     @State private var isEditingAliasPopover = false
     @State private var aliasDraftText = ""
     @State private var isStageDropTargeted = false
 
-    private let txt = ArcTextColors(isLightMode: false)
-    private var accentTint: Color { exploreAtmosphere.tint.primary }
+    @Environment(\.arcIsLightMode) private var isLightMode
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
+    private var accentTint: Color { .blue }
+    private var sidebarColor: Color { isLightMode ? Color(hex: "EDF4FC") : Color(hex: "242830") }
+
+    private var atmosphereIcon: NSImage? {
+        guard isVisible, let app = viewModel.selectedApp ?? viewModel.dockApps.first ?? viewModel.allApps.first else { return nil }
+        return viewModel.iconImage(for: app)
+    }
 
     private let wallColumns = [
         GridItem(.adaptive(minimum: 112, maximum: 146), spacing: 10),
     ]
 
     var body: some View {
+        let icon = atmosphereIcon
         ZStack {
-            // 与壁纸/媒体/动漫/我的列表同构：暗色氛围背景延伸至顶部导航栏下方
-            IconStudioAtmosphereBackground(tint: exploreAtmosphere.tint)
+            if isVisible {
+                IconStudioAtmosphereBackground(tint: atmosphere.tint, referenceImage: atmosphere.referenceImage)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
 
             Group {
                 if viewModel.isBatchMode {
                     IconStudioBatchView(
                         viewModel: viewModel,
-                        onOpenSettings: onOpenSettings
+                        isVisible: isVisible
                     )
                     .transition(.opacity)
                 } else {
@@ -322,53 +82,45 @@ struct IconStudioView: View {
                 }
             }
             .padding(.top, topBarPadding)
-
-            if let banner = viewModel.statusBannerMessage {
-                VStack {
-                    Spacer()
+        }
+        .animation(reduceMotion ? nil : AppFluidMotion.contentCrossfade, value: viewModel.isBatchMode)
+        .overlay(alignment: .bottom) {
+            // 进度文案更新不应反复触发进场，也不能给下层图标墙附加动画。
+            ZStack {
+                if let banner = viewModel.statusBannerMessage {
                     statusToastBanner(
                         message: banner,
                         isError: viewModel.statusBannerIsError,
                         isBusy: viewModel.isProgressBannerActive
                     )
                     .padding(.bottom, viewModel.isBatchMode ? 88 : 24)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-                .zIndex(20)
             }
+            .animation(reduceMotion ? nil : AppFluidMotion.contentCrossfade, value: viewModel.statusBannerMessage != nil)
         }
-        .environment(\.explorePageAtmosphereTint, exploreAtmosphere.tint)
-        .environment(\.arcIsLightMode, false)
-        .preferredColorScheme(.dark)
-        .animation(AppFluidMotion.contentCrossfade, value: viewModel.isBatchMode)
-        .animation(AppFluidMotion.contentCrossfade, value: viewModel.statusBannerMessage)
-        .onAppear {
-            if isVisible {
-                viewModel.activateIfNeeded()
-                syncAtmosphereToSelectedApp()
-            }
+        .environment(\.colorScheme, isLightMode ? .light : .dark)
+        .onChange(of: isVisible, initial: true) { _, visible in
+            if visible { viewModel.activateIfNeeded() }
+            else { trial.reset() }
         }
-        .onChange(of: isVisible) { _, visible in
-            if visible {
-                viewModel.activateIfNeeded()
-                syncAtmosphereToSelectedApp()
-            } else {
-                exploreAtmosphere.pause()
-            }
+        // 只响应当前图标本身的替换，不让其它行的异步加载、图库悬停反复取色。
+        .onChange(of: icon.map(ObjectIdentifier.init), initial: true) { _, _ in
+            if isVisible { updateAtmosphere(icon) }
+            else { atmosphere.clearMemory() }
         }
-        .onChange(of: viewModel.selectedAppID) { _, _ in
-            if isVisible {
-                syncAtmosphereToSelectedApp()
-            }
-        }
-        .onChange(of: viewModel.iconRevision) { _, _ in
-            if isVisible {
-                syncAtmosphereToSelectedApp()
-            }
+        .onChange(of: viewModel.selectedAppID) { trial.reset(); showsPermission = false }
+        .onChange(of: viewModel.sourceTab) { trial.reset() }
+        .onChange(of: viewModel.isBatchMode) { trial.reset() }
+        .onChange(of: viewModel.isApplyingSingle) { trial.reset() }
+        .onDisappear { trial.reset() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            trial.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if isVisible {
                 viewModel.refreshAppManagementPermissionStatus(silent: true)
+                if atmosphere.referenceImage == nil { updateAtmosphere(icon) }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .iconStudioConfigurationDidChange)) { notification in
@@ -379,27 +131,12 @@ struct IconStudioView: View {
         }
     }
 
-    // MARK: - 氛围取色同步
-
-    private func syncAtmosphereToSelectedApp() {
-        if let app = viewModel.selectedApp {
-            let icon = viewModel.iconImage(for: app)
-            exploreAtmosphere.updateFromNSImage(
-                icon,
-                key: "app:\(app.id):\(viewModel.iconRevision.uuidString)"
-            )
-            return
-        }
-        if let fallback = viewModel.dockApps.first ?? viewModel.allApps.first {
-            let icon = viewModel.iconImage(for: fallback)
-            exploreAtmosphere.updateFromNSImage(
-                icon,
-                key: "app:\(fallback.id):\(viewModel.iconRevision.uuidString)"
-            )
-        }
+    private func updateAtmosphere(_ icon: NSImage?) {
+        guard let icon else { atmosphere.resetToFallback(); return }
+        atmosphere.updateFromNSImage(icon, key: "icon:\(ObjectIdentifier(icon))")
     }
 
-    // MARK: - 主布局：暗色悬浮侧栏 + 固定上区与内部滚动图标墙
+    // MARK: - 固定侧栏与独立滚动的图标库
 
     private var mainStudioContent: some View {
         HStack(spacing: 14) {
@@ -414,7 +151,7 @@ struct IconStudioView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - 左侧暗色玻璃侧栏（顶区固定 + 分割线 + 列表安全裁切渐隐）
+    // MARK: - 应用侧栏（顶区固定 + 分割线 + 列表安全裁切渐隐）
 
     private var sidebarPanel: some View {
         VStack(spacing: 0) {
@@ -443,29 +180,18 @@ struct IconStudioView: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .iconStudioDarkInputCapsule(tint: accentTint)
+                .iconStudioControl(in: Capsule(), filled: true)
 
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
-                        viewModel.toggleMultiSelectMode()
-                    }
+                    viewModel.toggleMultiSelectMode()
                 } label: {
                     Image(systemName: viewModel.isMultiSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(viewModel.isMultiSelectMode ? Color.white : txt.secondary)
                         .frame(width: 32, height: 32)
                         .contentShape(Circle())
-                        .background {
-                            if viewModel.isMultiSelectMode {
-                                Circle()
-                                    .fill(accentTint.opacity(0.32))
-                                    .overlay(Circle().strokeBorder(accentTint.opacity(0.65), lineWidth: 0.8))
-                            } else {
-                                Circle()
-                                    .fill(Color.black.opacity(0.34))
-                                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7))
-                            }
-                        }
+                        .background(viewModel.isMultiSelectMode ? accentTint : Color.clear, in: Circle())
+                        .animation(reduceMotion ? nil : AppFluidMotion.hoverEase, value: viewModel.isMultiSelectMode)
                 }
                 .buttonStyle(.plain)
                 .help(t("iconStudio.action.multiSelect"))
@@ -473,7 +199,7 @@ struct IconStudioView: View {
             .padding(.horizontal, 12)
             .padding(.top, 12)
 
-            // 暗色分段筛选
+            // 分段筛选
             sidebarFilterControl
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
@@ -487,7 +213,7 @@ struct IconStudioView: View {
                         .foregroundStyle(txt.primary.opacity(0.92))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.44)
+                        .iconStudioControl(in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 12)
@@ -495,7 +221,7 @@ struct IconStudioView: View {
             }
 
             Rectangle()
-                .fill(Color.white.opacity(0.07))
+                .fill(txt.border)
                 .frame(height: 0.5)
                 .padding(.top, 10)
 
@@ -543,14 +269,8 @@ struct IconStudioView: View {
                 multiSelectFooterBar
             }
         }
-        .iconStudioDarkPanel(
-            cornerRadius: 20,
-            tint: accentTint,
-            fillOpacity: 0.66,
-            shadowOpacity: 0.28,
-            shadowRadius: 14,
-            shadowY: 6
-        )
+        .background(sidebarColor)
+        .clipShape(.rect(cornerRadius: 19))
     }
 
     private var sidebarFilterControl: some View {
@@ -558,30 +278,32 @@ struct IconStudioView: View {
             ForEach(IconAppListFilter.allCases) { filter in
                 let isSelected = viewModel.appFilter == filter
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                        viewModel.appFilter = filter
-                    }
+                    if !isSelected { viewModel.appFilter = filter }
                 } label: {
                     Text(t(filter.titleKey))
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.white : txt.secondary)
+                        .foregroundStyle(isSelected ? accentTint : txt.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .frame(height: 26)
                         .background {
                             if isSelected {
-                                IconStudioAccentCapsulePill(tint: accentTint)
+                                Capsule().fill(txt.surfaceFill)
+                                    .shadow(color: .black.opacity(0.09), radius: 2, y: 1)
                                     .matchedGeometryEffect(id: "iconStudioSidebarFilter", in: appFilterNamespace)
                             }
                         }
                         .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .help(t(filter.titleKey))
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(3)
-        .iconStudioDarkGlassCapsule(level: .prominent, blackTintOpacity: 0.18)
+        .background(txt.controlFill.opacity(0.55), in: Capsule())
+        .animation(reduceMotion ? nil : AppFluidMotion.interactiveSpring, value: viewModel.appFilter)
     }
 
     @ViewBuilder
@@ -647,7 +369,7 @@ struct IconStudioView: View {
                     .foregroundStyle(txt.primary.opacity(0.9))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .iconStudioDarkControlCapsule(fillOpacity: 0.44)
+                    .iconStudioControl(in: Capsule())
             }
             .buttonStyle(.plain)
 
@@ -672,7 +394,7 @@ struct IconStudioView: View {
         .padding(.vertical, 10)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.white.opacity(0.08))
+                .fill(txt.controlFill)
                 .frame(height: 0.5)
         }
     }
@@ -683,26 +405,24 @@ struct IconStudioView: View {
         VStack(spacing: 0) {
             toolbarRow
 
-            if viewModel.needsAppManagementBanner {
-                appManagementPermissionBanner
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
                 IconStudioDockPreviewBar(
                     viewModel: viewModel,
-                    isBatchPreviewMode: false,
-                    onOpenSettings: onOpenSettings
+                    isVisible: isVisible,
+                    trial: isVisible ? trial : nil
                 )
 
                 if let app = viewModel.selectedApp {
                     selectedAppHeader(app)
+                        .animation(reduceMotion ? nil : AppFluidMotion.contentCrossfade, value: viewModel.needsAppManagementBanner)
                     sourceAndStyleBar(app)
                     stageBodyContent(app)
+                        .id(app.id)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    if viewModel.needsAppManagementBanner {
+                        permissionButton.padding(.top, 12)
+                    }
                     emptyHint(t("iconStudio.empty.selectApp"))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -728,36 +448,16 @@ struct IconStudioView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(AppFluidMotion.contentCrossfade, value: viewModel.needsAppManagementBanner)
     }
 
-    // MARK: - 顶部暗色液态玻璃工具栏行
+    // MARK: - 标题与工具栏
 
     private var toolbarRow: some View {
         HStack(spacing: 10) {
             Text(t("settings.iconStudio"))
-                .font(.system(size: 20, weight: .bold))
+                .font(.system(size: 24, weight: .bold))
                 .foregroundStyle(txt.primary)
                 .lineLimit(1)
-
-            Button(action: onOpenSettings) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(quotaDotColor)
-                        .frame(width: 6, height: 6)
-                    Text(quotaBadgeText)
-                        .font(.caption.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(txt.secondary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .iconStudioDarkControlCapsule(fillOpacity: 0.44)
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-            .help(t("iconStudio.dockPreview.openApiSettings"))
 
             Spacer(minLength: 12)
 
@@ -771,10 +471,10 @@ struct IconStudioView: View {
                             systemImage: "arrow.uturn.backward.circle"
                         )
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(txt.primary)
                         .padding(.horizontal, 12)
                         .frame(height: 34)
-                        .iconStudioAccentSurface(tint: .orange)
+                        .iconStudioControl(in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -787,10 +487,11 @@ struct IconStudioView: View {
                         .foregroundStyle(txt.primary.opacity(0.92))
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
-                        .iconStudioDarkGlassCircle(level: .prominent, blackTintOpacity: 0.18)
+                        .iconStudioControl(in: Circle())
                 }
                 .buttonStyle(.plain)
                 .help(t("iconStudio.action.refreshDock"))
+                .accessibilityLabel(t("iconStudio.action.refreshDock"))
 
                 Button(action: onOpenSettings) {
                     Image(systemName: "slider.horizontal.3")
@@ -798,14 +499,17 @@ struct IconStudioView: View {
                         .foregroundStyle(txt.primary.opacity(0.92))
                         .frame(width: 34, height: 34)
                         .contentShape(Circle())
-                        .iconStudioDarkGlassCircle(level: .prominent, blackTintOpacity: 0.18)
+                        .iconStudioControl(in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help(t("iconStudio.dockPreview.openApiSettings"))
+                .help(t("iconStudio.dockPreview.openApiSettings") + " · " + quotaBadgeText)
+                .accessibilityLabel(t("iconStudio.dockPreview.openApiSettings"))
+                .accessibilityValue(quotaBadgeText)
 
                 Button {
                     viewModel.enterBatchMode()
                 } label: {
+                    let tint = atmosphere.referenceImage == nil ? Color.accentColor : atmosphere.tint.primary
                     Label(
                         viewModel.isMultiSelectMode && !viewModel.multiSelectedAppIDs.isEmpty
                             ? String(format: t("iconStudio.action.batchModeCount"), viewModel.multiSelectedAppIDs.count)
@@ -813,223 +517,132 @@ struct IconStudioView: View {
                         systemImage: "square.grid.2x2"
                     )
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(StudioBatchButtonText(tint: tint))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .iconStudioAccentSurface(tint: accentTint)
+                    .iconStudioAccentSurface(tint: tint)
+                    .overlay(Capsule().strokeBorder(txt.border, lineWidth: 0.75).allowsHitTesting(false))
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
             }
-            .glassContainer(spacing: 8)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.bottom, 10)
     }
 
-    // MARK: - App 管理（TCC）权限引导条
+    // MARK: - App 管理权限（保留申请、系统设置和重检）
 
-    private var appManagementPermissionBanner: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "app.badge.checkmark")
-                .font(.title3)
-                .foregroundStyle(.orange)
-                .frame(width: 34, height: 34)
-                .background(Circle().fill(Color.orange.opacity(0.16)))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(t("iconStudio.permission.appManagementTitle"))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(txt.primary)
-
-                Text(t("iconStudio.permission.appManagementSubtitle"))
-                    .font(.caption)
-                    .foregroundStyle(txt.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8) {
-                if viewModel.appManagementStatus == .notDetermined {
-                    Button {
-                        viewModel.requestAppManagementPermission()
-                    } label: {
-                        Label(t("iconStudio.permission.requestButton"), systemImage: "lock.open")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .iconStudioAccentSurface(tint: .orange)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    viewModel.openAppManagementSettings()
-                } label: {
-                    Label(t("iconStudio.permission.openSettingsButton"), systemImage: "gearshape")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(txt.primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.46)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    viewModel.refreshAppManagementPermissionStatus(silent: false)
-                } label: {
-                    Text(t("iconStudio.permission.recheckButton"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(txt.primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.46)
-                }
-                .buttonStyle(.plain)
+    private var permissionButton: some View {
+        Button { showsPermission.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "lock").foregroundStyle(.orange)
+                Text(t("iconStudio.permission.requestButton"))
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .iconStudioDarkPanel(cornerRadius: 16, tint: .orange, fillOpacity: 0.70)
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.8)
-                .allowsHitTesting(false)
-        )
+        .buttonStyle(.plain)
+        .help(t("iconStudio.permission.appManagementTitle"))
+        .popover(isPresented: $showsPermission, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(t("iconStudio.permission.appManagementTitle"), systemImage: "lock.shield")
+                    .font(.headline)
+                Text(t("iconStudio.permission.appManagementSubtitle"))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if viewModel.appManagementStatus == .notDetermined {
+                    Button(t("iconStudio.permission.requestButton")) {
+                        showsPermission = false
+                        viewModel.requestAppManagementPermission()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                HStack {
+                    Button(t("iconStudio.permission.openSettingsButton")) {
+                        showsPermission = false
+                        viewModel.openAppManagementSettings()
+                    }
+                    Button(t("iconStudio.permission.recheckButton")) {
+                        showsPermission = false
+                        viewModel.refreshAppManagementPermissionStatus(silent: false)
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            .frame(width: 340, alignment: .leading)
+            .padding(18)
+        }
     }
 
-    // MARK: - 选中应用的头部信息卡（固定不随图标墙滚动，零 blur 开销）
-
-    @ViewBuilder
     private func selectedAppHeader(_ app: LocalAppTarget) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [accentTint.opacity(0.24), Color.clear],
-                            center: .center,
-                            startRadius: 4,
-                            endRadius: 28
-                        )
-                    )
-                    .frame(width: 54, height: 54)
-
-                Image(nsImage: viewModel.iconImage(for: app))
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 46, height: 46)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(app.name)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(txt.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
+        HStack(spacing: 12) {
+            Image(nsImage: viewModel.iconImage(for: app))
+                .resizable().scaledToFit()
+                .frame(width: 54, height: 54)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(app.name)
+                        .font(.title3.bold())
+                        .lineLimit(1)
+                        .help(app.name)
+                    if app.hasCustomIcon && app.writeCapability != .sipProtected {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text(t("iconStudio.tag.customized"))
+                            .font(.caption).foregroundStyle(txt.secondary)
+                    }
+                    if app.writeCapability == .sipProtected ||
+                        (app.writeCapability == .requiresAdmin && !viewModel.needsAppManagementBanner) {
+                        capabilityMetadataLabel(for: app.writeCapability)
+                    }
+                }
                 HStack(spacing: 6) {
                     Text(app.displayPath)
-                        .font(.caption)
-                        .foregroundStyle(txt.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(txt.tertiary)
-
-                    capabilityMetadataLabel(for: app.writeCapability)
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    if app.hasCustomIcon && app.writeCapability != .sipProtected {
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(txt.tertiary)
-
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(LiquidGlassColors.onlineGreen)
-                                .frame(width: 5, height: 5)
-                            Text(t("iconStudio.tag.customized"))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(txt.secondary)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(txt.tertiary)
-
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(app.displayPath)
                     Button {
                         aliasDraftText = viewModel.currentAlias ?? ""
                         isEditingAliasPopover = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(
-                                viewModel.currentAlias.map { String(format: t("iconStudio.alias.label"), $0) }
-                                    ?? t("iconStudio.alias.set")
-                            )
-                            Image(systemName: "pencil")
-                                .font(.caption2)
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(txt.primary.opacity(0.84))
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.08))
-                        )
+                        Image(systemName: "pencil").frame(width: 18, height: 18)
                     }
                     .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(t("iconStudio.alias.set"))
+                    .help(viewModel.currentAlias.map { String(format: t("iconStudio.alias.label"), $0) }
+                          ?? t("iconStudio.alias.set"))
                     .popover(isPresented: $isEditingAliasPopover, arrowEdge: .bottom) {
                         aliasEditorPopover(for: app)
                     }
                 }
+                .font(.callout).foregroundStyle(txt.secondary)
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 8) {
-                Button {
-                    viewModel.openCreatorWithFilePicker()
-                } label: {
-                    Label(t("iconStudio.action.localCreator"), systemImage: "wand.and.stars")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(txt.primary.opacity(0.92))
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.46)
+            HStack(spacing: 16) {
+                if viewModel.needsAppManagementBanner && !app.isFolder && app.writeCapability != .sipProtected {
+                    permissionButton
+                    Divider().frame(height: 16)
                 }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-
+                Button { viewModel.openCreatorWithFilePicker() } label: {
+                    Label(t("iconStudio.action.localCreator"), systemImage: "wand.and.stars")
+                }
+                .help(t("iconStudio.action.localCreator"))
                 if app.writeCapability != .sipProtected {
-                    Button {
-                        viewModel.restoreDefaultIcon(for: app)
-                    } label: {
+                    Divider().frame(height: 16)
+                    Button { viewModel.restoreDefaultIcon(for: app) } label: {
                         Label(t("iconStudio.action.restoreDefault"), systemImage: "arrow.uturn.backward")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(txt.primary.opacity(0.92))
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .iconStudioDarkControlCapsule(fillOpacity: 0.46)
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(!app.hasCustomIcon || viewModel.isApplyingSingle)
-                    .opacity((!app.hasCustomIcon || viewModel.isApplyingSingle) ? 0.42 : 1)
+                    .help(t("iconStudio.action.restoreDefault"))
                 }
             }
+            .font(.callout.weight(.medium))
+            .buttonStyle(.plain)
+            .lineLimit(1)
+            .layoutPriority(1)
         }
-        .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .iconStudioDarkPanel(cornerRadius: 18, tint: accentTint, fillOpacity: 0.64)
+        .padding(.horizontal, 4)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     @ViewBuilder
@@ -1084,131 +697,144 @@ struct IconStudioView: View {
         .padding(14)
     }
 
-    // MARK: - 来源分段与风格筛选（轻量暗色胶囊，零实时折射开销）
+    // MARK: - 来源标签和搜索。窄窗口或长译文下把搜索移到下一行。
 
     private func sourceAndStyleBar(_ app: LocalAppTarget) -> some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 3) {
-                ForEach(IconStudioSourceTab.allCases) { tab in
-                    if !(tab == .bundled && app.isFolder) {
-                        let isSelected = viewModel.sourceTab == tab
-                        Button {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                                viewModel.sourceTab = tab
-                            }
-                        } label: {
-                            Text(t(tab.titleKey))
-                                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? Color.white : txt.secondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 12)
-                                .frame(height: 28)
-                                .background {
-                                    if isSelected {
-                                        IconStudioAccentCapsulePill(tint: accentTint)
-                                            .matchedGeometryEffect(id: "iconStudioSourceTab", in: sourceTabNamespace)
-                                    }
-                                }
-                                .contentShape(Capsule(style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                sourceTabs(app).fixedSize()
+                Spacer(minLength: 0)
+                if viewModel.sourceTab == .macOSIcons { remoteSearch }
             }
-            .padding(3)
-            .iconStudioDarkControlCapsule(fillOpacity: 0.50)
-            .onChange(of: viewModel.sourceTab) { _, tab in
-                if tab == .macOSIcons && viewModel.remoteIcons.isEmpty && viewModel.remoteErrorMessage == nil && !viewModel.isLoadingRemote {
-                    viewModel.loadContextForSelectedApp(allowRemoteFetch: viewModel.autoFetchEnabled)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                ScrollView(.horizontal, showsIndicators: false) { sourceTabs(app) }
+                if viewModel.sourceTab == .macOSIcons { remoteSearch }
             }
-
-            Spacer(minLength: 8)
-
-            if viewModel.sourceTab == .macOSIcons {
-                HStack(spacing: 8) {
-                    Menu {
-                        ForEach(IconStyleFilter.allCases) { style in
-                            Button {
-                                viewModel.updateStyleFilter(style)
-                            } label: {
-                                HStack {
-                                    Text(t(style.titleKey))
-                                    if viewModel.styleFilter == style {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(t(viewModel.styleFilter.titleKey))
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(txt.secondary)
-                        }
-                        .foregroundStyle(txt.primary.opacity(0.92))
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.50)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(txt.secondary.opacity(0.8))
-
-                        TextField(t("iconStudio.queryPlaceholder"), text: $viewModel.customQueryText)
-                            .textFieldStyle(.plain)
-                            .font(.callout)
-                            .foregroundStyle(txt.primary)
-                            .onSubmit {
-                                viewModel.fetchRemoteIconsForSelectedApp(
-                                    customQuery: viewModel.customQueryText,
-                                    forceRefresh: false
-                                )
-                            }
-
-                        if !viewModel.customQueryText.isEmpty {
-                            Button {
-                                viewModel.customQueryText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.callout)
-                                    .foregroundStyle(txt.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(minWidth: 160, idealWidth: 210, maxWidth: 250)
-                    .frame(height: 34)
-                    .iconStudioDarkInputCapsule(tint: accentTint)
-
-                    Button {
-                        viewModel.fetchRemoteIconsForSelectedApp(
-                            customQuery: viewModel.customQueryText,
-                            forceRefresh: true
-                        )
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(txt.primary.opacity(0.92))
-                            .frame(width: 34, height: 34)
-                            .contentShape(Circle())
-                            .iconStudioDarkControlCircle(fillOpacity: 0.50)
-                    }
-                    .buttonStyle(.plain)
-                    .help(t("iconStudio.action.forceRefresh"))
-                }
+            .padding(.bottom, 6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) { Divider() }
+        .onChange(of: viewModel.sourceTab) { _, tab in
+            if tab == .macOSIcons && viewModel.remoteIcons.isEmpty && viewModel.remoteErrorMessage == nil && !viewModel.isLoadingRemote {
+                viewModel.loadContextForSelectedApp(allowRemoteFetch: viewModel.autoFetchEnabled)
             }
         }
+    }
+
+    private func sourceTabs(_ app: LocalAppTarget) -> some View {
+        HStack(spacing: 22) {
+            ForEach(IconStudioSourceTab.allCases.filter { !app.isFolder || $0 != .bundled }) { tab in
+                let selected = viewModel.sourceTab == tab
+                Button {
+                    if !selected { viewModel.sourceTab = tab }
+                } label: {
+                    Text(t(tab.titleKey))
+                        .font(.system(size: 14, weight: selected ? .bold : .medium))
+                        .foregroundStyle(selected ? txt.primary : txt.secondary)
+                        .frame(height: 46)
+                        .padding(.horizontal, 3)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .bottom) {
+                            if selected {
+                                Capsule().fill(accentTint).frame(height: 3)
+                                    .matchedGeometryEffect(id: "iconStudioSourceTab", in: sourceTabNamespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .animation(reduceMotion ? nil : AppFluidMotion.interactiveSpring, value: viewModel.sourceTab)
+    }
+
+    private var remoteSearch: some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(IconStyleFilter.allCases) { style in
+                    Button {
+                        viewModel.updateStyleFilter(style)
+                    } label: {
+                        HStack {
+                            Text(t(style.titleKey))
+                            if viewModel.styleFilter == style {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(t(viewModel.styleFilter.titleKey))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(txt.secondary)
+                }
+                .foregroundStyle(txt.primary.opacity(0.92))
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(txt.secondary.opacity(0.8))
+
+                TextField(t("iconStudio.queryPlaceholder"), text: $viewModel.customQueryText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(txt.primary)
+                    .onSubmit {
+                        viewModel.fetchRemoteIconsForSelectedApp(
+                            customQuery: viewModel.customQueryText,
+                            forceRefresh: false
+                        )
+                    }
+
+                if !viewModel.customQueryText.isEmpty {
+                    Button {
+                        viewModel.customQueryText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(txt.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minWidth: 120, idealWidth: 190, maxWidth: 240)
+            .frame(height: 34)
+            .iconStudioControl(in: Capsule(), filled: true)
+
+            Button {
+                viewModel.fetchRemoteIconsForSelectedApp(
+                    customQuery: viewModel.customQueryText,
+                    forceRefresh: true
+                )
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(txt.primary.opacity(0.92))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(refreshDetails)
+            .accessibilityLabel(t("iconStudio.action.forceRefresh"))
+        }
+    }
+
+    private var refreshDetails: String {
+        var details = [t("iconStudio.action.forceRefresh"), "macosicons.com · \(viewModel.remoteIcons.count)"]
+        if viewModel.usedCacheForCurrentRemote { details.append(t("iconStudio.cacheHitBadge")) }
+        return details.joined(separator: "\n")
     }
 
     // MARK: - 右侧内部滚动内容面板
@@ -1230,7 +856,6 @@ struct IconStudioView: View {
                     .padding(18)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.64)
         }
     }
 
@@ -1244,7 +869,6 @@ struct IconStudioView: View {
                     .foregroundStyle(txt.secondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.64)
         } else if let errorMsg = viewModel.remoteErrorMessage {
             let isKeyOrQuotaError = errorMsg == t("iconStudio.error.apiKeyMissing")
             remoteEmptyOrErrorCard(message: errorMsg, isMissingKey: isKeyOrQuotaError, app: app)
@@ -1252,21 +876,7 @@ struct IconStudioView: View {
             remoteEmptyOrErrorCard(message: t("iconStudio.empty.noRemoteResults"), isMissingKey: false, app: app)
         } else {
             scrollableWallPanel {
-                HStack(spacing: 8) {
-                    sourceHeader(label: "macosicons.com", count: viewModel.remoteIcons.count)
-                    if viewModel.usedCacheForCurrentRemote {
-                        Text(t("iconStudio.cacheHitBadge"))
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(txt.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.08))
-                            )
-                    }
-                    Spacer()
-                }
+                EmptyView()
             } gridContent: {
                 ForEach(viewModel.remoteIcons) { candidate in
                     let key = "remote:\(candidate.id)"
@@ -1284,6 +894,8 @@ struct IconStudioView: View {
                         onToggleFavorite: { viewModel.toggleFavorite(candidate) }
                     )
                     .equatable()
+                    .modifier(StudioTryOn(trial: trial, appID: app.id))
+                    .id(candidate)
                     .contextMenu {
                         Button(t("iconStudio.action.apply")) {
                             viewModel.applyRemoteCandidate(candidate, to: app, assetKey: key)
@@ -1338,6 +950,7 @@ struct IconStudioView: View {
                         onApply: { viewModel.applyLocalFile(url, to: app, sourceLabel: "bundled", assetKey: key) }
                     )
                     .equatable()
+                    .modifier(StudioTryOn(trial: trial, appID: app.id))
                 }
             }
         }
@@ -1368,6 +981,8 @@ struct IconStudioView: View {
                         onRemove: { viewModel.removeFavorite(id: fav.id) }
                     )
                     .equatable()
+                    .modifier(StudioTryOn(trial: trial, appID: app.id))
+                    .id(fav)
                 }
             }
         }
@@ -1391,7 +1006,7 @@ struct IconStudioView: View {
                             .foregroundStyle(txt.primary.opacity(0.9))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .iconStudioDarkControlCapsule(fillOpacity: 0.44)
+                            .iconStudioControl(in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1411,6 +1026,7 @@ struct IconStudioView: View {
                         onApply: { viewModel.applyHistoryRecord(record, to: app) }
                     )
                     .equatable()
+                    .modifier(StudioTryOn(trial: trial, appID: app.id))
                 }
             }
         }
@@ -1425,34 +1041,27 @@ struct IconStudioView: View {
         return parts.joined(separator: " · ")
     }
 
-    /// 固定面板外框 + 固定顶栏 + 内部丝滑滚动 `LazyVGrid`
+    /// 图标直接排列在中性画布上，保留历史等本地来源的操作行。
     private func scrollableWallPanel<Header: View, GridContent: View>(
         @ViewBuilder header: () -> Header,
         @ViewBuilder gridContent: () -> GridContent
     ) -> some View {
         VStack(spacing: 0) {
-            header()
-                .padding(.horizontal, 16)
-                .padding(.top, 11)
-                .padding(.bottom, 10)
-
-            Rectangle()
-                .fill(Color.white.opacity(0.07))
-                .frame(height: 0.5)
-
+            if Header.self != EmptyView.self {
+                header().padding(.vertical, 8).padding(.horizontal, 4)
+            }
             ScrollView(.vertical, showsIndicators: true) {
                 LazyVGrid(columns: wallColumns, spacing: 10) {
                     gridContent()
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
+                .padding(.horizontal, 6)
+                .padding(.top, 18)
                 .padding(.bottom, 16)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.64)
     }
 
     private func sourceHeader(label: String, count: Int) -> some View {
@@ -1474,16 +1083,26 @@ struct IconStudioView: View {
                 .foregroundStyle(txt.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.64)
     }
 
     private func remoteEmptyOrErrorCard(message: String, isMissingKey: Bool, app: LocalAppTarget) -> some View {
+        ViewThatFits(in: .vertical) {
+            remoteRecoveryActions(message: message, isMissingKey: isMissingKey, app: app)
+            ScrollView {
+                remoteRecoveryActions(message: message, isMissingKey: isMissingKey, app: app)
+                    .padding(.vertical, 12)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func remoteRecoveryActions(message: String, isMissingKey: Bool, app: LocalAppTarget) -> some View {
         VStack(spacing: 14) {
             Image(systemName: isMissingKey ? "key.viewfinder" : "magnifyingglass")
                 .font(.system(size: 26, weight: .light))
                 .foregroundStyle(accentTint)
                 .frame(width: 54, height: 54)
-                .iconStudioDarkControlCircle(fillOpacity: 0.48)
+                .iconStudioControl(in: Circle())
 
             Text(message)
                 .font(.body)
@@ -1514,7 +1133,7 @@ struct IconStudioView: View {
                             .foregroundStyle(txt.primary)
                             .padding(.horizontal, 14)
                             .frame(height: 34)
-                            .iconStudioDarkControlCapsule(fillOpacity: 0.48)
+                            .iconStudioControl(in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1528,7 +1147,7 @@ struct IconStudioView: View {
                             .foregroundStyle(txt.primary)
                             .padding(.horizontal, 14)
                             .frame(height: 34)
-                            .iconStudioDarkControlCapsule(fillOpacity: 0.48)
+                            .iconStudioControl(in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1541,7 +1160,7 @@ struct IconStudioView: View {
                         .foregroundStyle(txt.primary)
                         .padding(.horizontal, 14)
                         .frame(height: 34)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.48)
+                        .iconStudioControl(in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -1574,7 +1193,7 @@ struct IconStudioView: View {
                                     }
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
-                                    .iconStudioDarkControlCapsule(fillOpacity: 0.44)
+                                    .iconStudioControl(in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1584,12 +1203,11 @@ struct IconStudioView: View {
                 .padding(.top, 4)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, 20)
-        .iconStudioDarkPanel(cornerRadius: 20, tint: accentTint, fillOpacity: 0.64)
     }
 
-    // MARK: - 底部暗色液态玻璃 Toast
+    // MARK: - 操作反馈
 
     private func statusToastBanner(message: String, isError: Bool, isBusy: Bool) -> some View {
         HStack(spacing: 10) {
@@ -1610,10 +1228,10 @@ struct IconStudioView: View {
                 } label: {
                     Text(t("iconStudio.permission.openSettingsButton"))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.orange)
+                        .foregroundStyle(txt.primary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .iconStudioAccentSurface(tint: .orange)
+                        .iconStudioControl(in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -1627,20 +1245,16 @@ struct IconStudioView: View {
                         .foregroundStyle(txt.primary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .iconStudioDarkControlCapsule(fillOpacity: 0.50)
+                        .iconStudioControl(in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .iconStudioDarkGlassCapsule(level: .prominent, blackTintOpacity: 0.22)
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
-                .allowsHitTesting(false)
-        )
-        .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(txt.border, lineWidth: 0.75).allowsHitTesting(false))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
     }
 
     private var quotaBadgeText: String {
@@ -1649,17 +1263,6 @@ struct IconStudioView: View {
             return t("iconStudio.quota.unconfigured")
         }
         return "API \(q.remaining)/\(q.monthlyLimitTotal)"
-    }
-
-    private var quotaDotColor: Color {
-        let q = viewModel.quotaSnapshot
-        if q.configuredKeyCount == 0 {
-            return LiquidGlassColors.accentCyan
-        }
-        if q.remaining == 0 {
-            return .orange
-        }
-        return LiquidGlassColors.onlineGreen
     }
 
     private func handleStageDrop(providers: [NSItemProvider]) -> Bool {
@@ -1695,57 +1298,52 @@ struct IconStudioView: View {
     }
 }
 
-// MARK: - 图标工坊暗色氛围背景（单层静态 Metal 合成，避免切应用 54 帧重光栅化）
+// MARK: - 与静态、动态列表共用的氛围背景。只模糊取色底图，不影响预览和图标。
 
 private struct IconStudioAtmosphereBackground: View {
     let tint: ExploreAtmosphereTint
+    let referenceImage: NSImage?
 
-    @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
-    @ObservedObject private var videoWallpaperManager = VideoWallpaperManager.shared
-    @ObservedObject private var wallpaperEngineBridge = WallpaperEngineXBridge.shared
-
-    private var shouldUseLightweightEffects: Bool {
-        (videoWallpaperManager.isVideoWallpaperActive && !videoWallpaperManager.isPaused) ||
-        (wallpaperEngineBridge.isControllingExternalEngine && !wallpaperEngineBridge.isExternalPaused)
-    }
+    @ObservedObject private var settings = ArcBackgroundSettings.shared
+    @ObservedObject private var video = VideoWallpaperManager.shared
+    @ObservedObject private var engine = WallpaperEngineXBridge.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        Group {
-            if arcSettings.compactMode {
-                arcSettings.compactBackground
-            } else {
-                ZStack {
-                    ArcAtmosphereBackground(
-                        tint: tint,
-                        referenceImage: nil,
-                        isLightMode: false,
-                        dotGridOpacity: arcSettings.dotGridOpacity,
-                        useNoise: true,
-                        grainIntensity: arcSettings.exploreGrainIconStudio,
-                        lightweight: shouldUseLightweightEffects
-                    )
-
-                    // 深炭压暗罩：把高饱和应用图标采样压成克制的暗色氛围微光
-                    LinearGradient(
-                        colors: [
-                            Color(hex: "090B0F").opacity(0.48),
-                            Color(hex: "090B0F").opacity(0.64),
-                            Color(hex: "080A0D").opacity(0.78)
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading
-                    )
-                }
-                // 合并为单张静态 Metal 纹理；不对此层做连续逐帧颜色动画，消除切应用时的全屏 GPU 重绘峰值
-                .drawingGroup(opaque: true)
-            }
+        if settings.compactMode {
+            settings.compactBackground
+        } else {
+            let light = settings.isLightMode
+            let lightweight = reduceTransparency || (video.isVideoWallpaperActive && !video.isPaused)
+                || (engine.isControllingExternalEngine && !engine.isExternalPaused)
+            ArcAtmosphereBackground(
+                tint: tint,
+                referenceImage: lightweight ? nil : referenceImage,
+                isLightMode: light,
+                dotGridOpacity: settings.dotGridOpacity,
+                useNoise: true,
+                grainIntensity: settings.exploreGrainIconStudio,
+                lightweight: lightweight
+            )
+            .overlay(light ? Color(hex: "FCFDFF").opacity(0.46) : Color(hex: "191B20").opacity(0.56))
+            .drawingGroup(opaque: true)
+            .transaction { $0.animation = nil }
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 }
 
-// MARK: - 侧栏应用行（轻量暗色高亮，Equatable 跳过未变化行）
+// 亮黄、白色或深色图标都保留原主色，按实际外观选取对比度更高的文字。
+private struct StudioBatchButtonText: ShapeStyle {
+    let tint: Color
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        let rgb = tint.resolve(in: environment)
+        let luminance = 0.2126 * rgb.linearRed + 0.7152 * rgb.linearGreen + 0.0722 * rgb.linearBlue
+        return luminance > 0.179 ? .black : .white
+    }
+}
+
+// MARK: - 侧栏应用行
 
 private struct SidebarAppRowView: View, @MainActor Equatable {
     let app: LocalAppTarget
@@ -1757,7 +1355,8 @@ private struct SidebarAppRowView: View, @MainActor Equatable {
     let onTap: () -> Void
 
     @State private var isHovered = false
-    private let txt = ArcTextColors(isLightMode: false)
+    @Environment(\.arcIsLightMode) private var isLightMode
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
 
     @MainActor static func == (lhs: SidebarAppRowView, rhs: SidebarAppRowView) -> Bool {
         lhs.app == rhs.app
@@ -1784,7 +1383,7 @@ private struct SidebarAppRowView: View, @MainActor Equatable {
 
                 Text(app.name)
                     .font(.callout.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.white : txt.primary.opacity(0.88))
+                    .foregroundStyle(txt.primary)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
@@ -1792,23 +1391,26 @@ private struct SidebarAppRowView: View, @MainActor Equatable {
                 if app.hasCustomIcon && app.writeCapability != .sipProtected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption2)
-                        .foregroundStyle(isSelected ? Color.white.opacity(0.92) : LiquidGlassColors.onlineGreen)
+                        .foregroundStyle(Color.green)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background {
                 if isSelected {
-                    IconStudioAccentRoundedFill(tint: accentTint, cornerRadius: 10)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(accentTint.opacity(isLightMode ? 0.14 : 0.28))
                 } else if isHovered {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
+                        .fill(txt.controlFill)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 8)
+        .help(app.name)
+        .accessibilityAddTraits((isMultiSelectMode ? isChecked : isSelected) ? .isSelected : [])
         .onHover { hovering in
             isHovered = hovering
         }
@@ -1817,8 +1419,25 @@ private struct SidebarAppRowView: View, @MainActor Equatable {
 
 // MARK: - 高性能图标墙卡片（图片层与悬停层彻底解耦，hover 不重算 KFImage）
 
+private struct StudioTryOn: ViewModifier {
+    let trial: StudioDockTrial
+    let appID: String
+    @State private var artwork = StudioArtwork()
+
+    func body(content: Content) -> some View {
+        content
+            .environment(artwork)
+            .onHover { inside in
+                if inside { trial.begin(artwork, for: appID) }
+                else { trial.end(artwork) }
+            }
+            .onDisappear { trial.end(artwork) }
+    }
+}
+
 private struct DownsampledRemoteIconImage: View, @MainActor Equatable {
     let url: URL
+    @Environment(StudioArtwork.self) private var artwork
 
     @MainActor static func == (lhs: DownsampledRemoteIconImage, rhs: DownsampledRemoteIconImage) -> Bool {
         lhs.url == rhs.url
@@ -1829,9 +1448,13 @@ private struct DownsampledRemoteIconImage: View, @MainActor Equatable {
             .setProcessor(IconStudioImageProcessors.wallTile)
             .memoryCacheExpiration(.seconds(300))
             .diskCacheExpiration(.days(7))
+            .onSuccess { [artwork] result in
+                let image = result.image
+                Task { @MainActor in artwork.image = image }
+            }
             .placeholder {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.white.opacity(0.04))
+                    .fill(Color.primary.opacity(0.05))
             }
             .resizable()
             .scaledToFit()
@@ -1841,13 +1464,26 @@ private struct DownsampledRemoteIconImage: View, @MainActor Equatable {
 private struct EquatableLocalIconImage: View, @MainActor Equatable {
     let url: URL?
     let placeholderSystemName: String
+    @Environment(StudioArtwork.self) private var artwork
 
     @MainActor static func == (lhs: EquatableLocalIconImage, rhs: EquatableLocalIconImage) -> Bool {
         lhs.url == rhs.url && lhs.placeholderSystemName == rhs.placeholderSystemName
     }
 
     var body: some View {
-        IconStudioFileIconImage(url: url, maxPixel: 224, placeholderSystemName: placeholderSystemName)
+        Group {
+            if let image = artwork.image {
+                Image(nsImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: placeholderSystemName).font(.title).foregroundStyle(.tertiary)
+            }
+        }
+        .task(id: url) { [artwork] in
+            guard let url else { return }
+            IconStudioThumbnailLoader.shared.load(url: url, maxPixel: 224) { [weak artwork] image in
+                artwork?.image = image
+            }
+        }
     }
 }
 
@@ -1989,16 +1625,15 @@ private struct IconWallTileShell<ActionContent: View>: View {
     @State private var isHovered = false
 
     var body: some View {
-        let palette = IconStudioAdaptivePalette(tint: accentTint)
         ZStack(alignment: .bottom) {
             if isCurrent || isHovered || isApplying {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isCurrent ? palette.darkAccentFill.opacity(0.45) : Color.white.opacity(0.07))
+                    .fill(isCurrent ? accentTint.opacity(0.035) : Color.primary.opacity(0.045))
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(
-                                isCurrent ? palette.accentBorder.opacity(0.65) : Color.white.opacity(0.16),
-                                lineWidth: isCurrent ? 1.1 : 0.7
+                                isCurrent ? accentTint : Color.primary.opacity(0.09),
+                                lineWidth: isCurrent ? 1.75 : 0.7
                             )
                     )
                     .allowsHitTesting(false)
@@ -2007,7 +1642,8 @@ private struct IconWallTileShell<ActionContent: View>: View {
             iconContent()
                 .frame(maxWidth: .infinity)
                 .aspectRatio(1, contentMode: .fit)
-                .padding(10)
+                .padding(9)
+                .shadow(color: .black.opacity(0.105), radius: 2, y: 1)
 
             if isHovered || isApplying {
                 Button(action: onApply) {
@@ -2025,7 +1661,7 @@ private struct IconWallTileShell<ActionContent: View>: View {
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .iconStudioLightweightHoverAccentCapsule(tint: accentTint)
+                    .iconStudioAccentSurface(tint: accentTint)
                 }
                 .buttonStyle(.plain)
                 .disabled(isAnyApplying || isSipProtected)
@@ -2036,12 +1672,12 @@ private struct IconWallTileShell<ActionContent: View>: View {
                 Button(action: onToggleFavorite) {
                     Image(systemName: isFavorite ? "heart.fill" : "heart")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isFavorite ? LiquidGlassColors.primaryPink : Color.white.opacity(0.86))
+                        .foregroundStyle(isFavorite ? LiquidGlassColors.primaryPink : Color.primary)
                         .frame(width: 24, height: 24)
                         .background(
                             Circle()
-                                .fill(Color(hex: "101318").opacity(0.82))
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                                .fill(Color(nsColor: .windowBackgroundColor))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
                         )
                 }
                 .buttonStyle(.plain)
@@ -2053,12 +1689,12 @@ private struct IconWallTileShell<ActionContent: View>: View {
                 Button(action: onRemove) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.86))
+                        .foregroundStyle(Color.primary)
                         .frame(width: 24, height: 24)
                         .background(
                             Circle()
-                                .fill(Color(hex: "101318").opacity(0.82))
-                                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                                .fill(Color(nsColor: .windowBackgroundColor))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
                         )
                 }
                 .buttonStyle(.plain)
@@ -2067,11 +1703,14 @@ private struct IconWallTileShell<ActionContent: View>: View {
             }
 
             if isCurrent && !isHovered && !isApplying {
-                Capsule(style: .continuous)
-                    .fill(palette.accentBorder)
-                    .frame(width: 18, height: 3)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, 4)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, accentTint)
+                    .background(Color(nsColor: .windowBackgroundColor), in: Circle())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(4)
+                    .accessibilityHidden(true)
             }
         }
         .aspectRatio(1, contentMode: .fit)
@@ -2079,6 +1718,7 @@ private struct IconWallTileShell<ActionContent: View>: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .help(helpText)
     }
 }
