@@ -48,7 +48,7 @@ public struct CategoryChip: View {
 
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(isSelected ? 0.96 : 0.82))
+                    .foregroundStyle(txt.primary.opacity(isSelected ? 0.96 : 0.84))
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
@@ -59,16 +59,16 @@ public struct CategoryChip: View {
                         .fill(.ultraThinMaterial)
                     if let accentColor = accentColors.first {
                         Capsule(style: .continuous)
-                            .fill(Color(hex: accentColor).opacity(isSelected ? 0.15 : 0.08))
+                            .fill(Color(hex: accentColor).opacity(isSelected ? (isLightMode ? 0.18 : 0.15) : (isLightMode ? 0.08 : 0.08)))
                     }
                 }
             )
             .overlay(
                 Capsule(style: .continuous)
                     .stroke(
-                        (accentColors.first.map { Color(hex: $0) } ?? Color.white)
-                            .opacity(isSelected ? 0.35 : 0.15),
-                        lineWidth: 0.5
+                        (accentColors.first.map { Color(hex: $0) } ?? (isLightMode ? Color.black : Color.white))
+                            .opacity(isSelected ? (isLightMode ? 0.45 : 0.35) : (isLightMode ? 0.22 : 0.15)),
+                        lineWidth: 0.6
                     )
             )
         }
@@ -123,7 +123,7 @@ public struct PixivWorkTypeChip: View {
 
                 Text(workType.displayName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(isSelected ? 0.96 : 0.82))
+                    .foregroundStyle(txt.primary.opacity(isSelected ? 0.96 : 0.84))
                     .lineLimit(1)
             }
             .padding(.horizontal, 10)
@@ -134,16 +134,16 @@ public struct PixivWorkTypeChip: View {
                         .fill(.ultraThinMaterial)
                     if let accentColor = workType.accentColors.first {
                         Capsule(style: .continuous)
-                            .fill(Color(hex: accentColor).opacity(isSelected ? 0.15 : 0.08))
+                            .fill(Color(hex: accentColor).opacity(isSelected ? (isLightMode ? 0.18 : 0.15) : 0.08))
                     }
                 }
             )
             .overlay(
                 Capsule(style: .continuous)
                     .stroke(
-                        (workType.accentColors.first.map { Color(hex: $0) } ?? Color.white)
-                            .opacity(isSelected ? 0.35 : 0.15),
-                        lineWidth: 0.5
+                        (workType.accentColors.first.map { Color(hex: $0) } ?? (isLightMode ? Color.black : Color.white))
+                            .opacity(isSelected ? (isLightMode ? 0.45 : 0.35) : (isLightMode ? 0.22 : 0.15)),
+                        lineWidth: 0.6
                     )
             )
         }
@@ -637,7 +637,12 @@ struct SiteAccountButton: View {
                     .fill(tint.opacity(isHovered ? 0.12 : 0))
                     .overlay {
                         Capsule()
-                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                            .stroke(
+                                arcSettings.isLightMode
+                                    ? Color.black.opacity(isHovered ? 0.20 : 0.10)
+                                    : Color.white.opacity(isHovered ? 0.28 : 0.14),
+                                lineWidth: 0.5
+                            )
                     }
                     .allowsHitTesting(false)
             }
@@ -688,7 +693,12 @@ struct SiteAccountSettingsButton: View {
                     .fill(tint.opacity(isHovered ? 0.12 : 0))
                     .overlay {
                         Capsule()
-                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                            .stroke(
+                                arcSettings.isLightMode
+                                    ? Color.black.opacity(isHovered ? 0.20 : 0.10)
+                                    : Color.white.opacity(isHovered ? 0.28 : 0.14),
+                                lineWidth: 0.5
+                            )
                     }
                     .allowsHitTesting(false)
             }

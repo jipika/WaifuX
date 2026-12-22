@@ -7,6 +7,7 @@ import Combine
 enum ArcThemeMode: String, CaseIterable, Identifiable {
     case light = "light"
     case dark = "dark"
+    case system = "system"
 
     var id: String { rawValue }
 
@@ -14,6 +15,7 @@ enum ArcThemeMode: String, CaseIterable, Identifiable {
         switch self {
         case .light: return "sun.max.fill"
         case .dark: return "moon.fill"
+        case .system: return "circle.lefthalf.filled"
         }
     }
 
@@ -21,6 +23,7 @@ enum ArcThemeMode: String, CaseIterable, Identifiable {
         switch self {
         case .light: return t("浅色")
         case .dark: return t("深色")
+        case .system: return t("跟随系统")
         }
     }
 }
@@ -74,6 +77,9 @@ final class ArcBackgroundSettings: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var isReloadingPreferences = false
     private var preferenceWriteGeneration: UInt64 = 0
+    /// 解耦回调：由主 App / Helper 注入，用于把用户切换同步给 ThemeManager，
+    /// 同时保持 ArcBackgroundSettings 可在独立回归测试中单独编译。
+    var onUserThemeModeChange: ((ArcThemeMode) -> Void)?
 
     private init() {
         // 偏好由 App/Helper 启动完成后的恢复阶段显式读取，避免 singleton init 递归。
@@ -129,9 +135,9 @@ final class ArcBackgroundSettings: ObservableObject {
         isLightMode ? Color(hex: "F5F5F0") : Color(hex: "121214")
     }
 
-    /// 简洁模式背景色：固定深色，不随主题变化
+    /// 简洁模式背景色：随昼夜主题自适应
     var compactBackground: Color {
-        Color(hex: "121214")
+        isLightMode ? Color(hex: "F4F5F7") : Color(hex: "121214")
     }
 
     /// 表面色（面板底色倾向）
@@ -139,9 +145,9 @@ final class ArcBackgroundSettings: ObservableObject {
         effectiveDarkText ? Color(hex: "1C1C1E") : Color(hex: "FFFFFF")
     }
 
-    /// 简洁模式下是否用深色文字（当前简洁模式强制深色背景，文字需为白色）
+    /// 当前实际是否使用深色底配浅色文字
     private var effectiveDarkText: Bool {
-        compactMode || !isLightMode
+        !isLightMode
     }
 
     /// 主文字色
@@ -180,6 +186,25 @@ final class ArcBackgroundSettings: ObservableObject {
     func setThemeMode(_ mode: ArcThemeMode) {
         themeMode = mode
         updateLightMode()
+        if !isReloadingPreferences {
+            // 离散主题切换立即落盘，避免 popover 快速关闭或 debounce 尚未触发时丢写。
+            WaifuXPreferences.shared.set(mode.rawValue, forKey: "arc_theme_mode")
+            onUserThemeModeChange?(mode)
+        }
+    }
+
+    /// 由外部主题源（ThemeManager / 启动只读协调）同步模式，不回触发 onUserThemeModeChange。
+    func applyExternalThemeMode(_ mode: ArcThemeMode, persist: Bool = false) {
+        let wasReloading = isReloadingPreferences
+        isReloadingPreferences = true
+        defer { isReloadingPreferences = wasReloading }
+        if themeMode != mode {
+            themeMode = mode
+        }
+        updateLightMode()
+        if persist {
+            WaifuXPreferences.shared.set(mode.rawValue, forKey: "arc_theme_mode")
+        }
     }
 
     private func updateLightMode() {
@@ -188,6 +213,12 @@ final class ArcBackgroundSettings: ObservableObject {
             isLightMode = true
         case .dark:
             isLightMode = false
+        case .system:
+            if let app = NSApp {
+                isLightMode = app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != .darkAqua
+            } else {
+                isLightMode = false
+            }
         }
     }
 
@@ -207,6 +238,8 @@ final class ArcBackgroundSettings: ObservableObject {
         if let raw = defaults.string(forKey: "arc_theme_mode"),
            let mode = ArcThemeMode(rawValue: raw) {
             themeMode = mode
+        } else {
+            themeMode = .dark
         }
         if let hex = defaults.string(forKey: "arc_accent_color") {
             accentColor = Color(hex: hex)

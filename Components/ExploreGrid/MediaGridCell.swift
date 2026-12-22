@@ -21,7 +21,7 @@ enum MediaCardMetrics {
 /// - 图片区域：默认 16:10；壁纸引擎（Steam Workshop）源封面为正方形 1:1（整卡 16pt 圆角裁切）
 /// - 左侧标签 / 右侧分辨率胶囊
 /// - 底部实心标题栏 + 收藏心形（SF Symbol）
-/// - hover：1.02 缩放 + 边框提亮 + 投影 + GIF 封面动画播放
+/// - hover：内部封面弹簧放大 + 边框提亮 + 投影 + GIF 封面动画播放
 final class MediaGridCell: ExploreGridItem {
 
     static let newReuseIdentifier = NSUserInterfaceItemIdentifier("MediaGridCell")
@@ -44,6 +44,7 @@ final class MediaGridCell: ExploreGridItem {
     private static let maxAnimatedGIFPixelCount = AnimatedImageProbeCache.defaultMaxPixelCount
     private static let maxAnimatedGIFFrameCount = AnimatedImageProbeCache.defaultMaxFrameCount
     private var currentMedia: MediaItem?
+    private var currentIsFavorite = false
 
     private let bottomBar: NSView = {
         let view = NSView()
@@ -92,7 +93,9 @@ final class MediaGridCell: ExploreGridItem {
 
     // 基类 snapshot 还会核对实际上屏 imageIdentity，复用中的旧封面不能成为新项的源。
     override var cardTransitionItemID: String? { currentMedia?.id }
-    override var hoverScaleFactor: CGFloat { 1.02 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
     override var shouldAnimateBorderOnHover: Bool { true }
     override var shouldShowShadowOnHover: Bool { true }
     override var usesGIFOverlay: Bool { true }
@@ -116,6 +119,19 @@ final class MediaGridCell: ExploreGridItem {
 
         contentView.addSubview(leadingTagBadge)
         contentView.addSubview(trailingBadge)
+    }
+
+    override func applyTheme(isLightMode: Bool) {
+        // 卡片底部信息栏保持原版深色底 + 白字，只按浅/深背景微调外描边
+        bottomBar.layer?.backgroundColor = NSColor(hexString: "1A1D24").cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        setNormalBorder(
+            width: 1,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.06)
+        )
+        if !currentIsFavorite {
+            heartImageView.contentTintColor = NSColor.white.withAlphaComponent(0.36)
+        }
     }
 
     override func prepareForReuse() {
@@ -150,9 +166,11 @@ final class MediaGridCell: ExploreGridItem {
             shouldRestoreHoverAfterConfigure = false
         }
         currentMedia = media
+        currentIsFavorite = isFavorite
 
         titleLabel.stringValue = media.title
         updateHeartSymbol(isFavorite: isFavorite)
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         let firstTag = media.tags.lazy
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -201,11 +219,15 @@ final class MediaGridCell: ExploreGridItem {
         contentView.frame = bounds
 
         let imageHeight = max(0, bounds.height - Layout.bottomBarHeight)
-        // 平面设计：图片区不做独立圆角，整卡由 containerView 的 16pt 圆角统一裁切
-        coverImageView.frame = CGRect(x: 0, y: Layout.bottomBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.cornerRadius = 0
-        coverImageView.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-        coverImageView.layer?.backgroundColor = NSColor(hexString: "1C2431").cgColor
+        // 平面设计：图片区不做独立圆角，整卡由 containerView 的 16pt 圆角统一裁切；
+        // 内部缩放严格限制在 coverClipView 槽位内，底色留在槽位上。
+        layoutCoverFrame(
+            CGRect(x: 0, y: Layout.bottomBarHeight, width: bounds.width, height: imageHeight),
+            cornerRadius: 0,
+            maskedCorners: [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+        )
+        coverClipView.layer?.backgroundColor = NSColor(hexString: "1C2431").cgColor
+        coverImageView.layer?.backgroundColor = nil
 
         bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.bottomBarHeight)
 

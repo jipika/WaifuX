@@ -40,9 +40,10 @@ final class MainWindowVisibility: ObservableObject {
     }
 
     func refresh() {
-        // 桌面壁纸/时钟窗口可能常驻可见，但不应让已隐藏的普通界面继续跑动画。
+        // 桌面壁纸/时钟窗口与隐形后台抓取窗不应让已隐藏的普通界面继续跑动画。
         let anyVisible = NSApp.windows.contains {
-            $0.level >= .normal && $0.isVisible && !$0.isMiniaturized &&
+            !$0.isExcludedFromWindowsMenu && $0.alphaValue > 0.01 &&
+                $0.level >= .normal && $0.isVisible && !$0.isMiniaturized &&
                 $0.occlusionState.contains(.visible)
         }
         guard allowContinuousAnimation != anyVisible else { return }
@@ -55,15 +56,17 @@ final class MainWindowVisibility: ObservableObject {
 struct ShimmerModifier: ViewModifier {
     @State private var isAnimating = false
     @ObservedObject private var visibility = MainWindowVisibility.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
+        let shimmerColor = colorScheme == .dark ? Color.white.opacity(0.3) : Color.white.opacity(0.62)
         content
             .overlay(
                 GeometryReader { geometry in
                     LinearGradient(
                         gradient: Gradient(colors: [
                             Color.white.opacity(0),
-                            Color.white.opacity(0.3),
+                            shimmerColor,
                             Color.white.opacity(0)
                         ]),
                         startPoint: .leading,
@@ -148,6 +151,7 @@ struct SkeletonCard: View {
 // MARK: - 壁纸卡片骨架屏（简化版）
 struct WallpaperCardSkeleton: View {
     var cardWidth: CGFloat = LibraryCardMetrics.cardWidth
+    @Environment(\.themeColors) private var themeColors
 
     // 与真实卡片一致的高度
     private var imageHeight: CGFloat { LibraryCardMetrics.thumbnailHeight }
@@ -155,9 +159,11 @@ struct WallpaperCardSkeleton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 图片区域骨架 - 深蓝色渐变
+            // 图片区域骨架 - 双色渐变
             LinearGradient(
-                colors: [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")],
+                colors: themeColors.isDarkMode
+                    ? [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")]
+                    : [Color(hex: "E2E6EE"), Color(hex: "D5DCE8"), Color(hex: "E8ECF2")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -196,7 +202,7 @@ struct WallpaperCardSkeleton: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                .stroke(themeColors.borderSubtle, lineWidth: 1)
         )
     }
 }
@@ -569,6 +575,7 @@ struct PaginationSkeletonRow: View {
 
 struct WallpaperPaginationSkeleton: View {
     let cornerRadius: CGFloat
+    @Environment(\.themeColors) private var themeColors
 
     private static let thumbShape = UnevenRoundedRectangle(
         topLeadingRadius: 14,
@@ -582,7 +589,9 @@ struct WallpaperPaginationSkeleton: View {
         VStack(alignment: .leading, spacing: 0) {
             // 图片区域骨架 - 渐变底色 + shimmer
             LinearGradient(
-                colors: [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")],
+                colors: themeColors.isDarkMode
+                    ? [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")]
+                    : [Color(hex: "E2E6EE"), Color(hex: "D5DCE8"), Color(hex: "E8ECF2")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -607,7 +616,7 @@ struct WallpaperPaginationSkeleton: View {
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.05), lineWidth: 1)
+                .stroke(themeColors.borderSubtle, lineWidth: 1)
         )
     }
 }
@@ -616,6 +625,7 @@ struct WallpaperPaginationSkeleton: View {
 
 struct AnimePaginationSkeleton: View {
     var cardWidth: CGFloat = 160
+    @Environment(\.themeColors) private var themeColors
 
     // 与 AnimePortraitCard 一致：固定比例 10:14
     private var imageHeight: CGFloat { cardWidth * 1.4 }
@@ -625,7 +635,9 @@ struct AnimePaginationSkeleton: View {
         VStack(alignment: .leading, spacing: 0) {
             // 竖版图片骨架
             LinearGradient(
-                colors: [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")],
+                colors: themeColors.isDarkMode
+                    ? [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")]
+                    : [Color(hex: "E2E6EE"), Color(hex: "D5DCE8"), Color(hex: "E8ECF2")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -651,7 +663,7 @@ struct AnimePaginationSkeleton: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.white.opacity(0.05), lineWidth: 0.5)
+                .stroke(themeColors.borderSubtle, lineWidth: 0.5)
         )
     }
 }
@@ -664,6 +676,7 @@ struct PaginationSkeletonFooter: View {
     let isLoading: Bool
     let hasMorePages: Bool
     let skeletonRow: PaginationSkeletonRow?
+    @Environment(\.themeColors) private var colors
 
     init(isLoading: Bool, hasMorePages: Bool = true, skeletonRow: PaginationSkeletonRow? = nil) {
         self.isLoading = isLoading
@@ -688,15 +701,15 @@ struct PaginationSkeletonFooter: View {
             // 全部加载完毕：简洁提示
             HStack(spacing: 6) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.15))
+                    .fill(colors.divider)
                     .frame(width: 32, height: 1)
 
                 Text("— \(t("noMore")) —")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.25))
+                    .foregroundStyle(colors.textTertiary)
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.15))
+                    .fill(colors.divider)
                     .frame(width: 32, height: 1)
             }
             .padding(.vertical, 24)
@@ -716,6 +729,7 @@ struct PaginationSkeletonFooter: View {
 struct PaginationShimmerOverlay: View {
     let isLoading: Bool
     let hasMorePages: Bool
+    @Environment(\.themeColors) private var colors
 
     init(isLoading: Bool, hasMorePages: Bool = true) {
         self.isLoading = isLoading
@@ -730,15 +744,15 @@ struct PaginationShimmerOverlay: View {
         } else if !hasMorePages && !isLoading {
             HStack(spacing: 6) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.15))
+                    .fill(colors.divider)
                     .frame(width: 32, height: 1)
 
                 Text("— \(t("noMore")) —")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.25))
+                    .foregroundStyle(colors.textTertiary)
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.15))
+                    .fill(colors.divider)
                     .frame(width: 32, height: 1)
             }
             .frame(maxWidth: .infinity)
@@ -824,6 +838,7 @@ struct AnimatedEmptyState: View {
 struct BottomLoadingCard: View {
     let isLoading: Bool
 
+    @Environment(\.themeColors) private var colors
     @State private var isVisible = false
     @State private var isAnimating = false
 
@@ -832,7 +847,7 @@ struct BottomLoadingCard: View {
             // 旋转加载指示器
             Image(systemName: "arrow.2.circlepath")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.7))
+                .foregroundStyle(colors.textSecondary)
                 .rotationEffect(.degrees(isAnimating ? 360 : 0))
                 .animation(
                     isAnimating ? .linear(duration: 1.0).repeatForever(autoreverses: false) : .linear(duration: 0.25),
@@ -849,16 +864,17 @@ struct BottomLoadingCard: View {
 
             Text(t("loading.simple"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(colors.textPrimary.opacity(0.9))
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background {
             glassBackground
+                .environment(\.colorScheme, .dark)
         }
         .overlay(
             Capsule(style: .continuous)
-                .stroke(Color.white.opacity(0.2), lineWidth: 0.5)
+                .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
         )
         .opacity(isVisible ? 1 : 0)
         .animation(.easeOut(duration: 0.25), value: isVisible)
@@ -883,15 +899,10 @@ struct BottomLoadingCard: View {
         if #available(macOS 26.0, *) {
             Capsule(style: .continuous)
                 .fill(Color.clear)
-                .glassEffect(Glass.regular.tint(Color.white.opacity(0.1)), in: Capsule(style: .continuous))
+                .glassEffect(Glass.regular, in: Capsule(style: .continuous))
         } else {
-            // 使用 .popover 材质，比 hudWindow 更轻量，适合小卡片
             Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.3))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                )
+                .fill(.ultraThinMaterial)
         }
     }
 }
@@ -901,27 +912,33 @@ struct BottomLoadingCard: View {
 /// 底部弹出"没有更多数据"提示卡片
 /// 使用液态玻璃背景（macOS 26+ 原生玻璃效果，旧版本使用 SwiftUI 轻量毛玻璃）
 struct BottomNoMoreCard: View {
+    @Environment(\.themeColors) private var colors
     @State private var isVisible = false
 
     var body: some View {
         HStack(spacing: 6) {
             Rectangle()
-                .fill(Color.white.opacity(0.2))
+                .fill(colors.borderDefault)
                 .frame(width: 32, height: 1)
 
             Text("— \(t("noMore")) —")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.5))
+                .foregroundStyle(colors.textSecondary)
 
             Rectangle()
-                .fill(Color.white.opacity(0.2))
+                .fill(colors.borderDefault)
                 .frame(width: 32, height: 1)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
         .background {
             glassBackground
+                .environment(\.colorScheme, .dark)
         }
+        .overlay(
+            Capsule(style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
         .opacity(isVisible ? 1 : 0)
         .animation(.easeOut(duration: 0.25), value: isVisible)
         .onAppear {
@@ -934,15 +951,10 @@ struct BottomNoMoreCard: View {
         if #available(macOS 26.0, *) {
             Capsule(style: .continuous)
                 .fill(Color.clear)
-                .glassEffect(Glass.regular.tint(Color.white.opacity(0.08)), in: Capsule(style: .continuous))
+                .glassEffect(Glass.regular, in: Capsule(style: .continuous))
         } else {
-            // 使用 SwiftUI 的 .ultraThinMaterial，轻量且渲染高效
             Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.25))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                )
+                .fill(.ultraThinMaterial)
         }
     }
 }
@@ -954,6 +966,7 @@ struct BottomNoMoreCard: View {
 struct BottomLoadingFailedCard: View {
     let onRetry: () -> Void
 
+    @Environment(\.themeColors) private var colors
     @State private var isVisible = false
     @State private var isRetrying = false
 
@@ -965,7 +978,7 @@ struct BottomLoadingFailedCard: View {
 
             Text(t("error.apiLimited.message"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(colors.textPrimary.opacity(0.9))
 
             Button {
                 performRetry()
@@ -995,10 +1008,11 @@ struct BottomLoadingFailedCard: View {
         .padding(.vertical, 12)
         .background {
             glassBackground
+                .environment(\.colorScheme, .dark)
         }
         .overlay(
             Capsule(style: .continuous)
-                .stroke(Color.white.opacity(0.2), lineWidth: 0.5)
+                .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
         )
         .opacity(isVisible ? 1 : 0)
         .animation(.easeOut(duration: 0.25), value: isVisible)
@@ -1026,14 +1040,10 @@ struct BottomLoadingFailedCard: View {
         if #available(macOS 26.0, *) {
             Capsule(style: .continuous)
                 .fill(Color.clear)
-                .glassEffect(Glass.regular.tint(Color.white.opacity(0.1)), in: Capsule(style: .continuous))
+                .glassEffect(Glass.regular, in: Capsule(style: .continuous))
         } else {
             Capsule(style: .continuous)
-                .fill(Color.black.opacity(0.3))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .fill(.ultraThinMaterial)
-                )
+                .fill(.ultraThinMaterial)
         }
     }
 }
@@ -1076,7 +1086,7 @@ struct ScrollToTopButton: View {
         Button(action: action) {
             Image(systemName: "arrow.up")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(Color.white.opacity(0.9))
                 .frame(width: buttonSize, height: buttonSize)
                 .background(
                     Group {
@@ -1084,17 +1094,19 @@ struct ScrollToTopButton: View {
                             // 快速滚动时使用系统毛玻璃（轻量）
                             Circle()
                                 .fill(.ultraThinMaterial)
+                                .overlay(Circle().fill(Color.black.opacity(0.24)))
                         } else {
-                            // 静止时使用液态玻璃（高质量）
+                            // 静止时与顶栏圆钮同款通透暗色液态玻璃，无论浅底还是壁纸卡片上都清晰
                             Circle()
                                 .fill(Color.clear)
-                                .liquidGlassSurface(.regular, in: Circle())
+                                .liquidGlassSurface(.regular, tint: Color.black.opacity(0.26), in: Circle())
                         }
                     }
                         .overlay(
                             Circle()
-                                .stroke(Color.white.opacity(0.2), lineWidth: 0.5)
+                                .stroke(Color.white.opacity(0.22), lineWidth: 0.5)
                         )
+                        .environment(\.colorScheme, .dark)
                 )
                 .frame(width: hitTargetSize, height: hitTargetSize)
                 .contentShape(Circle())

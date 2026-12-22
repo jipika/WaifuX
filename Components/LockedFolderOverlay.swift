@@ -7,12 +7,14 @@ struct NativeVisualEffectView: NSViewRepresentable {
     let material: NSVisualEffectView.Material
     let blendingMode: NSVisualEffectView.BlendingMode
     let state: NSVisualEffectView.State
+    var locksDarkAppearance: Bool = false
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
         view.state = state
+        view.appearance = locksDarkAppearance ? NSAppearance(named: .darkAqua) : nil
         view.wantsLayer = true
         return view
     }
@@ -21,6 +23,7 @@ struct NativeVisualEffectView: NSViewRepresentable {
         nsView.material = material
         nsView.blendingMode = blendingMode
         nsView.state = state
+        nsView.appearance = locksDarkAppearance ? NSAppearance(named: .darkAqua) : nil
     }
 }
 
@@ -38,7 +41,8 @@ struct LockedFolderOverlay: View {
                 NativeVisualEffectView(
                     material: .hudWindow,
                     blendingMode: .withinWindow,
-                    state: .active
+                    state: .active,
+                    locksDarkAppearance: true
                 )
 
                 LinearGradient(
@@ -69,6 +73,7 @@ struct LockedFolderOverlay: View {
                     )
                     .shadow(color: .black.opacity(0.35), radius: 14, x: 0, y: 4)
             }
+            .environment(\.colorScheme, .dark)
         }
     }
 }

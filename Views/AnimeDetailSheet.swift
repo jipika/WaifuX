@@ -90,21 +90,14 @@ struct AnimeDetailSheet: View {
         return coverAverageLuminance
     }
 
-    private var usesDarkHeroForeground: Bool {
-        (heroAverageLuminance ?? 0) > 0.58
-    }
-
-    private var heroForeground: Color {
-        usesDarkHeroForeground ? Color(hex: "17171B") : .white
-    }
+    /// 与 MediaDetailSheet 统一：番剧详情页固定纯白前景 + 原版无染色透明玻璃 + 轻量背景对比层。
+    private var heroForeground: Color { .white }
 
     private var heroSecondaryForeground: Color {
-        heroForeground.opacity(usesDarkHeroForeground ? 0.62 : 0.60)
+        Color.white.opacity(0.60)
     }
 
-    private var heroGlassTint: Color? {
-        usesDarkHeroForeground ? Color.white.opacity(0.34) : nil
-    }
+    private var heroGlassTint: Color? { nil }
 
     private static func averageLuminance(from image: NSImage) -> Double? {
         let sampleSize = 48
@@ -436,6 +429,34 @@ struct AnimeDetailSheet: View {
                 .scaledToFill()
                 .frame(width: width, height: height)
                 .clipped()
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.22),
+                    Color.black.opacity(0.10),
+                    Color.black.opacity(0.34)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .opacity(isHeroContentHidden ? 0 : 1)
+            .allowsHitTesting(false)
+
+            Rectangle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.clear,
+                            Color.black.opacity(0.12),
+                            Color.black.opacity(0.34)
+                        ],
+                        center: .center,
+                        startRadius: 120,
+                        endRadius: max(width, height)
+                    )
+                )
+                .opacity(isHeroContentHidden ? 0 : 1)
+                .allowsHitTesting(false)
         }
     }
 
@@ -489,6 +510,18 @@ struct AnimeDetailSheet: View {
                 startPoint: .leading,
                 endPoint: .trailing
             )
+            .allowsHitTesting(false)
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.22),
+                    Color.black.opacity(0.10),
+                    Color.black.opacity(0.34)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .opacity(isHeroContentHidden ? 0 : 1)
             .allowsHitTesting(false)
         }
         .frame(width: width, height: height, alignment: .center)
@@ -579,8 +612,8 @@ struct AnimeDetailSheet: View {
             .background {
                 RadialGradient(
                     colors: [
-                        Color.black.opacity(usesDarkHeroForeground ? 0.10 : 0.06),
-                        Color.black.opacity(usesDarkHeroForeground ? 0.03 : 0.01),
+                        Color.black.opacity(0.06),
+                        Color.black.opacity(0.01),
                         .clear
                     ],
                     center: .center,
@@ -929,10 +962,11 @@ struct AnimeDetailSheet: View {
 private struct LoadingOverlayView: View {
     @State private var isAnimating = false
     @State private var rotationAngle: Double = 0
+    @Environment(\.themeColors) private var themeColors
 
     var body: some View {
         ZStack {
-            Color(hex: "0A0A0C")
+            themeColors.background
                 .ignoresSafeArea()
 
             VStack(spacing: 24) {
@@ -943,9 +977,9 @@ private struct LoadingOverlayView: View {
                         .stroke(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.1),
-                                    Color.white.opacity(0.3),
-                                    Color.white.opacity(0.1)
+                                    themeColors.textPrimary.opacity(0.1),
+                                    themeColors.textPrimary.opacity(0.3),
+                                    themeColors.textPrimary.opacity(0.1)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -960,8 +994,8 @@ private struct LoadingOverlayView: View {
                         .stroke(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.8),
-                                    Color.white.opacity(0.4),
+                                    themeColors.textPrimary.opacity(0.8),
+                                    themeColors.textPrimary.opacity(0.4),
                                     Color.clear
                                 ],
                                 startPoint: .topLeading,

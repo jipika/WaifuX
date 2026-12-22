@@ -27,7 +27,6 @@ final class WebWallpaperDesignPanelController {
             defer: false
         )
         window.title = t("design.designWallpaper")
-        window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
@@ -44,7 +43,7 @@ final class WebWallpaperDesignPanelController {
 
         let rootView = WebWallpaperDesignPanel(viewModel: viewModel)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .preferredColorScheme(.dark)
+            .applyTheme()
 
         let hostingView = NSHostingView(rootView: rootView)
         // #130/#132：面板固定 360×600（min=max），尺寸不参与窗口约束反推。
@@ -724,9 +723,11 @@ struct WebWallpaperDesignPanel: View {
 }
 
 // MARK: - 玻璃背景修饰器
-private extension View {
-    func glassBackground() -> some View {
-        self.background(
+private struct WebDesignGlassBackgroundModifier: ViewModifier {
+    @Environment(\.themeColors) private var themeColors
+
+    func body(content: Content) -> some View {
+        content.background(
             ZStack {
                 // 轻量液态玻璃材质（优化滚动性能）
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -735,8 +736,14 @@ private extension View {
 
                 // 极简边框
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                    .stroke(themeColors.borderSubtle, lineWidth: 0.5)
             }
         )
+    }
+}
+
+private extension View {
+    func glassBackground() -> some View {
+        modifier(WebDesignGlassBackgroundModifier())
     }
 }

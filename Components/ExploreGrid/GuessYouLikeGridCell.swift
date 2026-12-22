@@ -63,7 +63,6 @@ final class GuessYouLikeGridCell: ExploreGridItem {
                 onDownload: { _ in }
             )
         )
-        host.appearance = NSAppearance(named: .darkAqua)
         host.sizingOptions = []
         host.translatesAutoresizingMaskIntoConstraints = true
         return host
@@ -80,7 +79,12 @@ final class GuessYouLikeGridCell: ExploreGridItem {
         imageFadeObservation = nil
     }
 
-    // MARK: - 布局
+    override func applyTheme(isLightMode: Bool) {
+        setNormalBorder(
+            width: 0.5,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.14)
+        )
+    }
 
     override func setupContentLayout() {
         setCardCornerRadius(Layout.cornerRadius)

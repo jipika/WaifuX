@@ -4,6 +4,7 @@ import SwiftUI
 // MARK: - 设置页：图标工坊 & macOSicons API 配置
 
 struct IconStudioSettingsTab: View {
+    @Environment(\.themeColors) private var colors
     @State private var keys: [String] = []
     @State private var newAPIKeyInput: String = ""
     @State private var isTestingKey = false
@@ -41,13 +42,13 @@ struct IconStudioSettingsTab: View {
                     .padding(.vertical, 7)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.white.opacity(0.07))
+                            .fill(colors.inputBackground)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
+                                    .stroke(colors.borderDefault, lineWidth: 0.5)
                             )
                     )
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                 Button {
                     testCurrentInputKey()
@@ -60,10 +61,10 @@ struct IconStudioSettingsTab: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(colors.textPrimary.opacity(0.88))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(colors.controlFill))
                 .disabled(newAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isTestingKey)
 
                 Button {
@@ -99,7 +100,7 @@ struct IconStudioSettingsTab: View {
             }
 
             if !keys.isEmpty {
-                Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                Divider().background(colors.divider).padding(.leading, 16)
                 ForEach(Array(keys.enumerated()), id: \.element) { idx, key in
                     HStack {
                         Image(systemName: "key.fill")
@@ -107,14 +108,14 @@ struct IconStudioSettingsTab: View {
                             .foregroundStyle(Color(hex: "30D158"))
                         Text(IconStudioKeychainStore.maskedKey(key))
                             .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(colors.textPrimary.opacity(0.88))
                         Spacer()
                         Button {
                             removeKey(key)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.5))
+                                .foregroundStyle(colors.textTertiary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -122,16 +123,16 @@ struct IconStudioSettingsTab: View {
                     .padding(.vertical, 9)
 
                     if idx < keys.count - 1 {
-                        Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                        Divider().background(colors.divider).padding(.leading, 16)
                     }
                 }
             }
 
-            Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+            Divider().background(colors.divider).padding(.leading, 16)
 
             Text(t("settings.iconStudio.apiDescription"))
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(colors.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -244,7 +245,7 @@ struct IconStudioSettingsTab: View {
                 HStack {
                     Text(folder)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
@@ -254,7 +255,7 @@ struct IconStudioSettingsTab: View {
                         notifyConfigurationChanged(rescanApps: true)
                     } label: {
                         Image(systemName: "minus.circle")
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(colors.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -262,7 +263,7 @@ struct IconStudioSettingsTab: View {
                 .padding(.vertical, 8)
             }
 
-            Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+            Divider().background(colors.divider).padding(.leading, 16)
 
             MacSettingsRow(
                 title: t("settings.iconStudio.searchCache"),

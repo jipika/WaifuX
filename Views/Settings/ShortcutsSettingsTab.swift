@@ -5,6 +5,7 @@ import SwiftUI
 /// Settings category for customizing global wallpaper shortcuts and HUD behavior.
 struct ShortcutsSettingsTab: View {
     @ObservedObject private var store = GlobalShortcutSettingsStore.shared
+    @Environment(\.themeColors) private var colors
 
     @State private var recordingAction: GlobalShortcutAction?
     @State private var liveModifiers: NSEvent.ModifierFlags = []
@@ -58,10 +59,10 @@ struct ShortcutsSettingsTab: View {
                         Text(t("shortcuts.previewHUD"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(
-                                Color.white.opacity(
+                                colors.textPrimary.opacity(
                                     store.config.showHUD
-                                        ? (isPreviewHovered ? 0.92 : 0.56)
-                                        : 0.24
+                                        ? (isPreviewHovered ? 0.92 : 0.60)
+                                        : 0.28
                                 )
                             )
                     }
@@ -85,7 +86,7 @@ struct ShortcutsSettingsTab: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(t("shortcuts.section.wallpaperControls"))
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.5))
+                    .foregroundStyle(colors.textSecondary)
 
                 Spacer()
 
@@ -97,7 +98,7 @@ struct ShortcutsSettingsTab: View {
                     } label: {
                         Text(t("shortcuts.clearAll"))
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(isClearAllHovered ? 0.85 : 0.45))
+                            .foregroundStyle(isClearAllHovered ? colors.textPrimary : colors.textSecondary)
                     }
                     .buttonStyle(.plain)
                     .onHover { isClearAllHovered = $0 }
@@ -143,7 +144,7 @@ struct ShortcutsSettingsTab: View {
                         .foregroundStyle(Color(hex: "FF9F0A"))
                 } else {
                     Text(t("shortcuts.recorderHint"))
-                        .foregroundStyle(Color.white.opacity(0.38))
+                        .foregroundStyle(colors.textTertiary)
                 }
             }
             .font(.system(size: 11.5, weight: .regular))
@@ -281,6 +282,7 @@ private struct ShortcutRecorderField: View {
     let onToggleRecording: () -> Void
     let onClear: () -> Void
 
+    @Environment(\.themeColors) private var colors
     @State private var isHovered = false
     @State private var isClearHovered = false
 
@@ -294,9 +296,9 @@ private struct ShortcutRecorderField: View {
             return Self.accent.opacity(0.10)
         }
         if combo != nil {
-            return Color.white.opacity(isHovered ? 0.11 : 0.075)
+            return isHovered ? colors.controlFillHover : colors.inputBackground
         }
-        return Color.white.opacity(isHovered ? 0.09 : 0.045)
+        return isHovered ? colors.controlFill : colors.inputBackground.opacity(0.75)
     }
 
     private var borderColor: Color {
@@ -304,9 +306,9 @@ private struct ShortcutRecorderField: View {
             return Self.accent.opacity(0.55)
         }
         if combo != nil {
-            return Color.white.opacity(isHovered ? 0.20 : 0.11)
+            return isHovered ? colors.borderStrong : colors.borderDefault
         }
-        return Color.white.opacity(isHovered ? 0.15 : 0.07)
+        return isHovered ? colors.borderDefault : colors.borderSubtle
     }
 
     var body: some View {
@@ -318,25 +320,25 @@ private struct ShortcutRecorderField: View {
                         if mods.isEmpty {
                             Text(t("shortcuts.recordingPrompt"))
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.88))
+                                .foregroundStyle(colors.textPrimary.opacity(0.9))
                                 .lineLimit(1)
                         } else {
                             Text(mods)
                                 .font(.system(size: 12.5, weight: .medium, design: .rounded))
                                 .tracking(0.8)
-                                .foregroundStyle(Color.white.opacity(0.95))
+                                .foregroundStyle(colors.textPrimary)
                                 .lineLimit(1)
                         }
                     } else if let combo {
                         Text(combo.displayTokens.joined(separator: " "))
                             .font(.system(size: 12.5, weight: .medium, design: .rounded))
                             .tracking(0.8)
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
                             .lineLimit(1)
                     } else {
                         Text(t("shortcuts.recordPlaceholder"))
                             .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(isHovered ? 0.65 : 0.38))
+                            .foregroundStyle(isHovered ? colors.textSecondary : colors.textTertiary)
                             .lineLimit(1)
                     }
                 }
@@ -351,8 +353,8 @@ private struct ShortcutRecorderField: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(
-                            Color.white.opacity(
-                                isClearHovered ? 0.90 : (isHovered ? 0.55 : 0.28)
+                            colors.textPrimary.opacity(
+                                isClearHovered ? 0.90 : (isHovered ? 0.58 : 0.34)
                             )
                         )
                         .frame(width: 24, height: Self.fieldHeight)

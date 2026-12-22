@@ -9,6 +9,7 @@ struct AddToFolderSheetView: View {
     let onAdd: ([String]) -> Void
     let onDismiss: () -> Void
 
+    private let colors = ThemeColors(isDarkMode: true)
     @State private var selectedIDs = Set<String>()
     @State private var searchQuery = ""
 
@@ -42,10 +43,10 @@ struct AddToFolderSheetView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t("add.to.folder"))
                         .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colors.textPrimary)
                     Text(String(format: t("items.not.in.folder"), currentCount))
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(colors.textTertiary)
                 }
                 Spacer()
                 Button {
@@ -71,16 +72,16 @@ struct AddToFolderSheetView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.4))
+                    .foregroundStyle(colors.textTertiary)
                 TextField(t("search.placeholder"), text: $searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
                 if !searchQuery.isEmpty {
                     Button { searchQuery = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.4))
+                            .foregroundStyle(colors.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -89,17 +90,17 @@ struct AddToFolderSheetView: View {
             .padding(.vertical, 7)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(colors.inputBackground)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                    .stroke(colors.borderDefault, lineWidth: 1)
             )
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(colors.divider)
 
             // Grid
             if currentCount == 0 {
@@ -107,10 +108,10 @@ struct AddToFolderSheetView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "tray")
                         .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.3))
+                        .foregroundStyle(colors.textQuaternary)
                     Text(searchQuery.isEmpty ? t("no.items.to.add") : t("search.no.results"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(colors.textTertiary)
                 }
                 Spacer()
             } else {
@@ -131,13 +132,13 @@ struct AddToFolderSheetView: View {
             }
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(colors.divider)
 
             // Bottom bar
             HStack {
                 Text(String(format: t("selected.count"), selectedIDs.count))
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(colors.textTertiary)
 
                 Spacer()
 
@@ -146,16 +147,16 @@ struct AddToFolderSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(colors.textSecondary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
+                        .fill(colors.controlFill)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                        .stroke(colors.borderDefault, lineWidth: 1)
                 )
 
                 Button {
@@ -167,20 +168,20 @@ struct AddToFolderSheetView: View {
                         Text(String(format: t("add.n.items"), selectedIDs.count))
                             .font(.system(size: 13, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(selectedIDs.isEmpty ? colors.textTertiary : .white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(selectedIDs.isEmpty
-                                  ? Color.white.opacity(0.05)
-                                  : Color.accentColor.opacity(0.5))
+                                  ? colors.controlFill
+                                  : Color.accentColor.opacity(colors.isDarkMode ? 0.55 : 0.90))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(selectedIDs.isEmpty
-                                    ? Color.white.opacity(0.05)
-                                    : Color.accentColor.opacity(0.3), lineWidth: 1)
+                                    ? colors.borderSubtle
+                                    : Color.accentColor.opacity(0.35), lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -191,6 +192,8 @@ struct AddToFolderSheetView: View {
         }
         .frame(width: 600, height: 520)
         .background(DarkLiquidGlassBackground(cornerRadius: 16, isHovered: false))
+        .environment(\.colorScheme, .dark)
+        .environment(\.themeColors, colors)
     }
 
     // MARK: - Picker Cards

@@ -18,11 +18,14 @@ extension EnvironmentValues {
 
 struct ArcTextColors {
     let isLightMode: Bool
-    var primary: Color { isLightMode ? Color(hex: "1A1A1A") : .white }
-    var secondary: Color { isLightMode ? Color(hex: "666666") : Color.white.opacity(0.7) }
-    var tertiary: Color { isLightMode ? Color(hex: "999999") : Color.white.opacity(0.5) }
-    var quaternary: Color { isLightMode ? Color(hex: "BBBBBB") : Color.white.opacity(0.35) }
-    var border: Color { isLightMode ? Color.black.opacity(0.08) : Color.white.opacity(0.12) }
+    var primary: Color { isLightMode ? Color(hex: "16171A") : .white }
+    var secondary: Color { isLightMode ? Color(hex: "555861") : Color.white.opacity(0.7) }
+    var tertiary: Color { isLightMode ? Color(hex: "7A7E8A") : Color.white.opacity(0.5) }
+    var quaternary: Color { isLightMode ? Color(hex: "9FA5B2") : Color.white.opacity(0.35) }
+    var border: Color { isLightMode ? Color.black.opacity(0.09) : Color.white.opacity(0.12) }
+    var surfaceFill: Color { isLightMode ? Color.white.opacity(0.84) : Color.white.opacity(0.06) }
+    var controlFill: Color { isLightMode ? Color.black.opacity(0.05) : Color.white.opacity(0.08) }
+    var controlHoverFill: Color { isLightMode ? Color.black.opacity(0.09) : Color.white.opacity(0.14) }
 }
 
 // MARK: - 平铺图案 overlay（仅用于点阵等固定图案）
@@ -230,23 +233,23 @@ struct ArcFrostedBackground: View {
     /// 材质透明度：Arc 风格高透光
     private var materialOpacity: Double {
         isLightMode
-            ? 0.15 + intensity * 0.25   // 浅色: 0.15~0.40
+            ? 0.22 + intensity * 0.18   // 浅色: 保持高透磨砂，不变成实心白底
             : 0.10 + intensity * 0.20   // 深色: 0.10~0.30
     }
 
     /// 色调层透明度
     private var tintOpacity: Double {
-        intensity * 0.06
+        isLightMode ? intensity * 0.08 : intensity * 0.06
     }
 
     /// 高光强度
     private var highlightOpacity: Double {
-        isLightMode ? intensity * 0.15 : intensity * 0.08
+        isLightMode ? 0.16 + intensity * 0.10 : intensity * 0.08
     }
 
     /// 边框透明度
     private var borderOpacity: Double {
-        isLightMode ? 0.15 + intensity * 0.15 : 0.2 + intensity * 0.15
+        isLightMode ? 0.10 + intensity * 0.06 : 0.2 + intensity * 0.15
     }
 
     var body: some View {
@@ -255,7 +258,7 @@ struct ArcFrostedBackground: View {
         ZStack {
             // 1. 系统材质层（提供基础模糊）
             shape
-                .fill(isLightMode ? .thinMaterial : .ultraThinMaterial)
+                .fill(.ultraThinMaterial)
                 .opacity(materialOpacity)
 
             // 2. 色调层（微着色）
@@ -278,21 +281,26 @@ struct ArcFrostedBackground: View {
 
             // 4. 噪点纹理层（softLight 保留色调的明暗变化）
             if useNoise {
-                GrainOverlay(opacity: isLightMode ? 0.12 : 0.18)
+                GrainOverlay(opacity: isLightMode ? 0.10 : 0.18)
                 .blendMode(.softLight)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(shape)
             }
         }
         .overlay(
-            // 内边框：顶部亮、底部暗，模拟玻璃边缘
+            // 内边框：浅色用柔黑轮廓避免白底融边，深色保留顶部亮边
             shape
                 .stroke(
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(borderOpacity),
-                            Color.white.opacity(borderOpacity * 0.3)
-                        ],
+                        colors: isLightMode
+                            ? [
+                                Color.black.opacity(borderOpacity),
+                                Color.black.opacity(borderOpacity * 0.55)
+                            ]
+                            : [
+                                Color.white.opacity(borderOpacity),
+                                Color.white.opacity(borderOpacity * 0.3)
+                            ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
@@ -336,74 +344,93 @@ struct ArcAtmosphereBackground: View {
     private var primaryGlow: Color { tint.primary }
     private var secondaryGlow: Color { tint.secondary }
     private var tertiaryGlow: Color { tint.tertiary }
-    private var primaryOpacity: Double { isLightMode ? 0.30 : 0.42 }
-    private var secondaryOpacity: Double { isLightMode ? 0.22 : 0.32 }
-    private var tertiaryOpacity: Double { isLightMode ? 0.16 : 0.24 }
+    private var primaryOpacity: Double { isLightMode ? 0.48 : 0.42 }
+    private var secondaryOpacity: Double { isLightMode ? 0.38 : 0.32 }
+    private var tertiaryOpacity: Double { isLightMode ? 0.30 : 0.24 }
 
     var body: some View {
         ZStack {
-            // 1. 底色
-            ArcBackgroundSettings.shared.baseBackground
+            // 1. 底色：浅色用柔雾冷灰而非刺眼纯白，让氛围光晕和壁纸模糊有层次感
+            (isLightMode ? Color(hex: "E8ECF2") : Color(hex: "121214"))
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
-            // 2. 轻量多层渐变：保留探索页氛围，但避免图片散射和大半径 blur 持续占用 GPU。
+            // 2. 壁纸模糊底图 + 多层氛围光晕（外层调用方已 .drawingGroup 缓存为静态 Metal 纹理，滚动零重算）
             GeometryReader { geo in
                 let w = geo.size.width
                 let h = geo.size.height
                 ZStack {
+                    if !lightweight, let referenceImage {
+                        Image(nsImage: referenceImage)
+                            .resizable()
+                            .interpolation(.low)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: w, height: h)
+                            .clipped()
+                            .blur(radius: 44, opaque: true)
+                            .saturation(isLightMode ? 1.35 : 1.25)
+                            .opacity(isLightMode ? 0.36 : 0.22)
+
+                        if isLightMode {
+                            // 轻柔雾纱：保留模糊色彩层次，同时兜底深色封面下的深色文字可读性
+                            Color(hex: "F2F5FA").opacity(0.18)
+                        }
+                    }
+
                     RadialGradient(
                         colors: [
                             primaryGlow.opacity(primaryOpacity),
-                            primaryGlow.opacity(primaryOpacity * 0.34),
+                            primaryGlow.opacity(primaryOpacity * 0.38),
                             Color.clear
                         ],
                         center: .topLeading,
                         startRadius: 10,
-                        endRadius: max(w, h) * 0.82
+                        endRadius: max(w, h) * 0.85
                     )
 
                     RadialGradient(
                         colors: [
                             secondaryGlow.opacity(secondaryOpacity),
-                            secondaryGlow.opacity(secondaryOpacity * 0.30),
+                            secondaryGlow.opacity(secondaryOpacity * 0.34),
                             Color.clear
                         ],
                         center: .bottomTrailing,
                         startRadius: 12,
-                        endRadius: max(w, h) * 0.76
+                        endRadius: max(w, h) * 0.78
                     )
 
                     RadialGradient(
                         colors: [
                             tertiaryGlow.opacity(tertiaryOpacity),
-                            tertiaryGlow.opacity(tertiaryOpacity * 0.26),
+                            tertiaryGlow.opacity(tertiaryOpacity * 0.30),
                             Color.clear
                         ],
                         center: UnitPoint(x: 0.22, y: 0.82),
                         startRadius: 24,
-                        endRadius: max(w, h) * 0.58
+                        endRadius: max(w, h) * 0.60
                     )
 
                     LinearGradient(
                         colors: [
-                            primaryGlow.opacity(isLightMode ? 0.08 : 0.12),
+                            primaryGlow.opacity(isLightMode ? 0.16 : 0.12),
                             Color.clear,
-                            secondaryGlow.opacity(isLightMode ? 0.06 : 0.10)
+                            secondaryGlow.opacity(isLightMode ? 0.14 : 0.10)
                         ],
                         startPoint: .topTrailing,
                         endPoint: .bottomLeading
                     )
 
-                    RadialGradient(
-                        colors: [
-                            Color.white.opacity(isLightMode ? 0.10 : 0.05),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 0,
-                        endRadius: max(w, h) * 0.62
-                    )
+                    if !isLightMode {
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(0.05),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 0,
+                            endRadius: max(w, h) * 0.62
+                        )
+                    }
                 }
             }
             .ignoresSafeArea()
@@ -427,7 +454,7 @@ struct ArcAtmosphereBackground: View {
             // 4. 点阵纹理
             ArcDotGridBackground(
                 isLightMode: isLightMode,
-                dotOpacity: 0.012 + dotGridOpacity * 0.018
+                dotOpacity: 0.014 + dotGridOpacity * 0.020
             )
 
             // 5. 噪点纹理
@@ -435,7 +462,7 @@ struct ArcAtmosphereBackground: View {
                 Image(nsImage: GrainTextureTile.image)
                     .resizable(resizingMode: .tile)
                     .interpolation(.none)
-                    .opacity(grainIntensity * 0.20)
+                    .opacity(grainIntensity * (isLightMode ? 0.24 : 0.20))
                     .blendMode(.softLight)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()

@@ -27,6 +27,7 @@ struct AuthorMediaSheet: View {
 
     private let panelWidth: CGFloat = 360
     private let cornerRadius: CGFloat = 22
+    private let colors = ThemeColors(isDarkMode: true)
 
     var body: some View {
         GeometryReader { geometry in
@@ -34,7 +35,7 @@ struct AuthorMediaSheet: View {
             VStack(spacing: 0) {
                 // 拖拽指示条
                 Capsule()
-                    .fill(LiquidGlassColors.textQuaternary)
+                    .fill(colors.textQuaternary)
                     .frame(width: 36, height: 4)
                     .padding(.top, 10)
                     .padding(.bottom, 6)
@@ -52,12 +53,12 @@ struct AuthorMediaSheet: View {
                 HStack(spacing: 8) {
                     Text(t("authorWallpapers"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(LiquidGlassColors.textSecondary)
+                        .foregroundStyle(colors.textSecondary)
 
                     if !items.isEmpty {
                         Text("\(items.count)")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(LiquidGlassColors.textTertiary)
+                            .foregroundStyle(colors.textTertiary)
                     }
 
                     Spacer(minLength: 8)
@@ -83,7 +84,7 @@ struct AuthorMediaSheet: View {
             .frame(maxHeight: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.55))
+                    .fill(Color(hex: "0D0F14").opacity(0.45))
             )
             .liquidGlassSurface(
                 .prominent,
@@ -96,6 +97,8 @@ struct AuthorMediaSheet: View {
                     .padding(.trailing, 12)
             }
             .shadow(color: .black.opacity(0.35), radius: 48, x: -8, y: 0)
+            .environment(\.colorScheme, .dark)
+            .environment(\.themeColors, colors)
             .offset(x: isVisible ? 0 : panelWidth + 20)
             .opacity(isVisible ? 1 : 0)
             .padding(.vertical, 16)
@@ -120,12 +123,12 @@ struct AuthorMediaSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(authorName)
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(LiquidGlassColors.textPrimary)
+                    .foregroundStyle(colors.textPrimary)
                     .lineLimit(1)
 
                 Label("Steam Workshop", systemImage: "person.2.crop.square.stack")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(LiquidGlassColors.textTertiary)
+                    .foregroundStyle(colors.textTertiary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -138,11 +141,11 @@ struct AuthorMediaSheet: View {
         } label: {
             Image(systemName: "xmark")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(LiquidGlassColors.textSecondary)
+                .foregroundStyle(colors.textSecondary)
                 .frame(width: 26, height: 26)
                 .background(
                     Circle()
-                        .fill(LiquidGlassColors.glassTint)
+                        .fill(Color.white.opacity(0.08))
                 )
         }
         .buttonStyle(.plain)
@@ -183,7 +186,7 @@ struct AuthorMediaSheet: View {
                 .placeholder { _ in
                     Image(systemName: "person.crop.circle.fill")
                         .font(.system(size: 24))
-                        .foregroundStyle(LiquidGlassColors.textTertiary)
+                        .foregroundStyle(colors.textTertiary)
                 }
                 .resizable()
                 .scaledToFill()
@@ -191,16 +194,16 @@ struct AuthorMediaSheet: View {
                 .clipShape(Circle())
                 .overlay(
                     Circle()
-                        .stroke(LiquidGlassColors.borderSubtle, lineWidth: 1)
+                        .stroke(colors.borderSubtle, lineWidth: 1)
                 )
         } else {
             Image(systemName: "person.crop.circle.fill")
                 .font(.system(size: 24))
-                .foregroundStyle(LiquidGlassColors.textTertiary)
+                .foregroundStyle(colors.textTertiary)
                 .frame(width: 48, height: 48)
                 .background(
                     Circle()
-                        .fill(LiquidGlassColors.glassTint)
+                        .fill(Color.white.opacity(0.08))
                 )
         }
     }
@@ -261,11 +264,11 @@ struct AuthorMediaSheet: View {
         VStack(spacing: 12) {
             Image(systemName: "photo.on.rectangle.angled")
                 .font(.system(size: 28))
-                .foregroundStyle(LiquidGlassColors.textQuaternary)
+                .foregroundStyle(colors.textQuaternary)
 
             Text(t("noWallpapers"))
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(LiquidGlassColors.textTertiary)
+                .foregroundStyle(colors.textTertiary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 60)
@@ -274,7 +277,7 @@ struct AuthorMediaSheet: View {
     // MARK: - 分隔线
     private var dividerLine: some View {
         Rectangle()
-            .fill(LiquidGlassColors.borderSubtle)
+            .fill(colors.borderSubtle)
             .frame(height: 1)
     }
 

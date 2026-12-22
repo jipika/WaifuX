@@ -5,6 +5,7 @@ import SwiftUI
 struct SourceSwitchTooltip: ViewModifier {
     let tooltipKey: String
     let message: String
+    @Environment(\.themeColors) private var colors
     @State private var isVisible: Bool = false
 
     private var hasBeenDismissed: Bool {
@@ -36,16 +37,17 @@ struct SourceSwitchTooltip: ViewModifier {
     }
 
     private var tooltipBubble: some View {
-        HStack(spacing: 0) {
+        let bubbleBG = colors.isDarkMode ? Color(hex: "1C1C22").opacity(0.94) : Color.white.opacity(0.96)
+        return HStack(spacing: 0) {
             // 向左箭头（指向按钮）
             Triangle(direction: .left)
-                .fill(Color.black.opacity(0.82))
+                .fill(bubbleBG)
                 .frame(width: 6, height: 10)
 
             VStack(spacing: 10) {
                 Text(message)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(colors.textPrimary.opacity(0.94))
                     .multilineTextAlignment(.center)
 
                 Button {
@@ -56,12 +58,12 @@ struct SourceSwitchTooltip: ViewModifier {
                 } label: {
                     Text(t("common.gotIt"))
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colors.textPrimary)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 6)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.18))
+                                .fill(colors.controlFillHover)
                         )
                 }
                 .buttonStyle(.plain)
@@ -70,10 +72,14 @@ struct SourceSwitchTooltip: ViewModifier {
             .padding(.vertical, 12)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.black.opacity(0.82))
+                    .fill(bubbleBG)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(colors.borderDefault, lineWidth: 0.6)
             )
         }
-        .shadow(color: .black.opacity(0.35), radius: 16, x: 0, y: 8)
+        .shadow(color: colors.shadowColor, radius: 16, x: 0, y: 8)
         .frame(width: 160)
     }
 }

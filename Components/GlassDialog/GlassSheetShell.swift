@@ -16,6 +16,7 @@ struct GlassSheetShell<Content: View>: View {
     private let contentPadding: CGFloat
     private let content: () -> Content
 
+    private let colors = ThemeColors(isDarkMode: true)
     @State private var isCloseHovered = false
 
     init(
@@ -56,6 +57,8 @@ struct GlassSheetShell<Content: View>: View {
             .padding(contentPadding)
         }
         .frame(width: width)
+        .environment(\.colorScheme, .dark)
+        .environment(\.themeColors, colors)
         // 透明化 sheet 窗口背景，让玻璃底材真实采样主窗口内容（材质本身是 behindWindow 混合）
         .presentationBackground(.clear)
     }
@@ -65,7 +68,7 @@ struct GlassSheetShell<Content: View>: View {
         HStack {
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.92))
+                .foregroundStyle(colors.textPrimary.opacity(0.94))
 
             Spacer()
 
@@ -73,9 +76,9 @@ struct GlassSheetShell<Content: View>: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(isCloseHovered ? 0.8 : 0.5))
+                        .foregroundStyle(isCloseHovered ? colors.textPrimary : colors.textSecondary)
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(Color.white.opacity(isCloseHovered ? 0.14 : 0.08)))
+                        .background(Circle().fill(isCloseHovered ? colors.controlFillHover : colors.controlFill))
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in

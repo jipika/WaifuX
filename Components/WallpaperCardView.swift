@@ -99,22 +99,22 @@ struct WallpaperCardView: View, @preconcurrency Equatable {
     }
 
     private var primaryTextColor: Color {
-        isLightMode ? Color(hex: "1A1A1A").opacity(0.9) : .white.opacity(0.9)
+        .white.opacity(0.9)
     }
 
     private var secondaryTextColor: Color {
-        isLightMode ? Color(hex: "666666").opacity(0.78) : .white.opacity(0.5)
+        .white.opacity(0.5)
     }
 
     private var badgeTextColor: Color {
-        isLightMode ? Color(hex: "666666").opacity(0.9) : .white.opacity(0.82)
+        .white.opacity(0.82)
     }
 
     private var borderColor: Color {
         switch wallpaper.purity.lowercased() {
         case "nsfw":  return Color(hex: "FF3B30")
         case "sketchy": return Color(hex: "FFB347")
-        default:       return Color.white.opacity(0.08)
+        default:       return isLightMode ? Color.black.opacity(0.08) : Color.white.opacity(0.08)
         }
     }
 

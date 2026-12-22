@@ -14,44 +14,41 @@ struct DeskGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
     var strokeOpacity: Double = 0.14
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            let glass: Glass = interactive
-                ? Glass.regular.tint(tint).interactive()
-                : Glass.regular.tint(tint)
-            content
-                .glassEffect(glass, in: shape)
-                .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(strokeOpacity + 0.10),
-                                Color.white.opacity(strokeOpacity * 0.5),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.7
-                    )
-                }
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .background(tint, in: shape)
-                .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(strokeOpacity + 0.06),
-                                Color.white.opacity(strokeOpacity * 0.5),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.7
-                    )
-                }
-                .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+        Group {
+            if #available(macOS 26.0, *) {
+                let glass: Glass = interactive
+                    ? Glass.regular.tint(tint).interactive()
+                    : Glass.regular.tint(tint)
+                content
+                    .glassEffect(glass, in: shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(strokeOpacity + 0.10), Color.white.opacity(strokeOpacity * 0.5)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.7
+                        )
+                    }
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: shape)
+                    .background(tint, in: shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [Color.white.opacity(strokeOpacity + 0.06), Color.white.opacity(strokeOpacity * 0.5)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.7
+                        )
+                    }
+                    .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -92,7 +89,7 @@ struct DeskGlassIconButton: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: size * 0.42, weight: .medium))
-                .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.92))
+                .foregroundStyle(Color.white.opacity(isActive ? 1.0 : 0.92))
                 .frame(width: size, height: size)
                 .contentShape(Circle())
         }

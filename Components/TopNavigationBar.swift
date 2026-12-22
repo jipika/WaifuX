@@ -71,6 +71,7 @@ struct TopNavigationBar: View {
                                 }
                             }
                         )
+                        .applyTheme()
                     }
 
                     // 设置按钮
@@ -79,6 +80,7 @@ struct TopNavigationBar: View {
                     }
                 }
                 .glassContainer(spacing: 8)
+                .environment(\.colorScheme, .dark)
                 .opacity(isChromeHidden ? 0 : 1)
                 .allowsHitTesting(!isChromeHidden)
             }
@@ -168,17 +170,17 @@ struct CustomWindowControls: View {
         }
     }
 
-    /// 主窗口红绿灯（关闭=隐藏主窗口，黄=最小化，绿=全屏）
+    /// 主窗口红绿灯（红=走统一主窗关闭判定，黄=最小化，绿=全屏）
     static func mainWindow() -> CustomWindowControls {
         CustomWindowControls(
             onClose: {
-                (NSApp.delegate as? AppDelegate)?.hideMainWindow()
+                (NSApp.delegate as? AppDelegate)?.performCloseMainWindow()
             },
             onMinimize: {
-                NSApp.mainWindow?.miniaturize(nil)
+                (NSApp.delegate as? AppDelegate)?.performMiniaturizeMainWindow()
             },
             onMaximize: {
-                NSApp.mainWindow?.toggleFullScreen(nil)
+                (NSApp.delegate as? AppDelegate)?.toggleMainWindowFullScreen()
             }
         )
     }
@@ -376,10 +378,10 @@ private struct TopBarCircleButton: View {
                 )
         }
         .buttonStyle(.plain)
-        .contentShape(Rectangle())
+        .contentShape(Circle())
         .scaleEffect(isHovered ? topBarHoverScale : 1.0)
         .animation(AppFluidMotion.hoverEase, value: isHovered)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -409,9 +411,10 @@ struct GuessYouLikeNavButton: View {
             )
         }
         .buttonStyle(.plain)
+        .contentShape(Capsule(style: .continuous))
         .scaleEffect(isHovered ? topBarHoverScale : 1.0)
         .animation(AppFluidMotion.hoverEase, value: isHovered)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -429,6 +432,7 @@ private func topBarGlassTint(isHovered: Bool) -> Color {
 struct HelpPopoverView: View {
     @Binding var isPresented: Bool
     let onPlayTour: () -> Void
+    @Environment(\.themeColors) private var colors
 
     var body: some View {
         VStack(spacing: 0) {
@@ -436,17 +440,19 @@ struct HelpPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: "book.closed.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.9))
                 Text(t("tutorial.title"))
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.9))
                 Spacer()
                 Button {
                     isPresented = false
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
@@ -458,7 +464,7 @@ struct HelpPopoverView: View {
             .padding(.vertical, 12)
 
             Divider()
-                .background(Color.white.opacity(0.08))
+                .background(colors.divider)
 
             // 功能导览入口（WaifuX GuideKit）：重新播放当前页面的聚光灯导览
             Button {
@@ -593,12 +599,11 @@ struct HelpPopoverView: View {
             VStack(spacing: 4) {
                 Text(t("tutorial.closeHint"))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.35))
+                    .foregroundStyle(colors.textQuaternary)
             }
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity)
         }
-        .preferredColorScheme(.dark)
     }
 
     @ViewBuilder
@@ -607,18 +612,18 @@ struct HelpPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color(hex: "7C8DFF").opacity(0.9))
+                    .foregroundStyle(Color(hex: "6366F1").opacity(0.95))
                     .frame(width: 20, alignment: .center)
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(colors.textPrimary.opacity(0.9))
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(lines, id: \.self) { line in
                     Text(line)
                         .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -628,11 +633,11 @@ struct HelpPopoverView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.04))
+                .fill(colors.controlFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.06), lineWidth: 0.5)
+                .stroke(colors.borderSubtle, lineWidth: 0.5)
         )
     }
 }
@@ -696,7 +701,12 @@ private struct TopBarSegmentedControl: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        .liquidGlassSurface(.prominent, tint: Color.black.opacity(0.18), in: Capsule(style: .continuous))
+        .liquidGlassSurface(
+            .prominent,
+            tint: Color.black.opacity(0.18),
+            in: Capsule(style: .continuous)
+        )
+        .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
         .guideAnchor(.homeTabBar)
         .onChange(of: selectedTab) { _, tab in
@@ -726,7 +736,11 @@ private struct TopBarSegmentedControl: View {
         if #available(macOS 26.0, *) {
             // macOS 26: 使用原生玻璃效果
             Capsule(style: .continuous)
-                .liquidGlassSurface(.max, tint: Color.black.opacity(0.18), in: Capsule(style: .continuous))
+                .liquidGlassSurface(
+                    .max,
+                    tint: Color.black.opacity(0.18),
+                    in: Capsule(style: .continuous)
+                )
                 .overlay(
                     Capsule(style: .continuous)
                         .stroke(
@@ -741,6 +755,7 @@ private struct TopBarSegmentedControl: View {
                             lineWidth: 0.8
                         )
                 )
+                .environment(\.colorScheme, .dark)
                 .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
                 .matchedGeometryEffect(id: "topBarSelectedTabGlass", in: selectionNamespace)
         } else {

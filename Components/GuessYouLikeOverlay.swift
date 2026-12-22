@@ -19,6 +19,7 @@ struct GuessYouLikeOverlay: View {
 
     /// 批次变化或发牌状态翻转时递增，驱动 AppKit 网格刷新可见 cell
     @State private var gridReloadToken = 0
+    @Environment(\.themeColors) private var colors
 
     private let columns = 4
     private let spacing: CGFloat = 18
@@ -27,7 +28,8 @@ struct GuessYouLikeOverlay: View {
     var body: some View {
         ZStack {
             // 半透明背景 — 点击关闭
-            Color.black.opacity(0.62)
+            (colors.isDarkMode ? Color.black.opacity(0.62) : Color.white.opacity(0.72))
+                .background(.ultraThinMaterial)
                 .ignoresSafeArea()
                 .onTapGesture { viewModel.dismiss() }
 
@@ -41,7 +43,6 @@ struct GuessYouLikeOverlay: View {
             }
         }
         .transition(.opacity.animation(.easeOut(duration: 0.2)))
-        .preferredColorScheme(.dark)
         .onKeyPress(.escape) {
             viewModel.dismiss()
             return .handled
@@ -73,13 +74,13 @@ struct GuessYouLikeOverlay: View {
                         ))
                     Text(t("common.youMayLike"))
                         .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colors.textPrimary)
                 }
 
                 if let summary = viewModel.profileSummary, !summary.isEmpty {
                     Text(summary)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.66))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -103,7 +104,7 @@ struct GuessYouLikeOverlay: View {
                     Text(t("menubar.quick.refreshBatch"))
                         .font(.system(size: 12.5, weight: .semibold))
                 }
-                .foregroundStyle(.white.opacity(viewModel.isRefreshingBatch ? 0.65 : 0.92))
+                .foregroundStyle(colors.textPrimary.opacity(viewModel.isRefreshingBatch ? 0.65 : 0.92))
                 .padding(.horizontal, 14)
                 .frame(height: 32)
                 .detailGlassCapsuleChrome()
@@ -114,7 +115,7 @@ struct GuessYouLikeOverlay: View {
             Button { viewModel.dismiss() } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .foregroundStyle(colors.textPrimary.opacity(0.88))
                     .frame(width: 32, height: 32)
                     .detailGlassCircleChrome()
             }
@@ -172,7 +173,7 @@ struct GuessYouLikeOverlay: View {
                     .controlSize(.small)
                 Text("正在根据你的下载偏好匹配壁纸…")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(colors.textSecondary)
             }
             .padding(.top, 12)
 
@@ -186,10 +187,10 @@ struct GuessYouLikeOverlay: View {
                 ) {
                     ForEach(0..<8, id: \.self) { _ in
                         RoundedRectangle(cornerRadius: 28, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
+                            .fill(colors.controlFill)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 28, style: .continuous)
-                                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                                    .stroke(colors.borderSubtle, lineWidth: 0.5)
                             )
                             .frame(
                                 width: GuessYouLikeGridCell.cardSize.width,
@@ -210,11 +211,11 @@ struct GuessYouLikeOverlay: View {
         VStack(spacing: 14) {
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 36, weight: .light))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(colors.textTertiary)
 
             Text(viewModel.errorMessage ?? "暂时没有可推荐的壁纸")
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.white.opacity(0.78))
+                .foregroundStyle(colors.textPrimary.opacity(0.84))
 
             Button {
                 viewModel.refreshBatch(forceNetwork: true)
@@ -225,16 +226,16 @@ struct GuessYouLikeOverlay: View {
                     Text("重新加载")
                         .font(.system(size: 13, weight: .semibold))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(colors.textPrimary)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 9)
                 .background(
                     Capsule()
-                        .fill(Color.white.opacity(0.14))
+                        .fill(colors.controlFillHover)
                 )
                 .overlay(
                     Capsule()
-                        .stroke(Color.white.opacity(0.24), lineWidth: 0.5)
+                        .stroke(colors.borderDefault, lineWidth: 0.5)
                 )
             }
             .buttonStyle(.plain)

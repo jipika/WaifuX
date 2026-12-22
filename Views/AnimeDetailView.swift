@@ -74,6 +74,7 @@ struct AnimeDetailView: View {
             }
         }
         .ignoresSafeArea()
+        .environment(\.colorScheme, .dark)
         .task {
             isVisible = true
             await viewModel.loadData()

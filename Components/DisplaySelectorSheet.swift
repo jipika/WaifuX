@@ -14,6 +14,7 @@ struct DisplaySelectorSheet: View {
     /// DSH 可用性：弹窗出现时探一次，通了才把 Harness 选项画出来。
     @ObservedObject private var dshBridge = DSHHarnessBridge.shared
 
+    private let colors = ThemeColors(isDarkMode: true)
     @State private var isVisible = false
     @State private var selectedScreenID: String? = nil
     @State private var isDSHSelected = false
@@ -41,8 +42,7 @@ struct DisplaySelectorSheet: View {
     var body: some View {
         ZStack {
             // 半透明背景
-            Color.black
-                .opacity(0.6)
+            Color.black.opacity(0.38)
                 .ignoresSafeArea()
                 .onTapGesture {
                     if allowsBackgroundDismiss {
@@ -60,11 +60,11 @@ struct DisplaySelectorSheet: View {
 
                     Text(title)
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(LiquidGlassColors.textPrimary)
+                        .foregroundStyle(colors.textPrimary)
 
                     Text(message)
                         .font(.system(size: 13))
-                        .foregroundStyle(LiquidGlassColors.textSecondary)
+                        .foregroundStyle(colors.textSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 280)
                 }
@@ -107,14 +107,14 @@ struct DisplaySelectorSheet: View {
                     if showsDSHTarget {
                         HStack(spacing: 8) {
                             Rectangle()
-                                .fill(Color.white.opacity(0.08))
+                                .fill(colors.divider)
                                 .frame(height: 1)
                             Text(t("dshHarness.orTarget"))
                                 .font(.system(size: 11))
-                                .foregroundStyle(LiquidGlassColors.textQuaternary)
+                                .foregroundStyle(colors.textQuaternary)
                                 .fixedSize()
                             Rectangle()
-                                .fill(Color.white.opacity(0.08))
+                                .fill(colors.divider)
                                 .frame(height: 1)
                         }
                         .padding(.vertical, 2)
@@ -143,11 +143,14 @@ struct DisplaySelectorSheet: View {
                     } label: {
                         Text(t("cancel"))
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(LiquidGlassColors.textSecondary)
+                            .foregroundStyle(colors.textSecondary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
                             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .liquidGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .liquidGlassSurface(
+                                .regular,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
                     }
                     .buttonStyle(.plain)
 
@@ -176,6 +179,13 @@ struct DisplaySelectorSheet: View {
                 .prominent,
                 in: RoundedRectangle(cornerRadius: 24, style: .continuous)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 28, y: 12)
+            .environment(\.colorScheme, .dark)
+            .environment(\.themeColors, colors)
             .scaleEffect(isVisible ? 1.0 : 0.88)
             .opacity(isVisible ? 1.0 : 0.0)
             .onAppear {
@@ -231,6 +241,7 @@ private struct DisplayOptionButton: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(\.themeColors) private var colors
     @State private var isHovered = false
 
     var body: some View {
@@ -239,7 +250,7 @@ private struct DisplayOptionButton: View {
                 // 图标
                 Image(systemName: icon)
                     .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.accentColor : LiquidGlassColors.textSecondary)
+                    .foregroundStyle(isSelected ? Color.accentColor : colors.textSecondary)
                     .frame(width: 36, height: 36)
                     .liquidGlassSurface(
                         isSelected ? .prominent : .subtle,
@@ -251,11 +262,11 @@ private struct DisplayOptionButton: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? LiquidGlassColors.textPrimary : LiquidGlassColors.textSecondary)
+                        .foregroundStyle(isSelected ? colors.textPrimary : colors.textSecondary)
 
                     Text(subtitle)
                         .font(.system(size: 11))
-                        .foregroundStyle(LiquidGlassColors.textQuaternary)
+                        .foregroundStyle(colors.textQuaternary)
                 }
 
                 Spacer()

@@ -6,14 +6,16 @@ import AppKit
 /// 加载更多指示器
 public struct LoadingMoreIndicator: View {
     @State private var isAnimating = false
-    
+    @Environment(\.arcIsLightMode) private var isLightMode
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
+
     public init() {}
-    
+
     public var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.2.circlepath")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(txt.secondary)
                 .rotationEffect(.degrees(isAnimating ? 360 : 0))
                 .animation(.linear(duration: 1.0).repeatForever(autoreverses: false), value: isAnimating)
                 .onAppear {
@@ -24,10 +26,10 @@ public struct LoadingMoreIndicator: View {
                     RepeatForeverAnimationTracker.shared.exit("LoadingMore")
                     isAnimating = false
                 }
-            
+
             Text(t("loading.simple"))
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(txt.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -35,20 +37,23 @@ public struct LoadingMoreIndicator: View {
 
 /// 没有更多数据提示
 public struct NoMoreFooter: View {
+    @Environment(\.arcIsLightMode) private var isLightMode
+    private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
+
     public init() {}
-    
+
     public var body: some View {
         HStack(spacing: 12) {
             Rectangle()
-                .fill(Color.white.opacity(0.15))
+                .fill(txt.border)
                 .frame(height: 1)
-            
+
             Text("— \(t("noMore")) —")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.25))
-            
+                .foregroundStyle(txt.quaternary)
+
             Rectangle()
-                .fill(Color.white.opacity(0.15))
+                .fill(txt.border)
                 .frame(height: 1)
         }
         .padding(.horizontal, 40)

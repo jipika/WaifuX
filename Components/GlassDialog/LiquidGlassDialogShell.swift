@@ -50,6 +50,7 @@ struct GlassAlertCard: View {
     var accessory: AnyView? = nil
     let fire: (Int) -> Void
 
+    private let colors = ThemeColors(isDarkMode: true)
     @State private var appeared = false
 
     var body: some View {
@@ -70,14 +71,14 @@ struct GlassAlertCard: View {
             VStack(spacing: 6) {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(LiquidGlassColors.textPrimary)
+                    .foregroundStyle(colors.textPrimary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let message, !message.isEmpty {
                     Text(message)
                         .font(.system(size: 13))
-                        .foregroundStyle(LiquidGlassColors.textSecondary)
+                        .foregroundStyle(colors.textSecondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -91,8 +92,17 @@ struct GlassAlertCard: View {
         }
         .padding(20)
         .frame(width: 300)
-        .liquidGlassSurface(.prominent, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .shadow(color: Color.black.opacity(0.3), radius: 20, y: 8)
+        .liquidGlassSurface(
+            .prominent,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.32), radius: 22, y: 10)
+        .environment(\.colorScheme, .dark)
+        .environment(\.themeColors, colors)
         .scaleEffect(appeared ? 1.0 : 0.92)
         .opacity(appeared ? 1.0 : 0.0)
         .onAppear {
@@ -195,9 +205,9 @@ struct GlassAlertCard: View {
     private func buttonForeground(_ action: GlassAlertAction) -> Color {
         switch action.role {
         case .cancel:
-            return LiquidGlassColors.textSecondary
+            return colors.textSecondary
         case .plain:
-            return isDefaultAction(action) ? .white : LiquidGlassColors.textPrimary
+            return isDefaultAction(action) ? .white : colors.textPrimary
         case .destructive:
             return Color.red
         case .primary:
@@ -225,6 +235,9 @@ struct GlassOverlayCardShell<Card: View>: View {
                 .onTapGesture { backdropTapToDismiss?() }
 
             card()
+                .environment(\.colorScheme, .dark)
+                .environment(\.themeColors, ThemeColors(isDarkMode: true))
+                .environment(\.arcIsLightMode, false)
                 .scaleEffect(appeared ? 1.0 : 0.92)
                 .opacity(appeared ? 1.0 : 0.0)
                 .onAppear {

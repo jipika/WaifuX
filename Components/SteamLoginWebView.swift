@@ -396,6 +396,7 @@ private func transferSteamCookiesToSharedStorage() async {
 /// 包装 SteamLoginWebView 的 Sheet 视图
 /// 流程：登录页 → 登录成功 → 跳转订阅页面 → 用户点击确认 → 关闭 Sheet → 父视图抓取数据
 struct SteamLoginSheet: View {
+    @Environment(\.themeColors) private var themeColors
     @Binding var isPresented: Bool
     @State private var isLoggedIn = false
     @State private var steamID = ""
@@ -415,14 +416,14 @@ struct SteamLoginSheet: View {
             HStack {
                 Text(t("steamLogin.title"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(themeColors.textPrimary)
 
                 Spacer()
 
                 Button(action: { isPresented = false }) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 20))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(themeColors.textSecondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -438,7 +439,7 @@ struct SteamLoginSheet: View {
                 TextField(t("输入网址..."), text: $urlBarText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(themeColors.textPrimary.opacity(0.9))
                     .onSubmit {
                         navigateToCustomURL = urlBarText
                     }
@@ -449,7 +450,7 @@ struct SteamLoginSheet: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.4))
+                            .foregroundStyle(themeColors.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -473,17 +474,17 @@ struct SteamLoginSheet: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.white.opacity(0.08))
+                    .fill(themeColors.inputBackground)
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                            .stroke(themeColors.borderDefault, lineWidth: 1)
                     )
             )
             .padding(.horizontal, 20)
             .padding(.bottom, 12)
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(themeColors.divider)
 
             // WebView
             ZStack {
@@ -517,7 +518,7 @@ struct SteamLoginSheet: View {
             }
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(themeColors.divider)
 
             // 底部状态栏
             HStack {
@@ -527,7 +528,7 @@ struct SteamLoginSheet: View {
                             .foregroundStyle(.green)
                         Text(t("steamLogin.reachedSubPage"))
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(themeColors.textSecondary)
                     }
                 } else if isLoggedIn {
                     HStack(spacing: 6) {
@@ -535,7 +536,7 @@ struct SteamLoginSheet: View {
                             .foregroundStyle(.green)
                         Text(t("steamLogin.loggedInGoSub"))
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(themeColors.textSecondary)
                     }
                 } else {
                     HStack(spacing: 6) {
@@ -543,7 +544,7 @@ struct SteamLoginSheet: View {
                             .foregroundStyle(.orange)
                         Text(t("steamLogin.pleaseLoginAbove"))
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(themeColors.textSecondary)
                     }
                 }
 
@@ -602,6 +603,7 @@ struct SteamLoginSheet: View {
 /// 复用 `SteamServiceManager` 与设置页同款认证链路：
 /// 打开后默认启动二维码扫码登录，可随时切换到账号密码 + Steam Guard 验证码登录。
 struct SteamServiceLoginSheet: View {
+    @Environment(\.themeColors) private var themeColors
     private enum LoginMethod {
         case qr
         case password
@@ -753,7 +755,7 @@ struct SteamServiceLoginSheet: View {
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 180, height: 180)
-                                .background(Color.white.opacity(0.06))
+                                .background(themeColors.controlFill)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }

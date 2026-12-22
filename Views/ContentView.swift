@@ -10,7 +10,18 @@ private struct EdgeToEdgeContainer<Content: View>: View {
     let content: Content
 
     var body: some View {
-        content.ignoresSafeArea(.container, edges: .top)
+        content
+            .ignoresSafeArea(.container, edges: .top)
+            // 每个 Tab 由独立 NSHostingView 承载，必须在此显式挂接主题环境。
+            .applyTheme()
+    }
+}
+
+private struct ThemeAwareBackdropView: View {
+    @Environment(\.themeColors) private var colors
+
+    var body: some View {
+        colors.background
     }
 }
 
@@ -669,7 +680,7 @@ struct ContentView: View {
             // 独立 NSHostingView 会重新计算标题栏安全区；外层忽略设置不会跨根视图传入。
             .ignoresSafeArea(.container, edges: .top)
         }
-        .background(Color(hex: "0D0D0D"))
+        .background(ThemeAwareBackdropView())
     }
 
     private var globalOverlayLayer: some View {
@@ -739,7 +750,7 @@ struct ContentView: View {
 
     private var mainContentBase: some View {
         ZStack {
-            Color(hex: "0D0D0D")
+            ThemeAwareBackdropView()
                 .ignoresSafeArea()
 
             MainTabContainerView(
@@ -797,12 +808,11 @@ struct ContentView: View {
     }
 
     private func minimizeWindow() {
-        NSApp.mainWindow?.miniaturize(nil)
+        (NSApp.delegate as? AppDelegate)?.performMiniaturizeMainWindow()
     }
 
     private func maximizeWindow() {
-        guard let window = NSApp.mainWindow else { return }
-        window.toggleFullScreen(nil)
+        (NSApp.delegate as? AppDelegate)?.toggleMainWindowFullScreen()
     }
 
     private func consumePendingLibraryTabRequest() {
@@ -854,82 +864,86 @@ struct ContentView: View {
 
     @ViewBuilder
     private func detailDestination(for route: MainDetailRoute) -> some View {
-        switch route {
-        case .wallpaper(let wallpaper, let context):
-            WallpaperDetailSheet(
-                wallpaper: wallpaper,
-                viewModel: viewModel,
-                contextWallpapers: context,
-                onClose: popDetail,
-                onNavigateToWallpaper: { selected in
-                    cardMorph.cancelAll()
-                    updateDetailPath(detailPath + [.wallpaper(selected, context: context)])
-                },
-                transitionImage: cardMorph.seedImage(for: wallpaper.id),
-                onTransitionReady: { cardMorph.detailDidAppear(itemID: wallpaper.id) },
-                onTransitionImageReady: { id, image in cardMorph.detailImageReady(itemID: id, image: image) },
-                onDisplayedWallpaperChange: { cardMorph.detailChangedItem(to: $0) }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationBarBackButtonHidden(true)
-            .toolbar(.hidden, for: .automatic)
-
-        case .media(let item, let context):
-            CardMorphMediaGate(itemID: item.id, coordinator: cardMorph) { isTransitioning, isClosing, isPreparingImage in
-                MediaDetailSheet(
-                    item: item,
-                    viewModel: mediaViewModel,
-                    contextItems: context,
+        Group {
+            switch route {
+            case .wallpaper(let wallpaper, let context):
+                WallpaperDetailSheet(
+                    wallpaper: wallpaper,
+                    viewModel: viewModel,
+                    contextWallpapers: context,
                     onClose: popDetail,
-                    onNavigateToItem: { selected in
+                    onNavigateToWallpaper: { selected in
                         cardMorph.cancelAll()
-                        updateDetailPath(detailPath + [.media(selected, context: context)])
+                        updateDetailPath(detailPath + [.wallpaper(selected, context: context)])
                     },
-                    transitionImage: cardMorph.seedImage(for: item.id),
-                    onTransitionReady: { cardMorph.detailDidAppear(itemID: item.id) },
+                    transitionImage: cardMorph.seedImage(for: wallpaper.id),
+                    onTransitionReady: { cardMorph.detailDidAppear(itemID: wallpaper.id) },
+                    onTransitionImageReady: { id, image in cardMorph.detailImageReady(itemID: id, image: image) },
+                    onDisplayedWallpaperChange: { cardMorph.detailChangedItem(to: $0) }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationBarBackButtonHidden(true)
+                .toolbar(.hidden, for: .automatic)
+
+            case .media(let item, let context):
+                CardMorphMediaGate(itemID: item.id, coordinator: cardMorph) { isTransitioning, isClosing, isPreparingImage in
+                    MediaDetailSheet(
+                        item: item,
+                        viewModel: mediaViewModel,
+                        contextItems: context,
+                        onClose: popDetail,
+                        onNavigateToItem: { selected in
+                            cardMorph.cancelAll()
+                            updateDetailPath(detailPath + [.media(selected, context: context)])
+                        },
+                        transitionImage: cardMorph.seedImage(for: item.id),
+                        onTransitionReady: { cardMorph.detailDidAppear(itemID: item.id) },
+                        onTransitionImageReady: { id, image in cardMorph.detailImageReady(itemID: id, image: image) },
+                        onDisplayedItemChange: { cardMorph.detailChangedItem(to: $0) },
+                        isCardTransitionActive: isTransitioning,
+                        isCardTransitionClosing: isClosing,
+                        isPreparingTransitionImage: isPreparingImage
+                    )
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationBarBackButtonHidden(true)
+                .toolbar(.hidden, for: .automatic)
+
+            case .anime(let anime):
+                AnimeDetailSheet(
+                    anime: anime,
+                    isPresented: Binding(
+                        get: { !detailPath.isEmpty },
+                        set: { if !$0 { popDetail() } }
+                    ),
+                    transitionImage: cardMorph.seedImage(for: anime.id),
+                    onTransitionReady: { cardMorph.detailDidAppear(itemID: anime.id) },
                     onTransitionImageReady: { id, image in cardMorph.detailImageReady(itemID: id, image: image) },
                     onDisplayedItemChange: { cardMorph.detailChangedItem(to: $0) },
-                    isCardTransitionActive: isTransitioning,
-                    isCardTransitionClosing: isClosing,
-                    isPreparingTransitionImage: isPreparingImage
+                    onTransitionLayoutChange: { usesBackdrop in
+                        cardMorph.detailLayoutChanged(itemID: anime.id, layout: usesBackdrop ? .fill : .portrait)
+                    }
                 )
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationBarBackButtonHidden(true)
-            .toolbar(.hidden, for: .automatic)
-
-        case .anime(let anime):
-            AnimeDetailSheet(
-                anime: anime,
-                isPresented: Binding(
-                    get: { !detailPath.isEmpty },
-                    set: { if !$0 { popDetail() } }
-                ),
-                transitionImage: cardMorph.seedImage(for: anime.id),
-                onTransitionReady: { cardMorph.detailDidAppear(itemID: anime.id) },
-                onTransitionImageReady: { id, image in cardMorph.detailImageReady(itemID: id, image: image) },
-                onDisplayedItemChange: { cardMorph.detailChangedItem(to: $0) },
-                onTransitionLayoutChange: { usesBackdrop in
-                    cardMorph.detailLayoutChanged(itemID: anime.id, layout: usesBackdrop ? .fill : .portrait)
-                }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea()
-            .navigationBarBackButtonHidden(true)
-            .toolbar(.hidden, for: .automatic)
-
-        case .manga(let route):
-            MangaDetailSheet(
-                route: route,
-                onNavigateToManga: { selectedRoute in
-                    updateDetailPath(detailPath + [.manga(selectedRoute)])
-                }
-            )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
                 .navigationBarBackButtonHidden(true)
                 .toolbar(.hidden, for: .automatic)
+
+            case .manga(let route):
+                MangaDetailSheet(
+                    route: route,
+                    onNavigateToManga: { selectedRoute in
+                        updateDetailPath(detailPath + [.manga(selectedRoute)])
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+                .navigationBarBackButtonHidden(true)
+                .toolbar(.hidden, for: .automatic)
+            }
         }
+        // 详情页均为全幅壁纸/番剧沉浸式暗底，锁定深色玻璃环境，防止浅色模式下原生 glassEffect 泛白。
+        .environment(\.colorScheme, .dark)
     }
 
     /// Native dismiss() (漫画返回/系统返回) 也走同一入口，不能只给自绘返回按钮加动画。
@@ -1218,7 +1232,7 @@ struct ContentView: View {
     }
 
     private func zoomWindow() {
-        NSApp.mainWindow?.zoom(nil)
+        (NSApp.delegate as? AppDelegate)?.performZoomMainWindow()
     }
 
     private func openSettingsWindow() {
@@ -1228,7 +1242,7 @@ struct ContentView: View {
 
     private func hideMainWindow() {
         guard let appDelegate = NSApp.delegate as? AppDelegate else { return }
-        appDelegate.hideMainWindow()
+        appDelegate.performCloseMainWindow()
     }
 
     private func releaseForegroundMemory() {
@@ -1676,18 +1690,19 @@ private struct TimeVariantProbeToastHost: View {
                     if let detail = remainingDetail(probingCount - 1) {
                         Text(detail)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.72))
+                            .foregroundStyle(.white.opacity(0.76))
                             .monospacedDigit()
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .liquidGlassSurface(.prominent, tint: Color.white.opacity(0.06), in: Capsule(style: .continuous))
+                .liquidGlassSurface(.prominent, tint: Color.black.opacity(0.24), in: Capsule(style: .continuous))
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                 )
+                .environment(\.colorScheme, .dark)
                 .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
@@ -1716,29 +1731,30 @@ private struct BackgroundTaskProgressToast: View {
 
             ZStack(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.12))
+                    .fill(Color.white.opacity(0.14))
                     .frame(width: 92, height: 5)
 
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.78))
+                    .fill(Color.white.opacity(0.82))
                     .frame(width: 92 * min(1, max(0, progress)), height: 5)
             }
 
             if let detail {
                 Text(detail)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(.white.opacity(0.76))
                     .monospacedDigit()
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .liquidGlassSurface(.prominent, tint: Color.white.opacity(0.06), in: Capsule(style: .continuous))
+        .liquidGlassSurface(.prominent, tint: Color.black.opacity(0.24), in: Capsule(style: .continuous))
         .overlay(
             Capsule(style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
         )
+        .environment(\.colorScheme, .dark)
         .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
         .contentShape(Capsule(style: .continuous))
         .onTapGesture { onTap?() }
@@ -1865,7 +1881,7 @@ private struct DownloadProgressToast: View {
 
                     Text(subtitle)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.62))
+                        .foregroundStyle(.white.opacity(0.68))
                         .lineLimit(1)
                 }
 
@@ -1887,7 +1903,7 @@ private struct DownloadProgressToast: View {
                 Button(action: snapshot.isRunning ? onCancel : onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(.white.opacity(0.62))
                         .frame(width: 22, height: 22)
                         .background(Circle().fill(Color.white.opacity(0.08)))
                         .contentShape(Circle())
@@ -1909,13 +1925,13 @@ private struct DownloadProgressToast: View {
                 HStack {
                     Text(snapshot.kind == .wallpaper ? t("wallpaper.downloads") : t("media.downloads"))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(.white.opacity(0.58))
 
                     Spacer()
 
                     Text("\(Int((max(0, min(animatedProgress, 1)) * 100).rounded()))%")
                         .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.86))
+                        .foregroundStyle(.white.opacity(0.88))
                         // 去掉 contentTransition(.numericText())：每次进度更新都会
                         // 创建文本 morph 动画层，monospacedDigit 直接跳变视觉等效且更省
                 }
@@ -1973,14 +1989,15 @@ private struct DownloadProgressToast: View {
         .frame(maxWidth: 440)
         .liquidGlassSurface(
             .prominent,
-            tint: Color.white.opacity(0.06),
+            tint: Color.black.opacity(0.24),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
         )
-        .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
         // 精简动画：只用颜色过渡，避免复杂的 layout transition 导致卡顿
         .animation(.easeInOut(duration: 0.20), value: isCompleted)
         .onChange(of: snapshot.progress) { _, newProgress in
@@ -2094,10 +2111,10 @@ private struct SourceSwitchToast: View {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(Color.white.opacity(0.88))
                     Text(message)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(Color.white.opacity(0.88))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -2105,13 +2122,14 @@ private struct SourceSwitchToast: View {
                 .padding(.vertical, 12)
                 .liquidGlassSurface(
                     .prominent,
-                    tint: Color.white.opacity(0.06),
+                    tint: Color.black.opacity(0.24),
                     in: Capsule(style: .continuous)
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
                 )
+                .environment(\.colorScheme, .dark)
                 .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
                 .frame(maxWidth: 360)
             }

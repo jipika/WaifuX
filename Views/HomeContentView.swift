@@ -250,6 +250,7 @@ struct HomeContentView: View {
                         }
                         .padding(.horizontal, 26)
                         .glassContainer(spacing: 12)
+                        .environment(\.colorScheme, .dark)
                         .frame(height: heroH - heroContentOverlap)
                         .zIndex(2)
                     }
@@ -617,7 +618,8 @@ struct HomeContentView: View {
         return ExploreDynamicAtmosphereBackground(
             tint: tint,
             referenceImage: atmosphereController.referenceImage,
-            lightweightBackdrop: false
+            lightweightBackdrop: false,
+            isLightMode: arcSettings.isLightMode
         )
         .ignoresSafeArea()
     }
@@ -1240,6 +1242,7 @@ private struct HeroCaptionPanel: View {
                 }
             }
             .glassContainer(spacing: 12)
+            .environment(\.colorScheme, .dark)
             .guideAnchor(.homeHeroActions)
         }
     }
@@ -1474,6 +1477,7 @@ private struct HomeShelfSection: View {
     let onSelect: (Wallpaper) -> Void
     let onSeeAll: () -> Void
     var skeletonTimedOut: Bool = false
+    @Environment(\.themeColors) private var colors
     @State private var isSeeAllHovered = false
 
     var body: some View {
@@ -1481,7 +1485,7 @@ private struct HomeShelfSection: View {
             HStack(spacing: 10) {
                 Text(title)
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 HomeSectionSeeAllButton(
                     isHovered: $isSeeAllHovered,
@@ -1791,6 +1795,7 @@ private struct HomeMediaSection: View {
     let onSelect: (MediaItem) -> Void
     let onSeeAll: () -> Void
     var skeletonTimedOut: Bool = false
+    @Environment(\.themeColors) private var colors
     @State private var isSeeAllHovered = false
 
     var body: some View {
@@ -1798,7 +1803,7 @@ private struct HomeMediaSection: View {
             HStack(spacing: 10) {
                 Text(title)
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 HomeSectionSeeAllButton(
                     isHovered: $isSeeAllHovered,
@@ -2095,13 +2100,15 @@ private struct HomeLoadFailedFallback: View {
 
 /// shelf 加载失败静态占位（无动画）
 private struct HomeShelfEmptyFallback: View {
+    @Environment(\.themeColors) private var colors
+
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.white.opacity(0.05))
+                .fill(colors.controlFill)
             Text(t("error.empty.title"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(colors.textTertiary)
         }
         .frame(maxWidth: .infinity)
     }

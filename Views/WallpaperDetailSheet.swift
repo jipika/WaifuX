@@ -26,20 +26,12 @@ struct WallpaperDetailSheet: View {
     @State private var isVisible = false
     @State private var isImageLoaded = false
 
-    private var usesDarkHeroForeground: Bool {
-        let luminances = wallpaper.colors.compactMap(Self.relativeLuminance(from:))
-        // Unknown/local images default to dark controls because the hero area is
-        // otherwise most likely to lose contrast against a light preview.
-        guard !luminances.isEmpty else { return true }
-        return luminances.reduce(0, +) / Double(luminances.count) > 0.58
-    }
-
-    private var heroForeground: Color {
-        usesDarkHeroForeground ? Color(hex: "17171B") : .white
-    }
+    /// 与 MediaDetailSheet 统一：全幅壁纸详情页始终使用纯白前景 + 轻量背景对比层，
+    /// 避免壁纸局部明暗或缺失调色板时把文字/按钮切成黑字糊进深色区域。
+    private var heroForeground: Color { .white }
 
     private var heroSecondaryForeground: Color {
-        heroForeground.opacity(usesDarkHeroForeground ? 0.62 : 0.60)
+        Color.white.opacity(0.60)
     }
 
     @State private var scrollOffset: CGFloat = 0
@@ -560,6 +552,35 @@ struct WallpaperDetailSheet: View {
                 if wallpaper.isPixivUgoira {
                     ugoiraAnimationOverlay(width: width, height: viewH, fillsBounds: true)
                 }
+
+                // 与 MediaDetailSheet 一致的轻量全屏对比渐层，保障纯透明玻璃 + 白字在亮色壁纸上也清晰
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.22),
+                        Color.black.opacity(0.10),
+                        Color.black.opacity(0.34)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .opacity(isHeroContentHidden ? 0 : 1)
+                .allowsHitTesting(false)
+
+                Rectangle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.clear,
+                                Color.black.opacity(0.12),
+                                Color.black.opacity(0.34)
+                            ],
+                            center: .center,
+                            startRadius: 120,
+                            endRadius: max(width, viewH)
+                        )
+                    )
+                    .opacity(isHeroContentHidden ? 0 : 1)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -605,6 +626,18 @@ struct WallpaperDetailSheet: View {
                 startPoint: .leading,
                 endPoint: .trailing
             )
+            .allowsHitTesting(false)
+
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.22),
+                    Color.black.opacity(0.10),
+                    Color.black.opacity(0.34)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .opacity(isHeroContentHidden ? 0 : 1)
             .allowsHitTesting(false)
         }
         .frame(width: width, height: height, alignment: .center)
@@ -960,6 +993,8 @@ struct WallpaperDetailSheet: View {
                 )
                 .popover(isPresented: $showMoreOptionsPopover, arrowEdge: .bottom) {
                     morePopoverMenuContent
+                        .preferredColorScheme(.dark)
+                        .environment(\.colorScheme, .dark)
                         .guideAnchor(.detailMorePopover)
                         .onAppear {
                             // 二级弹层打开即提示（WaifuX GuideKit）

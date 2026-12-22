@@ -79,7 +79,7 @@ struct LiquidGlassShortcutHUDView: View {
         .overlay {
             if usesLegacyHairlineBorder {
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                    .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10), lineWidth: 0.5)
             }
         }
     }

@@ -10,6 +10,7 @@ import SwiftUI
 /// MacSettingsForm 提供滚动容器），不要再包一层 MacSettingsForm。
 struct ScreenSaverSettingsTab: View {
     @ObservedObject private var service = ScreenSaverService.shared
+    @Environment(\.themeColors) private var colors
 
     @State private var isWorking = false
     @State private var errorMessage: String?
@@ -71,7 +72,7 @@ struct ScreenSaverSettingsTab: View {
 
             Text(t("screensaver.componentFooter"))
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.4))
+                .foregroundStyle(colors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -111,7 +112,7 @@ struct ScreenSaverSettingsTab: View {
 
             Text(t(service.followsDesktopWallpaper ? "screensaver.followFooter" : "screensaver.manualFooter"))
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.4))
+                .foregroundStyle(colors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -124,14 +125,14 @@ struct ScreenSaverSettingsTab: View {
         MacSettingsSection(header: t("screensaver")) {
             Text(t("screensaver.runtimeFooter"))
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.4))
+                .foregroundStyle(colors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
             Text(t("screensaver.mediaCacheInfo"))
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.4))
+                .foregroundStyle(colors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)

@@ -197,6 +197,7 @@ private struct RuleMarketItem: View {
     let onUninstall: () async -> Void
 
     @State private var isProcessing = false
+    @Environment(\.themeColors) private var themeColors
 
     var body: some View {
         HStack(spacing: 16) {
@@ -288,7 +289,7 @@ private struct RuleMarketItem: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(isInstalled ? Color.white.opacity(0.3) : Color.clear, lineWidth: 1)
+                    .stroke(isInstalled ? themeColors.borderStrong : Color.clear, lineWidth: 1)
             )
             .disabled(isBusy || isProcessing)
         }

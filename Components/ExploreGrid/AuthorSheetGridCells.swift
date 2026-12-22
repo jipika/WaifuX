@@ -98,6 +98,21 @@ final class AuthorWallpaperGridCell: ExploreGridItem {
             : NSColor.white.withAlphaComponent(0.06)
     }
 
+    override func applyTheme(isLightMode: Bool) {
+        // 作者抽屉固定挂在深色详情页之上，卡片保持深色半透明玻璃底与浅色字
+        let _ = isLightMode
+        containerView.layer?.backgroundColor = NSColor(hexString: "1A1D24").withAlphaComponent(0.6).cgColor
+        coverImageView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        categoryLabel.textColor = NSColor.white.withAlphaComponent(0.6)
+        categoryCapsule.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        resolutionLabel.textColor = NSColor.white.withAlphaComponent(0.35)
+        setNormalBorder(
+            width: isActive ? Layout.activeBorderWidth : Layout.normalBorderWidth,
+            color: effectiveHoverBorderColor(for: isHovered)
+        )
+    }
+
     override func setupContentLayout() {
         containerView.layer?.backgroundColor = NSColor(hexString: "1A1D24").withAlphaComponent(0.6).cgColor
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -139,12 +154,7 @@ final class AuthorWallpaperGridCell: ExploreGridItem {
         categoryLabel.stringValue = categoryText
         resolutionLabel.stringValue = resolutionText
 
-        setNormalBorder(
-            width: active ? Layout.activeBorderWidth : Layout.normalBorderWidth,
-            color: active
-                ? NSColor.controlAccentColor
-                : NSColor.white.withAlphaComponent(0.06)
-        )
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         cachedCategoryTextWidth = hasCategory ? ceil(categoryLabel.fittingSize.width) : 0
         cachedResolutionTextWidth = hasResolution ? ceil(resolutionLabel.fittingSize.width) : 0
@@ -316,6 +326,18 @@ final class AuthorMediaGridCell: ExploreGridItem {
             : NSColor.white.withAlphaComponent(0.06)
     }
 
+    override func applyTheme(isLightMode: Bool) {
+        // 作者抽屉固定挂在深色详情页之上，卡片保持深色半透明玻璃底与浅色字
+        let _ = isLightMode
+        containerView.layer?.backgroundColor = NSColor(hexString: "1A1D24").withAlphaComponent(0.6).cgColor
+        coverImageView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.05).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.85)
+        setNormalBorder(
+            width: isActive ? Layout.activeBorderWidth : Layout.normalBorderWidth,
+            color: effectiveHoverBorderColor(for: isHovered)
+        )
+    }
+
     override func setupContentLayout() {
         containerView.layer?.backgroundColor = NSColor(hexString: "1A1D24").withAlphaComponent(0.6).cgColor
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -337,12 +359,7 @@ final class AuthorMediaGridCell: ExploreGridItem {
         isActive = active
         titleLabel.stringValue = media.title
 
-        setNormalBorder(
-            width: active ? Layout.activeBorderWidth : Layout.normalBorderWidth,
-            color: active
-                ? NSColor.controlAccentColor
-                : NSColor.white.withAlphaComponent(0.06)
-        )
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         // 原 coverImageURL = posterURL ?? thumbnailURL；候选顺延仅作失败兜底
         setCoverContentsGravity(.resizeAspectFill)

@@ -191,6 +191,7 @@ struct FullScreenWallpaperView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .environment(\.colorScheme, .dark)
         .onAppear {
             setupWindow()
             startControlsTimer()

@@ -116,6 +116,7 @@ struct SourceRulesSettingsView: View {
 
 // MARK: - Rule Card
 struct RuleCard: View {
+    @Environment(\.themeColors) private var colors
     let rule: DataSourceRule
     let onSelect: () -> Void
     let onDelete: () -> Void
@@ -190,11 +191,11 @@ struct RuleCard: View {
             .padding(12)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.08 : 0.04))
+                    .fill(isHovered ? colors.controlFillHover : colors.controlFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                    .stroke(colors.borderSubtle, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -224,6 +225,7 @@ struct RuleCard: View {
 
 // MARK: - Empty Rules View
 struct EmptyRulesView: View {
+    @Environment(\.themeColors) private var colors
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: "doc.text.magnifyingglass")
@@ -241,13 +243,14 @@ struct EmptyRulesView: View {
         .frame(maxWidth: .infinity, minHeight: 120)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+                .fill(colors.controlFill.opacity(0.6))
         )
     }
 }
 
 // MARK: - Add Rule Button
 struct AddRuleButton: View {
+    @Environment(\.themeColors) private var colors
     let icon: String
     let title: String
     let subtitle: String
@@ -286,11 +289,11 @@ struct AddRuleButton: View {
             .padding(12)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.04))
+                    .fill(colors.controlFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                    .stroke(colors.borderSubtle, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -299,6 +302,7 @@ struct AddRuleButton: View {
 
 // MARK: - Add Rule Sheet
 struct AddRuleSheet: View {
+    @Environment(\.themeColors) private var colors
     @ObservedObject var viewModel: SourceRulesViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var urlString = ""
@@ -319,11 +323,11 @@ struct AddRuleSheet: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                         .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .fill(Color.white.opacity(0.1))
+                                .fill(colors.controlFillHover)
                         )
                 }
                 .buttonStyle(.plain)
@@ -333,7 +337,7 @@ struct AddRuleSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(t("sourceRules.ruleUrl"))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(colors.textSecondary)
 
                 LiquidGlassTextField(
                     t("rule.url.placeholder"),
@@ -362,12 +366,12 @@ struct AddRuleSheet: View {
                 } label: {
                     Text(t("cancel"))
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.86))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.white.opacity(0.1))
+                                .fill(colors.controlFillHover)
                         )
                 }
                 .buttonStyle(.plain)
@@ -418,6 +422,7 @@ struct AddRuleSheet: View {
 
 // MARK: - GitHub Import Sheet
 struct GitHubImportSheet: View {
+    @Environment(\.themeColors) private var colors
     @ObservedObject var viewModel: SourceRulesViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var owner = "Predidit"
@@ -441,11 +446,11 @@ struct GitHubImportSheet: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                         .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .fill(Color.white.opacity(0.1))
+                                .fill(colors.controlFillHover)
                         )
                 }
                 .buttonStyle(.plain)
@@ -479,12 +484,12 @@ struct GitHubImportSheet: View {
                 } label: {
                     Text(t("cancel"))
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.86))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.white.opacity(0.1))
+                                .fill(colors.controlFillHover)
                         )
                 }
                 .buttonStyle(.plain)
@@ -539,6 +544,7 @@ struct GitHubImportSheet: View {
 }
 
 struct GitHubInputField: View {
+    @Environment(\.themeColors) private var colors
     let title: String
     @Binding var text: String
     let placeholder: String
@@ -547,7 +553,7 @@ struct GitHubInputField: View {
     VStack(alignment: .leading, spacing: 6) {
         Text(title)
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(0.6))
+            .foregroundStyle(colors.textSecondary)
 
         LiquidGlassTextField(placeholder, text: $text)
         }

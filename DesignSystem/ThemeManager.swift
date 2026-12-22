@@ -2,6 +2,10 @@ import AppKit
 import SwiftUI
 import Combine
 
+extension Notification.Name {
+    static let appThemeDidChange = Notification.Name("waifux.appThemeDidChange")
+}
+
 enum ThemeMode: String, CaseIterable, Identifiable {
     case dark = "深色"
     case light = "浅色"
@@ -26,8 +30,13 @@ final class ThemeManager: ObservableObject {
 
     @Published var themeMode: ThemeMode = .dark {
         didSet {
-            if !isRestoring { preferences.set(themeMode.rawValue, forKey: Self.preferencesKey) }
+            if !isRestoring {
+                preferences.set(themeMode.rawValue, forKey: Self.preferencesKey)
+            }
             applyTheme()
+            if !isRestoring {
+                onUserThemeModeChange?(themeMode)
+            }
         }
     }
 
@@ -43,6 +52,8 @@ final class ThemeManager: ObservableObject {
     private var preferences: UserDefaults { injectedPreferences ?? WaifuXPreferences.shared }
     private var isRestoring = false
     private var cancellables = Set<AnyCancellable>()
+    /// 解耦回调：仅在用户主动变更 themeMode 时触发，供宿主桥接到 ArcBackgroundSettings。
+    var onUserThemeModeChange: ((ThemeMode) -> Void)?
 
     // Preference injection lets AppKit regressions use an isolated domain.
     // No defaults are initialized/read here: restoration happens after launch.
@@ -71,13 +82,22 @@ final class ThemeManager: ObservableObject {
         themeMode = Self.savedMode(in: preferences)
     }
 
+    /// Read-only alignment used during startup or cloud reload when only the
+    /// legacy `arc_theme_mode` key exists.
+    func restoreModeWithoutPersisting(_ mode: ThemeMode) {
+        isRestoring = true
+        defer { isRestoring = false }
+        themeMode = mode
+    }
+
     func applyTheme() {
-        objectWillChange.send()
         switch themeMode {
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .system: NSApp.appearance = nil
         }
+        objectWillChange.send()
+        NotificationCenter.default.post(name: .appThemeDidChange, object: self)
     }
 
     var backgroundSnapshot: [String: Any] {

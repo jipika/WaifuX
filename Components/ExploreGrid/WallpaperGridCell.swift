@@ -42,6 +42,7 @@ final class WallpaperGridCell: ExploreGridItem {
     private let viewsView = WallpaperStatView(symbolName: "eye.fill")
     private var wallpaperImageURLs: [URL] = []
     private var currentWallpaper: Wallpaper?
+    private var currentIsFavorite = false
     /// 上次 loadImage 使用的目标点尺寸，bounds 从 0→真实值时用于判断是否要重载。
     private var lastImageTargetSize: CGSize = .zero
 
@@ -54,14 +55,13 @@ final class WallpaperGridCell: ExploreGridItem {
     private var cachedViewsViewSize: CGSize = .zero
     private var cachedFavoritesViewSize: CGSize = .zero
 
-    // Hover 参数对齐 anime 卡（比 1.01 + overlay=0 的旧值更明显）：
-    // - 1.02 缩放：肉眼可感受到的"卡片往前推一下"
-    // - overlay flash：基类默认 0.02 的微亮提示，是 anime hover 主要的"动起来"感受
-    // - 边框动画：保留（边框宽 1.0 → 1.5、alpha 0.08 → 0.18）
+    // Hover 与我的库文件夹保持同一套内部弹簧放大手感：
+    // - 卡片外框固定不动，仅封面图在槽位内 1.055x 居中弹簧放大
+    // - 边框提亮保留（边框宽 1.0 → 1.5、alpha 0.08 → 0.18）
     override var cardTransitionItemID: String? { currentWallpaper?.id }
-    override var hoverScaleFactor: CGFloat { 1.02 }
-    // hoverOverlayMaxOpacity 不再覆写，使用基类默认 0.02；之前显式设 0 关掉了 overlay
-    // 是"hover 像没动画"的主要原因。
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
     override var shouldAnimateBorderOnHover: Bool { true }
 
     override func setupContentLayout() {
@@ -99,6 +99,7 @@ final class WallpaperGridCell: ExploreGridItem {
         titleLabel.stringValue = ""
         wallpaperImageURLs = []
         currentWallpaper = nil
+        currentIsFavorite = false
         lastImageTargetSize = .zero
         setCoverContentsGravity(.resizeAspectFill)
         categoryBadge.isHidden = true
@@ -119,6 +120,7 @@ final class WallpaperGridCell: ExploreGridItem {
     override func configure(with item: Any, isFavorite: Bool) {
         guard let wallpaper = item as? Wallpaper else { return }
         currentWallpaper = wallpaper
+        currentIsFavorite = isFavorite
 
         applyTheme()
         applyBorder(for: wallpaper)
@@ -190,16 +192,22 @@ final class WallpaperGridCell: ExploreGridItem {
         contentView.frame = bounds
 
         let imageHeight = max(0, bounds.height - Layout.bottomBarHeight)
-        coverImageView.frame = CGRect(
-            x: 0,
-            y: Layout.bottomBarHeight,
-            width: bounds.width,
-            height: imageHeight
-        )
-        coverImageView.layer?.cornerRadius = Layout.imageCornerRadius
+        let maskedCorners: CACornerMask
         if #available(macOS 10.13, *) {
-            coverImageView.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        } else {
+            maskedCorners = []
         }
+        layoutCoverFrame(
+            CGRect(
+                x: 0,
+                y: Layout.bottomBarHeight,
+                width: bounds.width,
+                height: imageHeight
+            ),
+            cornerRadius: Layout.imageCornerRadius,
+            maskedCorners: maskedCorners
+        )
 
         bottomBar.frame = CGRect(
             x: 0,
@@ -513,12 +521,29 @@ final class WallpaperGridCell: ExploreGridItem {
         titleLabel.frame = titleFrame.integral
     }
 
+    override func applyTheme(isLightMode: Bool) {
+        // 卡片底部信息栏与封面标签保持原版深色半透明质感 + 白字，只按浅/深背景微调外描边
+        containerView.layer?.backgroundColor = NSColor(hexString: "1A1D24").withAlphaComponent(0.6).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        let statSecondary = NSColor.white.withAlphaComponent(0.5)
+        favoritesView.updateTint(currentIsFavorite ? NSColor(hexString: "FF5A7D") : statSecondary)
+        viewsView.updateTint(statSecondary)
+        categoryBadge.applyTheme(isLightMode: false)
+        purityBadge.applyTheme(isLightMode: false)
+        resolutionBadge.applyTheme(isLightMode: false)
+        colorChip.applyTheme(isLightMode: false)
+        if let wp = currentWallpaper {
+            applyBorder(for: wp)
+        } else {
+            setNormalBorder(
+                width: 1,
+                color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.08)
+            )
+        }
+    }
+
     private func applyTheme() {
-        titleLabel.textColor = primaryTextColor
-        categoryBadge.applyTheme(isLightMode: isLightMode)
-        purityBadge.applyTheme(isLightMode: isLightMode)
-        resolutionBadge.applyTheme(isLightMode: isLightMode)
-        colorChip.applyTheme(isLightMode: isLightMode)
+        applyTheme(isLightMode: isLightMode)
     }
 
     private func applyBorder(for wallpaper: Wallpaper) {
@@ -528,7 +553,10 @@ final class WallpaperGridCell: ExploreGridItem {
         case "sketchy":
             setNormalBorder(width: 1.5, color: NSColor(hexString: "FFB347"))
         default:
-            setNormalBorder(width: 1, color: NSColor.white.withAlphaComponent(0.08))
+            setNormalBorder(
+                width: 1,
+                color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.08)
+            )
         }
     }
 
@@ -545,15 +573,11 @@ final class WallpaperGridCell: ExploreGridItem {
     }
 
     private var primaryTextColor: NSColor {
-        isLightMode
-            ? NSColor(hexString: "1A1A1A").withAlphaComponent(0.9)
-            : NSColor.white.withAlphaComponent(0.9)
+        NSColor.white.withAlphaComponent(0.9)
     }
 
     private var secondaryStatColor: NSColor {
-        isLightMode
-            ? NSColor(hexString: "666666").withAlphaComponent(0.78)
-            : NSColor.white.withAlphaComponent(0.5)
+        NSColor.white.withAlphaComponent(0.5)
     }
 
     private func compactNumber(_ value: Int) -> String {
@@ -601,9 +625,11 @@ private final class WallpaperTagBadgeView: NSView {
 
     func applyTheme(isLightMode: Bool) {
         label.textColor = isLightMode
-            ? NSColor(hexString: "666666").withAlphaComponent(0.9)
+            ? NSColor(hexString: "3A3E47")
             : NSColor.white.withAlphaComponent(0.82)
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.3).cgColor
+        layer?.backgroundColor = (isLightMode
+            ? NSColor.white.withAlphaComponent(0.78)
+            : NSColor.black.withAlphaComponent(0.3)).cgColor
         layer?.cornerRadius = 10
         layer?.masksToBounds = true
     }
@@ -674,9 +700,11 @@ private final class WallpaperColorChipView: NSView {
 
     func applyTheme(isLightMode: Bool) {
         label.textColor = isLightMode
-            ? NSColor(hexString: "666666").withAlphaComponent(0.9)
+            ? NSColor(hexString: "3A3E47")
             : NSColor.white.withAlphaComponent(0.82)
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.22).cgColor
+        layer?.backgroundColor = (isLightMode
+            ? NSColor.black.withAlphaComponent(0.06)
+            : NSColor.black.withAlphaComponent(0.22)).cgColor
         layer?.cornerRadius = 11
         layer?.masksToBounds = true
         dotView.layer?.borderWidth = 0.5
@@ -753,6 +781,11 @@ private final class WallpaperStatView: NSView {
         valueLabel.invalidateIntrinsicContentSize()
         invalidateIntrinsicContentSize()
         needsLayout = true
+    }
+
+    func updateTint(_ tint: NSColor) {
+        valueLabel.textColor = tint
+        imageView.contentTintColor = tint
     }
 
     func reset() {

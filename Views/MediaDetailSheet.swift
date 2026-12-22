@@ -2088,10 +2088,10 @@ struct MediaDetailSheet: View {
         } label: {
             HStack(spacing: 7) {
                 bakeAspectGlyph(width: option.size.width, height: option.size.height)
-                    .foregroundStyle(isSelected ? .white : LiquidGlassColors.textSecondary)
+                    .foregroundStyle(isSelected ? .white : Color.white.opacity(0.7))
                 Text(option.title)
                     .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(isSelected ? .white : LiquidGlassColors.textPrimary)
+                    .foregroundStyle(isSelected ? .white : Color.white.opacity(0.92))
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
@@ -2142,7 +2142,7 @@ struct MediaDetailSheet: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .foregroundStyle(selected != nil ? .white : LiquidGlassColors.textPrimary)
+            .foregroundStyle(selected != nil ? .white : Color.white.opacity(0.92))
             .padding(.horizontal, 12)
             .frame(height: 34)
             .frame(maxWidth: .infinity)
@@ -2183,10 +2183,10 @@ struct MediaDetailSheet: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(t(sceneBakeShouldRebake ? "sceneBake.output.rebakeTitle" : "sceneBake.rendererDialog.title"))
                                     .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(LiquidGlassColors.textPrimary)
+                                    .foregroundStyle(.white)
                                 Text(bakeDialogMessage)
                                     .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(LiquidGlassColors.textSecondary)
+                                    .foregroundStyle(.white.opacity(0.7))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
 
@@ -2197,7 +2197,7 @@ struct MediaDetailSheet: View {
                             } label: {
                                 DetailSheetCircleIconLabel(
                                     systemName: "xmark",
-                                    foreground: LiquidGlassColors.textPrimary,
+                                    foreground: .white,
                                     fontSize: 12,
                                     frameSide: 30
                                 )
@@ -2282,11 +2282,11 @@ struct MediaDetailSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(sceneBakeShouldRebake ? t("sceneBake.output.start") : t("sceneBake.renderer.wgpu"))
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(available ? LiquidGlassColors.textPrimary : LiquidGlassColors.textQuaternary)
+                            .foregroundStyle(available ? .white : .white.opacity(0.3))
                             .lineLimit(1)
                         Text(sceneBakeShouldRebake ? (isWeb ? "wallpaperengine-cli / Web" : "wallpaper-wgpu / Metal") : "metal / live")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(LiquidGlassColors.textTertiary)
+                            .foregroundStyle(.white.opacity(0.5))
                     }
 
                     Spacer()
@@ -2296,7 +2296,7 @@ struct MediaDetailSheet: View {
                 .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .liquidGlassSurface(
                     available ? (isBakingScene ? .subtle : .prominent) : .subtle,
-                    tint: available ? (renderer == .wallpaperWgpu ? LiquidGlassColors.primaryPink.opacity(0.10) : LiquidGlassColors.accentCyan.opacity(0.10)) : nil,
+                    tint: available ? (renderer == .wallpaperWgpu ? LiquidGlassColors.primaryPink.opacity(0.18) : LiquidGlassColors.accentCyan.opacity(0.18)) : Color.black.opacity(0.22),
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
                 .overlay(
@@ -2313,7 +2313,7 @@ struct MediaDetailSheet: View {
                 } label: {
                     Image(systemName: isPreviewing ? "eye.fill" : "eye")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(available ? LiquidGlassColors.textPrimary : LiquidGlassColors.textQuaternary)
+                        .foregroundStyle(available ? .white : .white.opacity(0.3))
                         .frame(width: 46, height: 52)
                         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .liquidGlassSurface(
@@ -2986,6 +2986,8 @@ struct MediaDetailSheet: View {
                 )
                 .popover(isPresented: $showMoreOptionsPopover, arrowEdge: .bottom) {
                     morePopoverMenuContent
+                        .preferredColorScheme(.dark)
+                        .environment(\.colorScheme, .dark)
                         .guideAnchor(.detailMorePopover)
                         .onAppear {
                             // 二级弹层打开即提示（WaifuX GuideKit）
@@ -6040,7 +6042,7 @@ struct MediaDetailSheet: View {
     }
 
     /// 任意源可复制的远程链接：优先合法 Steam pageURL；
-    /// 其余源（MotionBG / Wallsflow / 动态桌面 OSS 等）只要 pageURL 是 http(s) 即可复制。
+    /// 其余源（VSThemes / MotionBG / Wallsflow / 动态桌面 OSS 等）只要 pageURL 是 http(s) 即可复制。
     private func copyableSourceLinkString(for item: MediaItem) -> String? {
         let url = item.pageURL
         if url.isFileURL { return nil }
@@ -6048,6 +6050,10 @@ struct MediaDetailSheet: View {
         guard scheme == "http" || scheme == "https" else { return nil }
         let absolute = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !absolute.isEmpty else { return nil }
+        // VSThemes 镜像项（PC 端升级后 id 为 workshop_<id>）：直接复制其原站详情页链接
+        if VSThemesService.isVSThemesItem(item) || VSThemesParser.isWallpaperDetailURL(url) {
+            return absolute
+        }
         // Workshop 源：只复制合法纯数字 ID 的 Steam 链接，避免假链接
         if item.id.hasPrefix("workshop_") || item.sourceName == t("wallpaperEngine") {
             return hasValidSteamPageURL(item) ? absolute : nil

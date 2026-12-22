@@ -275,7 +275,9 @@ struct MediaExploreContentView: View {
                 gridLayoutRefreshToken &+= 1
             }
         }
-        .onChange(of: arcSettings.isLightMode) { _, _ in }
+        .onChange(of: arcSettings.isLightMode) { _, _ in
+            gridReloadToken &+= 1
+        }
         .onChange(of: selectedHotTag) { _, _ in handleFilterChange() }
         .onChange(of: selectedWorkshopSort) { _, _ in handleWorkshopSortChange() }
         .onChange(of: selectedDongTaiSort) { _, _ in handleDongTaiSortChange() }
@@ -2701,7 +2703,7 @@ private struct WorkshopActiveFilterChip: View {
                     .foregroundStyle(ArcBackgroundSettings.shared.primaryText.opacity(0.94))
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(isHovered ? 0.95 : 0.72))
+                    .foregroundStyle(ArcBackgroundSettings.shared.secondaryText.opacity(isHovered ? 0.98 : 0.78))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -2835,14 +2837,14 @@ struct WorkshopURLInputSheet: View {
             HStack {
                 Text(title)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.94))
                 Spacer()
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(.white.opacity(0.65))
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(.white.opacity(0.08)))
+                        .background(Circle().fill(.white.opacity(0.10)))
                 }
                 .buttonStyle(.plain)
             }
@@ -2851,17 +2853,17 @@ struct WorkshopURLInputSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 TextField(placeholder, text: $urlInput, axis: .vertical)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
                     .textFieldStyle(.plain)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(.white.opacity(0.06))
+                            .fill(.white.opacity(0.08))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(.white.opacity(0.1), lineWidth: 1)
+                            .stroke(.white.opacity(0.14), lineWidth: 1)
                     )
                     .focused($isInputFocused)
                     .onSubmit {
@@ -2871,13 +2873,13 @@ struct WorkshopURLInputSheet: View {
                 if let error = errorMessage {
                     Text(error)
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.red.opacity(0.8))
+                        .foregroundStyle(Color.red.opacity(0.85))
                         .transition(.opacity)
                 }
 
                 Text(supportedFormatsHint)
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.35))
+                    .foregroundStyle(.white.opacity(0.55))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -2886,11 +2888,14 @@ struct WorkshopURLInputSheet: View {
                     Button(action: onDismiss) {
                         Text(t("cancel"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(.white.opacity(0.78))
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
                             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .liquidGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .liquidGlassSurface(
+                                .regular,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
                     }
                     .buttonStyle(.plain)
 
@@ -2908,10 +2913,10 @@ struct WorkshopURLInputSheet: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        // 主色调加重到 0.45：原生玻璃上 0.3 染色太淡，接近纯玻璃
+                        // 主色调加重到 0.50：固定深色液态玻璃上保持主按钮辨识度
                         .liquidGlassSurface(
                             .max,
-                            tint: Color.accentColor.opacity(0.45),
+                            tint: Color.accentColor.opacity(0.50),
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                         )
                     }
@@ -2921,7 +2926,16 @@ struct WorkshopURLInputSheet: View {
             }
             .padding(24)
             .frame(width: 420)
-            .liquidGlassSurface(.prominent, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .liquidGlassSurface(
+                .prominent,
+                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 28, y: 12)
+            .environment(\.colorScheme, .dark)
             .onAppear {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     isInputFocused = true
@@ -3009,7 +3023,12 @@ private struct DongTaiSyncButton: View {
                     .fill(tint.opacity(isHovered ? 0.12 : 0))
                     .overlay {
                         Capsule()
-                            .stroke(Color.white.opacity(isHovered ? 0.28 : 0.14), lineWidth: 0.5)
+                            .stroke(
+                                arcSettings.isLightMode
+                                    ? Color.black.opacity(isHovered ? 0.20 : 0.10)
+                                    : Color.white.opacity(isHovered ? 0.28 : 0.14),
+                                lineWidth: 0.5
+                            )
                     }
                     .allowsHitTesting(false)
             }

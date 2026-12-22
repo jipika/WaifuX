@@ -49,15 +49,25 @@ struct ArcBackgroundPanel: View {
     @Binding var grainIntensity: Double
     let onRandomize: () -> Void
     @ObservedObject private var settings = ArcBackgroundSettings.shared
+    @State private var hoveredMode: ArcThemeMode?
+    @State private var isRandomHovered = false
 
     /// 弹窗配色固定跟随 macOS 系统强调色，不再跟随页面或自定义随机色变化。
     private var systemAccentColor: Color {
         Color(nsColor: .controlAccentColor)
     }
 
+    private var preferredScheme: ColorScheme? {
+        switch settings.themeMode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 20) {
-            // 1. 模式切换（Auto / Light / Dark）
+        VStack(spacing: 18) {
+            // 1. 模式切换（浅色 / 深色 / 跟随系统）
             modeSwitcher
 
             // 2. 背景预览 + 颗粒度强度
@@ -66,44 +76,77 @@ struct ArcBackgroundPanel: View {
             // 3. 随机按钮
             randomButton
         }
-        .padding(24)
-        .frame(width: 320)
-        .arcFrostedGlass(
-            cornerRadius: 24,
-            intensity: settings.frostedIntensity,
-            isLightMode: settings.isLightMode,
-            accentColor: systemAccentColor,
-            useNoise: false
+        .padding(20)
+        .frame(width: 308)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(settings.isLightMode ? Color.white.opacity(0.45) : Color.white.opacity(0.03))
         )
+        .preferredColorScheme(preferredScheme)
     }
 
     // MARK: - 模式切换
 
     private var modeSwitcher: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 4) {
             ForEach(ArcThemeMode.allCases) { mode in
                 let isSelected = settings.themeMode == mode
+                let isHovered = hoveredMode == mode
 
                 Button {
                     settings.setThemeMode(mode)
                 } label: {
-                    Image(systemName: mode.icon)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? settings.primaryText : settings.secondaryText)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isSelected ? systemAccentColor.opacity(0.15) : Color.clear)
-                        )
+                    HStack(spacing: 5) {
+                        Image(systemName: mode.icon)
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(mode.label)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? settings.primaryText : settings.secondaryText)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(
+                                isSelected
+                                    ? (settings.isLightMode ? Color.white.opacity(0.95) : systemAccentColor.opacity(0.28))
+                                    : (isHovered ? (settings.isLightMode ? Color.black.opacity(0.06) : Color.white.opacity(0.08)) : Color.clear)
+                            )
+                            .shadow(
+                                color: isSelected ? Color.black.opacity(settings.isLightMode ? 0.10 : 0.24) : .clear,
+                                radius: 4,
+                                y: 1.5
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(
+                                isSelected
+                                    ? (settings.isLightMode ? Color.black.opacity(0.08) : systemAccentColor.opacity(0.45))
+                                    : Color.clear,
+                                lineWidth: 0.6
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .onHover { hovering in
+                    hoveredMode = hovering ? mode : (hoveredMode == mode ? nil : hoveredMode)
+                }
+                .accessibilityLabel(mode.label)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(settings.isLightMode ? Color.black.opacity(0.04) : Color.white.opacity(0.06))
+                .fill(settings.isLightMode ? Color.black.opacity(0.06) : Color.white.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(settings.borderColor, lineWidth: 0.5)
         )
     }
 
@@ -175,16 +218,19 @@ struct ArcBackgroundPanel: View {
             }
             .foregroundStyle(settings.primaryText)
             .frame(maxWidth: .infinity)
-            .frame(height: 40)
+            .frame(height: 38)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(systemAccentColor.opacity(0.12))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(systemAccentColor.opacity(isRandomHovered ? (settings.isLightMode ? 0.18 : 0.24) : (settings.isLightMode ? 0.11 : 0.16)))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(systemAccentColor.opacity(0.25), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(systemAccentColor.opacity(isRandomHovered ? 0.42 : 0.26), lineWidth: 0.6)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
+        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .onHover { isRandomHovered = $0 }
     }
 }

@@ -182,6 +182,7 @@ struct GuideCardView: View {
     let onPrevious: () -> Void
     let onNext: () -> Void
     let onSkip: () -> Void
+    @Environment(\.themeColors) private var colors
 
     private var isLastStep: Bool { stepIndex >= stepCount - 1 }
 
@@ -191,22 +192,22 @@ struct GuideCardView: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(t(step.titleKey))
                     .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
                 Spacer()
                 Button(action: onSkip) {
                     Text(t("guide.skip"))
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(colors.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .background(Capsule().fill(colors.controlFill))
                 }
                 .buttonStyle(.plain)
             }
 
             Text(t(step.bodyKey))
                 .font(.system(size: 12.5))
-                .foregroundStyle(.white.opacity(0.78))
+                .foregroundStyle(colors.textSecondary.opacity(0.95))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -216,14 +217,14 @@ struct GuideCardView: View {
                     Capsule()
                         .fill(index == stepIndex
                               ? Color.accentColor
-                              : Color.white.opacity(0.28))
+                              : colors.textQuaternary.opacity(0.6))
                         .frame(width: index == stepIndex ? 16 : 6, height: 6)
                         .animation(.easeInOut(duration: 0.2), value: stepIndex)
                 }
                 Spacer()
                 Text("\(stepIndex + 1) / \(stepCount)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(colors.textTertiary)
             }
 
             // 按钮行
@@ -245,11 +246,11 @@ struct GuideCardView: View {
                 .fill(.ultraThinMaterial)
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                        .strokeBorder(colors.borderDefault, lineWidth: 1)
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 10)
+        .shadow(color: colors.shadowColor.opacity(1.2), radius: 24, x: 0, y: 10)
         .background(arrowShape)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
@@ -261,13 +262,13 @@ struct GuideCardView: View {
         case .top(let offset):
             GuideArrowShape()
                 .fill(.ultraThinMaterial)
-                .overlay(GuideArrowShape().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                .overlay(GuideArrowShape().stroke(colors.borderDefault, lineWidth: 1))
                 .frame(width: 20, height: 12)
                 .offset(x: offset - width / 2, y: -6)
         case .bottom(let offset):
             GuideArrowShape(inverted: true)
                 .fill(.ultraThinMaterial)
-                .overlay(GuideArrowShape(inverted: true).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                .overlay(GuideArrowShape(inverted: true).stroke(colors.borderDefault, lineWidth: 1))
                 .frame(width: 20, height: 12)
                 .offset(x: offset - width / 2, y: 6)
         case .none:
@@ -279,14 +280,14 @@ struct GuideCardView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(filled ? Color.white : Color.white.opacity(0.75))
+                .foregroundStyle(filled ? Color.white : colors.textPrimary.opacity(0.85))
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
                 .background(
                     Capsule(style: .continuous)
                         .fill(filled
                               ? AnyShapeStyle(Color.accentColor.opacity(0.9))
-                              : AnyShapeStyle(Color.white.opacity(0.1)))
+                              : AnyShapeStyle(colors.controlFillHover))
                 )
         }
         .buttonStyle(.plain)

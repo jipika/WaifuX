@@ -10,6 +10,7 @@ struct MenuBarQuickSwitcherView: View {
 
     @ObservedObject var viewModel: MenuBarQuickSwitcherViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var readyVideoURL: URL?
     /// hero 视频是否已「武装」：停留够久才真正加载视频预览（见 body 里的 .task）。
@@ -100,9 +101,12 @@ struct MenuBarQuickSwitcherView: View {
                 }
                 .overlay {
                     panelShape
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .strokeBorder(
+                            colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10),
+                            lineWidth: 0.5
+                        )
                 }
-                .shadow(color: .black.opacity(0.22), radius: 18, y: 10)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.12), radius: 18, y: 10)
 
             VStack(spacing: 0) {
                 hero
@@ -451,7 +455,7 @@ struct MenuBarQuickSwitcherView: View {
 
         let column = ZStack {
             VStack(spacing: playbackSlotSpacing) {
-                playbackBarButton("backward.end.fill", enabled: live && viewModel.canGoPrevious) {
+                playbackBarButton("backward.end.fill", enabled: viewModel.canGoPrevious) {
                     viewModel.previousWallpaperForTargetScreen()
                     refreshPlaybackControls()
                 }
@@ -466,7 +470,7 @@ struct MenuBarQuickSwitcherView: View {
                 }
                 .opacity(dimmed(1) ? 0 : 1)
                 .allowsHitTesting(anchorSlot == nil)
-                playbackBarButton("forward.end.fill", enabled: live && viewModel.canSwitchWallpaper) {
+                playbackBarButton("forward.end.fill", enabled: viewModel.canSwitchWallpaper) {
                     viewModel.nextWallpaperForTargetScreen()
                     refreshPlaybackControls()
                 }
@@ -494,7 +498,7 @@ struct MenuBarQuickSwitcherView: View {
             shape: Capsule(style: .continuous),
             id: PlaybackGlassID.bar
         ))
-        .opacity(live || viewModel.canSwitchWallpaper ? 1.0 : 0.55)
+        .opacity(live || viewModel.canSwitchWallpaper || viewModel.canGoPrevious ? 1.0 : 0.55)
         // 滑块盖在胶囊上：不占布局（overlay），从按钮顶端向上长出。
         .overlay(alignment: .bottom) {
             if let kind {
@@ -510,11 +514,14 @@ struct MenuBarQuickSwitcherView: View {
         }
         .animation(expanderSpring, value: kind)
 
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 6) { column }
-        } else {
-            column
+        Group {
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: 6) { column }
+            } else {
+                column
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 
 
@@ -541,26 +548,29 @@ struct MenuBarQuickSwitcherView: View {
             .padding(.horizontal, 3)
             .padding(.vertical, 4)
             .frame(width: playbackBarWidth, height: upperAreaHeight(rowKind))
-        if #available(macOS 26.0, *) {
-            content
-                .glassEffect(
-                    Glass.regular.tint(Color.primary.opacity(0.05)),
-                    in: Capsule(style: .continuous)
-                )
-                .overlay {
-                    Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                }
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-                .overlay {
-                    Rectangle()
-                        .fill(Color.clear)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                        .clipShape(Capsule(style: .continuous))
-                }
+        Group {
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(
+                        Glass.regular.tint(Color.white.opacity(0.05)),
+                        in: Capsule(style: .continuous)
+                    )
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    }
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: Capsule(style: .continuous))
+                    .overlay {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            .clipShape(Capsule(style: .continuous))
+                    }
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 
     /// 面板底边到胶囊底边的距离：正好把面板托在被点的按钮顶端上。
@@ -754,7 +764,7 @@ struct MenuBarQuickSwitcherView: View {
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             HStack(spacing: 8) {
                 Menu {
@@ -800,7 +810,7 @@ struct MenuBarQuickSwitcherView: View {
                     }
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Color.black.opacity(0.86))
-                        .frame(width: 150, height: footerButtonHeight)
+                        .frame(width: 136, height: footerButtonHeight)
                         .background(Color.white, in: Capsule())
                         .shadow(color: .black.opacity(0.05), radius: 1.5, y: 1)
                 }
@@ -819,6 +829,7 @@ struct MenuBarQuickSwitcherView: View {
                         .frame(minWidth: 68, minHeight: footerButtonHeight)
                         .padding(.horizontal, 10)
                         .background(Color.black.opacity(0.92), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(QuickSwitcherPressButtonStyle())
                 .disabled(viewModel.selectedItem == nil || viewModel.isBlockingApply)
@@ -855,27 +866,30 @@ struct PlaybackGlassSurface<S: Shape>: ViewModifier {
     let id: PlaybackGlassID
 
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content
-                .glassEffect(
-                    Glass.regular.tint(Color.primary.opacity(0.05)),
-                    in: shape
-                )
-                .overlay {
-                    shape
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                }
-                .glassEffectID(id, in: MenuBarPlaybackGlassCoordinator.shared.namespace)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: shape)
-                .overlay {
-                    Rectangle()
-                        .fill(Color.clear)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                        .clipShape(shape)
-                }
+        Group {
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(
+                        Glass.regular.tint(Color.white.opacity(0.05)),
+                        in: shape
+                    )
+                    .overlay {
+                        shape
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    }
+                    .glassEffectID(id, in: MenuBarPlaybackGlassCoordinator.shared.namespace)
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: shape)
+                    .overlay {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            .clipShape(shape)
+                    }
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -885,24 +899,27 @@ struct PlaybackGlassSurface<S: Shape>: ViewModifier {
 /// 不参与 glassEffectID morph：那套命名空间只服务播放面板的放大形变。
 struct HeroGlassCircleSurface: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content
-                .glassEffect(
-                    Glass.regular.tint(Color.primary.opacity(0.05)),
-                    in: Circle()
-                )
-                .overlay {
-                    Circle()
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                }
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay {
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                }
+        Group {
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(
+                        Glass.regular.tint(Color.white.opacity(0.05)),
+                        in: Circle()
+                    )
+                    .overlay {
+                        Circle()
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    }
+            } else {
+                content
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay {
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                    }
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -996,7 +1013,7 @@ private struct MenuBarResourceMonitorGlassControl: View {
                     if isExpanded {
                         expandedCard
                             .glassEffect(
-                                Glass.regular.tint(Color.primary.opacity(0.05)),
+                                Glass.regular.tint(Color.white.opacity(0.05)),
                                 in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
                             )
                             .glassEffectID(ResourceMonitorGlassID.surface, in: glassNamespace)
@@ -1004,7 +1021,7 @@ private struct MenuBarResourceMonitorGlassControl: View {
                     } else {
                         collapsedButton
                             .glassEffect(
-                                Glass.regular.tint(Color.primary.opacity(0.05)).interactive(),
+                                Glass.regular.tint(Color.white.opacity(0.05)).interactive(),
                                 in: Circle()
                             )
                             .glassEffectID(ResourceMonitorGlassID.surface, in: glassNamespace)
@@ -1040,6 +1057,7 @@ private struct MenuBarResourceMonitorGlassControl: View {
                 }
             }
         }
+        .environment(\.colorScheme, .dark)
         .animation(morphAnimation, value: isExpanded)
         .onChange(of: isMonitoringActive, initial: true) { _, active in
             if active {
@@ -1452,7 +1470,7 @@ private struct NativeHorizontalThumbnailRail<Content: View>: NSViewRepresentable
         var updateCount = 0
 
         init(rootView: Content) {
-            hostingView = NSHostingView(rootView: rootView)
+            hostingView = QuickSwitcherRailHostingView(rootView: rootView)
             // 轨道 documentView 尺寸由 updateNSView 显式 setFrameSize（#130/#132 同类防护）。
             hostingView.sizingOptions = []
             hostingView.wantsLayer = true
@@ -1461,7 +1479,13 @@ private struct NativeHorizontalThumbnailRail<Content: View>: NSViewRepresentable
     }
 }
 
+private final class QuickSwitcherRailHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class VerticalWheelHorizontalScrollView: NSScrollView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     private var dragStartLocation: NSPoint?
     private var dragStartOffset: CGFloat = 0
     private var isDraggingRail = false
@@ -1549,7 +1573,11 @@ private final class VerticalWheelHorizontalScrollView: NSScrollView {
 
         switch event.type {
         case .leftMouseDown:
-            guard bounds.contains(location) else { return event }
+            guard bounds.contains(location) else {
+                dragStartLocation = nil
+                isDraggingRail = false
+                return event
+            }
             dragStartLocation = location
             dragStartOffset = contentView.bounds.origin.x
             isDraggingRail = false
@@ -1558,7 +1586,7 @@ private final class VerticalWheelHorizontalScrollView: NSScrollView {
         case .leftMouseDragged:
             guard let dragStartLocation else { return event }
             let delta = location.x - dragStartLocation.x
-            if !isDraggingRail, abs(delta) >= 3 {
+            if !isDraggingRail, abs(delta) >= 5 {
                 isDraggingRail = true
             }
             guard isDraggingRail else { return event }

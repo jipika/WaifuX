@@ -112,13 +112,16 @@ struct WallpaperCardMorphSurface: View {
 private struct CardMorphFixedGlass: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewBuilder var body: some View {
-        if reduceTransparency {
-            Rectangle().fill(.background)
-        } else if #available(macOS 26.0, *) {
-            Rectangle().fill(.clear).glassEffect(.regular, in: Rectangle())
-        } else {
-            Rectangle().fill(.ultraThinMaterial)
+        Group {
+            if reduceTransparency {
+                Rectangle().fill(.background)
+            } else if #available(macOS 26.0, *) {
+                Rectangle().fill(.clear).glassEffect(.regular, in: Rectangle())
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+            }
         }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -213,16 +216,19 @@ private struct CardMorphLegacySurface: View, Animatable {
 
     @ViewBuilder
     private func glassSurface<S: Shape>(shape: S) -> some View {
-        if reduceTransparency {
-            shape.fill(.background)
-        } else if #available(macOS 26.0, *) {
-            GlassEffectContainer {
-                shape.fill(.clear)
-                    .glassEffect(.regular, in: shape)
+        Group {
+            if reduceTransparency {
+                shape.fill(.background)
+            } else if #available(macOS 26.0, *) {
+                GlassEffectContainer {
+                    shape.fill(.clear)
+                        .glassEffect(.regular, in: shape)
+                }
+            } else {
+                shape.fill(.ultraThinMaterial)
             }
-        } else {
-            shape.fill(.ultraThinMaterial)
         }
+        .environment(\.colorScheme, .dark)
     }
 }
 

@@ -228,7 +228,7 @@ public struct LiquidGlassNextItemToast: View {
                 .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             }
             .buttonStyle(ToastPressableStyle(isPressed: $isPressed))
-            // 统一液态玻璃基座：macOS 26 原生 glassEffect（interactive 响应按压，真实采样背后内容），旧系统 fallback 材质
+            // 统一液态玻璃基座：保持原版纯透明交互式液态玻璃，不随全局浅色变白也不染灰底
             .liquidGlassEffect(
                 .interactive,
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -241,6 +241,7 @@ public struct LiquidGlassNextItemToast: View {
                         lineWidth: 1
                     )
             }
+            .environment(\.colorScheme, .dark)
             .shadow(
                 color: Color.black.opacity(isHovered ? 0.35 : 0.25),
                 radius: isHovered ? 20 : 14,
@@ -555,7 +556,7 @@ private struct NativeDarkLiquidGlass: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(.thickMaterial)
 
-            // 深色色调叠加 - 实现深色玻璃效果
+            // 深色色调叠加 - 固定深色液态玻璃质感，不随全局浅色变白
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color.black.opacity(0.35))
 
@@ -602,6 +603,7 @@ private struct NativeDarkLiquidGlass: View {
                     lineWidth: 1
                 )
         )
+        .environment(\.colorScheme, .dark)
         // 先合成成单层再做阴影，避免滚动时 material 重采样后逐层重投影
         .compositingGroup()
         .shadow(
@@ -620,19 +622,16 @@ private struct FallbackDarkLiquidGlass: View {
 
     var body: some View {
         ZStack {
-            // 基础材质层 - 使用 ultraThickMaterial 作为深色基底
+            // 基础材质层
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(.ultraThickMaterial)
                 .opacity(0.85)
 
-            // 深色色调层 - 模拟深色玻璃
+            // 色调层
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [
-                            Color(hex: "1A1A2E").opacity(0.6),
-                            Color(hex: "12121F").opacity(0.7)
-                        ],
+                        colors: [Color(hex: "1A1A2E").opacity(0.6), Color(hex: "12121F").opacity(0.7)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -681,6 +680,7 @@ private struct FallbackDarkLiquidGlass: View {
                     lineWidth: 1
                 )
         )
+        .environment(\.colorScheme, .dark)
         // 先合成成单层再做阴影，避免滚动时 material 重采样后逐层重投影
         .compositingGroup()
         .shadow(

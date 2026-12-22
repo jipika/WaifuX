@@ -945,12 +945,24 @@ struct ExploreDynamicAtmosphereBackground: View {
     let referenceImage: NSImage?
     /// 快速滚动时减轻效果，避免卡顿
     var lightweightBackdrop: Bool = false
+    /// 外部可显式传浅色模式；nil 时自动跟随环境 colorScheme
+    var isLightMode: Bool? = nil
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var resolvedLightMode: Bool {
+        isLightMode ?? (colorScheme == .light)
+    }
 
     // 预计算颜色值（避免 body 中重复创建 Color 结构体）
     private var primaryColor: Color { tint.primary }
     private var secondaryColor: Color { tint.secondary }
     private var tertiaryColor: Color { tint.tertiary }
-    private var baseTopColor: Color { tint.baseTop }
+    private var baseTopColor: Color {
+        resolvedLightMode ? Color(hex: "EAEFF6") : tint.baseTop
+    }
+    private var baseBottomColor: Color {
+        resolvedLightMode ? Color(hex: "DFE6F0") : tint.baseBottom
+    }
 
     var body: some View {
         ZStack {
@@ -960,27 +972,31 @@ struct ExploreDynamicAtmosphereBackground: View {
                 secondary: secondaryColor,
                 tertiary: tertiaryColor,
                 baseTop: baseTopColor,
-                baseBottom: tint.baseBottom
+                baseBottom: baseBottomColor
             )
 
             // 参考图片模糊背景（轻量模式时完全禁用）
             if !lightweightBackdrop, let referenceImage {
                 // 参考图已在控制器中压到最长边约 256pt，此处用适中 blur 即可铺满视觉，避免对大图做超大半径模糊
-                Image(nsImage: referenceImage)
-                    .resizable()
-                    .interpolation(.low)
-                    .aspectRatio(contentMode: .fill)
-                    .frame(minWidth: 160, minHeight: 160)
-                    .blur(radius: 32)
-                    .opacity(0.2)
-                    .saturation(1.05)
-                    .allowsHitTesting(false)
+                GeometryReader { geo in
+                    Image(nsImage: referenceImage)
+                        .resizable()
+                        .interpolation(.low)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .blur(radius: 36, opaque: true)
+                        .opacity(resolvedLightMode ? 0.34 : 0.24)
+                        .saturation(resolvedLightMode ? 1.32 : 1.15)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             }
 
             // 漫射光晕：分散到四个角落，避免只集中在中间
             RadialGradient(
                 colors: [
-                    primaryColor.opacity(lightweightBackdrop ? 0.10 : 0.14),
+                    primaryColor.opacity(lightweightBackdrop ? (resolvedLightMode ? 0.22 : 0.10) : (resolvedLightMode ? 0.28 : 0.14)),
                     Color.clear
                 ],
                 center: .topLeading,
@@ -991,7 +1007,7 @@ struct ExploreDynamicAtmosphereBackground: View {
 
             RadialGradient(
                 colors: [
-                    secondaryColor.opacity(lightweightBackdrop ? 0.08 : 0.12),
+                    secondaryColor.opacity(lightweightBackdrop ? (resolvedLightMode ? 0.18 : 0.08) : (resolvedLightMode ? 0.24 : 0.12)),
                     Color.clear
                 ],
                 center: .bottomTrailing,
@@ -1002,7 +1018,7 @@ struct ExploreDynamicAtmosphereBackground: View {
 
             RadialGradient(
                 colors: [
-                    tertiaryColor.opacity(lightweightBackdrop ? 0.06 : 0.10),
+                    tertiaryColor.opacity(lightweightBackdrop ? (resolvedLightMode ? 0.14 : 0.06) : (resolvedLightMode ? 0.18 : 0.10)),
                     Color.clear
                 ],
                 center: .bottomLeading,
@@ -1014,7 +1030,7 @@ struct ExploreDynamicAtmosphereBackground: View {
             // 极淡的中心提亮，平衡四角
             RadialGradient(
                 colors: [
-                    baseTopColor.opacity(0.04),
+                    baseTopColor.opacity(resolvedLightMode ? 0.08 : 0.04),
                     Color.clear
                 ],
                 center: .center,
@@ -1023,11 +1039,11 @@ struct ExploreDynamicAtmosphereBackground: View {
             )
             .allowsHitTesting(false)
 
-            // 底部极淡过渡（仅轻微压暗，避免底部过暗）
+            // 底部极淡过渡
             LinearGradient(
                 colors: [
                     Color.clear,
-                    tint.baseBottom.opacity(0.10)
+                    baseBottomColor.opacity(resolvedLightMode ? 0.12 : 0.10)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -1156,13 +1172,13 @@ struct KFMediaCoverImage: View {
         "\(url.absoluteString)|play:\(shouldAnimate)"
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var underlay: some View {
         LinearGradient(
-            colors: [
-                Color(hex: "1C2431"),
-                Color(hex: "233B5A"),
-                Color(hex: "14181F")
-            ],
+            colors: colorScheme == .dark
+                ? [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")]
+                : [Color(hex: "E4E8EF"), Color(hex: "D9E1EE"), Color(hex: "ECEFF4")],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )

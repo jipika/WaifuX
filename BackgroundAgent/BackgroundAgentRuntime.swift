@@ -168,6 +168,7 @@ final class BackgroundAgentRuntime {
             CloudSyncConfiguration.shared.reloadFromPreferences()
             CloudSyncService.shared.restoreSavedState()
             ArcBackgroundSettings.shared.reloadFromPreferences()
+            reconcileHelperThemeReadOnly()
             LiquidGlassClockSettings.shared.reloadFromPreferences()
             GlobalShortcutSettingsStore.shared.reloadFromPreferences()
             WallpaperLibraryService.shared.restoreSavedData()
@@ -1504,14 +1505,39 @@ final class BackgroundAgentRuntime {
         )
     }
 
+    private func reconcileHelperThemeReadOnly() {
+        let defaults = WaifuXPreferences.shared
+        let hasCanonical = defaults.string(forKey: ThemeManager.preferencesKey).flatMap(ThemeMode.init(rawValue:)) != nil
+        let hasLegacy = defaults.string(forKey: ThemeManager.legacyPreferencesKey).flatMap(ThemeMode.init(rawValue:)) != nil
+        if !hasCanonical && !hasLegacy,
+           let rawArc = defaults.string(forKey: "arc_theme_mode"),
+           let arcMode = ArcThemeMode(rawValue: rawArc) {
+            let target: ThemeMode = arcMode == .light ? .light : (arcMode == .dark ? .dark : .system)
+            ThemeManager.shared.restoreModeWithoutPersisting(target)
+            ArcBackgroundSettings.shared.applyExternalThemeMode(arcMode, persist: false)
+        } else {
+            let target: ArcThemeMode = ThemeManager.shared.themeMode == .light ? .light : (ThemeManager.shared.themeMode == .dark ? .dark : .system)
+            ArcBackgroundSettings.shared.applyExternalThemeMode(target, persist: false)
+        }
+    }
+
     private func refreshSettings(key: String? = nil) async {
         guard !stopping, !upgrading else { return }
         if key == nil || key?.hasPrefix("proxy_") == true {
             await applyNetworkPreferences()
             guard !Task.isCancelled, !stopping, !upgrading else { return }
         }
-        if key == nil || key == ThemeManager.preferencesKey || key == ThemeManager.legacyPreferencesKey {
-            ThemeManager.shared.restoreSavedSettings()
+        if key == nil || key == ThemeManager.preferencesKey || key == ThemeManager.legacyPreferencesKey || key == "arc_theme_mode" {
+            if key == "arc_theme_mode",
+               let rawArc = WaifuXPreferences.shared.string(forKey: "arc_theme_mode"),
+               let arcMode = ArcThemeMode(rawValue: rawArc) {
+                let target: ThemeMode = arcMode == .light ? .light : (arcMode == .dark ? .dark : .system)
+                ThemeManager.shared.restoreModeWithoutPersisting(target)
+                ArcBackgroundSettings.shared.applyExternalThemeMode(arcMode, persist: false)
+            } else {
+                ThemeManager.shared.restoreSavedSettings()
+                reconcileHelperThemeReadOnly()
+            }
         }
         if key == nil || key?.hasPrefix("auto_pause") == true || key?.hasPrefix("pause_") == true || key?.contains("battery") == true || key?.contains("coverage") == true || key == "playback_policy_display_sleep" {
             DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()

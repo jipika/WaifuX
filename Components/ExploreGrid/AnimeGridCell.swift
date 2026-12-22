@@ -86,7 +86,9 @@ final class AnimeGridCell: ExploreGridItem {
     private var standaloneClickRecognizer: NSClickGestureRecognizer?
 
     override var cardTransitionItemID: String? { currentAnime?.id }
-    override var hoverScaleFactor: CGFloat { 1.02 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
 
     /// The SwiftUI explore grid keeps its lazy columns while using the same native cover and
     /// presentation-layer geometry as collection cells. Collection-view users leave this nil.
@@ -135,6 +137,18 @@ final class AnimeGridCell: ExploreGridItem {
         ratingBadgeView.addSubview(ratingLabel)
     }
 
+    override func applyTheme(isLightMode: Bool) {
+        setNormalBorder(
+            width: 0.5,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.09) : NSColor.white.withAlphaComponent(0.06)
+        )
+        // 底部文字栏保持原版深色半透明底 + 白字，只按浅/深背景微调外边框
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.46).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        episodeIconLabel.textColor = NSColor.white.withAlphaComponent(0.5)
+        episodeLabel.textColor = NSColor.white.withAlphaComponent(0.6)
+    }
+
     override func prepareForReuse() {
         standaloneTransitionRegistry?.unregister(self)
         standaloneTransitionRegistry = nil
@@ -154,6 +168,7 @@ final class AnimeGridCell: ExploreGridItem {
         currentAnime = anime
 
         titleLabel.stringValue = anime.title
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         if let episode = anime.latestEpisode?.trimmingCharacters(in: .whitespacesAndNewlines),
            !episode.isEmpty {
@@ -199,12 +214,19 @@ final class AnimeGridCell: ExploreGridItem {
         contentView.frame = bounds
 
         let imageHeight = max(0, bounds.height - Layout.bottomBarHeight)
-        coverImageView.frame = CGRect(x: 0, y: Layout.bottomBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.cornerRadius = Layout.imageCornerRadius
+        let maskedCorners: CACornerMask
         if #available(macOS 10.13, *) {
-            coverImageView.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        } else {
+            maskedCorners = []
         }
-        coverImageView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        layoutCoverFrame(
+            CGRect(x: 0, y: Layout.bottomBarHeight, width: bounds.width, height: imageHeight),
+            cornerRadius: Layout.imageCornerRadius,
+            maskedCorners: maskedCorners
+        )
+        coverClipView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        coverImageView.layer?.backgroundColor = nil
 
         bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.bottomBarHeight)
         let standalone = standaloneSelection != nil

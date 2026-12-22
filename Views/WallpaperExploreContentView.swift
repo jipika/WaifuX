@@ -500,6 +500,9 @@ struct WallpaperExploreContentView: View {
         .onChange(of: viewModel.favoriteIDSet) { _, _ in
             gridReloadToken &+= 1
         }
+        .onChange(of: arcSettings.isLightMode) { _, _ in
+            gridReloadToken &+= 1
+        }
         .onChange(of: lastVisibleIDs) { _, _ in
             gridReloadToken &+= 1
         }
@@ -2598,7 +2601,7 @@ private struct ActiveFilterChip: View {
                         Text(subtitle).font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(ArcBackgroundSettings.shared.secondaryText.opacity(0.56))
                     }
                 }
-                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(isHovered ? 0.95 : 0.72))
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(ArcBackgroundSettings.shared.primaryText.opacity(isHovered ? 0.95 : 0.65))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

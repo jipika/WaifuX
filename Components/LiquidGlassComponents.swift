@@ -147,6 +147,7 @@ struct AuthorDownloadIconButton: View {
     let isDisabled: Bool
     let action: () -> Void
 
+    @Environment(\.themeColors) private var colors
     @State private var isHovered = false
     @State private var showTooltip = false
     @State private var tooltipTask: Task<Void, Never>?
@@ -158,7 +159,7 @@ struct AuthorDownloadIconButton: View {
                 .foregroundStyle(
                     isDisabled
                         ? Color.accentColor
-                        : (isHovered ? LiquidGlassColors.textPrimary : LiquidGlassColors.textSecondary)
+                        : (isHovered ? colors.textPrimary : colors.textSecondary)
                 )
                 .frame(width: 32, height: 28)
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -166,8 +167,8 @@ struct AuthorDownloadIconButton: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(
                             isHovered
-                                ? Color.white.opacity(0.12)
-                                : LiquidGlassColors.glassTint.opacity(0.72)
+                                ? colors.controlFillHover
+                                : colors.controlFill
                         )
                 )
                 .overlay(
@@ -176,8 +177,8 @@ struct AuthorDownloadIconButton: View {
                             isDisabled
                                 ? Color.accentColor.opacity(0.55)
                                 : (isHovered
-                                    ? LiquidGlassColors.borderSubtle.opacity(1.35)
-                                    : LiquidGlassColors.borderSubtle),
+                                    ? colors.borderDefault
+                                    : colors.borderSubtle),
                             lineWidth: 1
                         )
                 )

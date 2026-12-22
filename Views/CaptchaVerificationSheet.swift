@@ -10,14 +10,15 @@ struct CaptchaVerificationSheet: View {
     let onCancel: () -> Void
     let onVerified: () -> Void
     
+    @Environment(\.themeColors) private var colors
     @State private var isCancelHovered = false
     @State private var isVerifyHovered = false
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                // 深色专业背景
-                Color(hex: "0D0D10")
+                // 双色背景
+                colors.background
                     .ignoresSafeArea()
                 
                 // 顶部渐变光效
@@ -83,11 +84,11 @@ struct CaptchaVerificationSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(t("captcha.verification"))")
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colors.textPrimary)
                     
                     Text(ruleName)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                 }
             }
 
@@ -99,15 +100,15 @@ struct CaptchaVerificationSheet: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isCancelHovered ? .white : .white.opacity(0.7))
+                    .foregroundStyle(isCancelHovered ? colors.textPrimary : colors.textSecondary)
                     .frame(width: 36, height: 36)
                     .background(
                         Circle()
-                            .fill(isCancelHovered ? Color.white.opacity(0.15) : Color.white.opacity(0.08))
+                            .fill(isCancelHovered ? colors.controlFillHover : colors.controlFill)
                     )
                     .overlay(
                         Circle()
-                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                            .stroke(colors.borderDefault, lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)
@@ -132,7 +133,7 @@ struct CaptchaVerificationSheet: View {
             
             Text(t("captcha.completeInstructions"))
                 .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(colors.textSecondary)
             
             Spacer()
         }
@@ -158,11 +159,11 @@ struct CaptchaVerificationSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "globe")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(colors.textTertiary)
                     
                     Text(startURL.host ?? t("captcha.verificationPage"))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                 }
                 
                 Spacer()
@@ -188,62 +189,51 @@ struct CaptchaVerificationSheet: View {
             .padding(.vertical, 10)
             .background(
                 Rectangle()
-                    .fill(Color(hex: "1A1A20"))
+                    .fill(colors.surface)
             )
             
             Divider()
-                .background(Color.white.opacity(0.08))
+                .background(colors.divider)
             
             // WebView
             CaptchaVerificationWebView(url: startURL, customUserAgent: customUserAgent)
                 .frame(minHeight: 500)
             
             Divider()
-                .background(Color.white.opacity(0.08))
+                .background(colors.divider)
             
             // 底部工具栏
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(colors.textTertiary)
                     
                     Text("HTTPS")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(colors.textSecondary)
                 }
                 
                 Spacer()
                 
                 Text(t("captcha.privacyProtected"))
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.35))
+                    .foregroundStyle(colors.textQuaternary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(Color(hex: "1A1A20"))
+            .background(colors.surface)
         }
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(hex: "121216"))
+                .fill(colors.secondaryBackground)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.12),
-                            Color.white.opacity(0.05),
-                            Color.white.opacity(0.02)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.5
-                )
+                .stroke(colors.borderDefault, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: Color.black.opacity(0.4), radius: 24, y: 12)
+        .shadow(color: colors.shadowColor, radius: 24, y: 12)
         .padding(.horizontal, 24)
     }
     
@@ -256,15 +246,15 @@ struct CaptchaVerificationSheet: View {
             } label: {
                 Text(t("cancel"))
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(colors.textSecondary)
                     .frame(width: 120, height: 42)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.white.opacity(0.08))
+                            .fill(colors.controlFill)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                            .stroke(colors.borderDefault, lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)
@@ -278,7 +268,7 @@ struct CaptchaVerificationSheet: View {
                 Text(t("captcha.needHelp"))
                     .font(.system(size: 12))
             }
-            .foregroundStyle(.white.opacity(0.4))
+            .foregroundStyle(colors.textTertiary)
 
             Spacer()
 

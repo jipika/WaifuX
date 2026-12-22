@@ -25,6 +25,7 @@ struct MacSettingsForm<Content: View>: View {
 struct MacSettingsSection<Content: View>: View {
     let header: String?
     let content: Content
+    @Environment(\.themeColors) private var colors
 
     init(
         header: String? = nil,
@@ -39,7 +40,7 @@ struct MacSettingsSection<Content: View>: View {
             if let header = header {
                 Text(header)
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.5))
+                    .foregroundStyle(colors.textSecondary)
                     .padding(.bottom, 10)
                     .padding(.leading, 2)
             }
@@ -49,11 +50,11 @@ struct MacSettingsSection<Content: View>: View {
             }
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.05))
+                    .fill(colors.cardBackground)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                    .stroke(colors.borderSubtle, lineWidth: 0.5)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
@@ -66,6 +67,7 @@ struct MacSettingsRow<Trailing: View>: View {
     let subtitle: String?
     let trailing: Trailing
     let showDivider: Bool
+    @Environment(\.themeColors) private var colors
 
     init(
         title: String,
@@ -85,7 +87,7 @@ struct MacSettingsRow<Trailing: View>: View {
 
             if showDivider {
                 Divider()
-                    .background(Color.white.opacity(0.06))
+                    .background(colors.divider)
                     .padding(.leading, 16)
             }
         }
@@ -97,19 +99,19 @@ struct MacSettingsRow<Trailing: View>: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
                     .lineLimit(1)
 
                 if let subtitle = subtitle {
                     Text(subtitle)
                         .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.4))
+                        .foregroundStyle(colors.textTertiary)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
             trailing
                 .frame(alignment: .trailing)
@@ -131,6 +133,8 @@ struct MacToggle: View {
 
 /// 干净简洁的开关样式
 struct CleanToggleStyle: ToggleStyle {
+    @Environment(\.themeColors) private var colors
+
     func makeBody(configuration: Configuration) -> some View {
         Button {
             configuration.isOn.toggle()
@@ -140,14 +144,14 @@ struct CleanToggleStyle: ToggleStyle {
                 Capsule()
                     .fill(configuration.isOn
                           ? Color(hex: "30D158")
-                          : Color.white.opacity(0.2))
+                          : colors.toggleOffTrack)
                     .frame(width: 44, height: 24)
 
                 // 滑块
                 Circle()
                     .fill(Color.white)
                     .frame(width: 20, height: 20)
-                    .shadow(color: .black.opacity(0.15), radius: 1, y: 0.5)
+                    .shadow(color: .black.opacity(0.16), radius: 1.5, y: 0.5)
                     .offset(x: configuration.isOn ? 10 : -10)
                     .animation(.spring(response: 0.25, dampingFraction: 0.85), value: configuration.isOn)
             }
@@ -161,18 +165,19 @@ struct CleanToggleStyle: ToggleStyle {
 struct MacInfoRow: View {
     let title: String
     let value: String
+    @Environment(\.themeColors) private var colors
 
     var body: some View {
         HStack {
             Text(title)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
             Text(value)
                 .font(.system(size: 13, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.45))
+                .foregroundStyle(colors.textTertiary)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -183,6 +188,7 @@ struct MacInfoRow: View {
 struct MacLinkRow: View {
     let title: String
     let action: (() -> Void)?
+    @Environment(\.themeColors) private var colors
 
     init(title: String, action: (() -> Void)? = nil) {
         self.title = title
@@ -196,13 +202,13 @@ struct MacLinkRow: View {
             HStack {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                 Spacer()
 
                 Image(systemName: "arrow.up.right")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.3))
+                    .foregroundStyle(colors.textQuaternary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -217,6 +223,7 @@ struct MacRewardRow: View {
     let title: String
     let imageName: String
 
+    @Environment(\.themeColors) private var colors
     @State private var isShowingCode = false
     @State private var isPinned = false
 
@@ -228,13 +235,13 @@ struct MacRewardRow: View {
             HStack {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                 Spacer()
 
                 Image(systemName: "qrcode")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.45))
+                    .foregroundStyle(colors.textTertiary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -267,6 +274,7 @@ struct SettingsSection<Content: View>: View {
     let subtitle: String?
     let accentColor: Color
     let content: Content
+    @Environment(\.themeColors) private var colors
 
     init(
         title: String,
@@ -290,13 +298,13 @@ struct SettingsSection<Content: View>: View {
 
                     Text(title)
                         .font(.system(size: 18, weight: .bold, design: .rounded))
-                        .foregroundStyle(LiquidGlassColors.textPrimary)
+                        .foregroundStyle(colors.textPrimary)
                 }
 
                 if let subtitle {
                     Text(subtitle)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(LiquidGlassColors.textSecondary)
+                        .foregroundStyle(colors.textSecondary)
                 }
             }
 
@@ -337,6 +345,7 @@ struct SettingsSurfaceCard<Content: View>: View {
 
 struct SettingsPage<Content: View>: View {
     let content: Content
+    @Environment(\.themeColors) private var colors
 
     init(@ViewBuilder content: () -> Content) {
         self.content = content()
@@ -351,7 +360,7 @@ struct SettingsPage<Content: View>: View {
             .padding(.vertical, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(LiquidGlassColors.deepBackground)
+        .background(colors.background)
     }
 }
 
@@ -366,6 +375,7 @@ struct SettingsStatusBadge: View {
     let title: String
     let systemImage: String
     let color: Color
+    @Environment(\.themeColors) private var colors
 
     var body: some View {
         HStack(spacing: 6) {
@@ -375,7 +385,7 @@ struct SettingsStatusBadge: View {
 
             Text(title)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(LiquidGlassColors.textPrimary)
+                .foregroundStyle(colors.textPrimary)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

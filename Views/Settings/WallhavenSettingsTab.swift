@@ -3,6 +3,7 @@ import SwiftUI
 /// Wallhaven 设置标签：API Key 绑定和默认浏览筛选。
 struct WallhavenSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.themeColors) private var colors
 
     private var apiKeyBinding: Binding<String> {
         Binding(get: { viewModel.apiKey }, set: { viewModel.apiKey = $0 })
@@ -14,7 +15,7 @@ struct WallhavenSettingsTab: View {
                 HStack(spacing: 12) {
                     Text(t("apiKey"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                     Spacer()
 
@@ -26,18 +27,18 @@ struct WallhavenSettingsTab: View {
                         .padding(.vertical, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.white.opacity(0.07))
+                                .fill(colors.inputBackground)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                                        .stroke(colors.borderSubtle, lineWidth: 0.5)
                                 )
                         )
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(colors.textPrimary.opacity(0.9))
 
                     Link(destination: URL(string: "https://wallhaven.cc/settings/account")!) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Color(hex: "0A84FF").opacity(0.7))
+                            .foregroundStyle(Color(hex: "0A84FF").opacity(0.85))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -45,7 +46,7 @@ struct WallhavenSettingsTab: View {
 
                 Text(t("apiKeyDescription"))
                     .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.4))
+                    .foregroundStyle(colors.textTertiary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)

@@ -122,6 +122,7 @@ private struct SidebarItem: View {
     let isSelected: Bool
     let action: () -> Void
 
+    @Environment(\.themeColors) private var colors
     @State private var isHovered = false
 
     var body: some View {
@@ -136,17 +137,17 @@ private struct SidebarItem: View {
 
                 Spacer()
             }
-            .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.5))
+            .foregroundStyle(isSelected ? colors.textPrimary : colors.textSecondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.white.opacity(0.1) : (isHovered ? Color.white.opacity(0.05) : Color.clear))
+                    .fill(isSelected ? colors.controlFillHover : (isHovered ? colors.controlFill : Color.clear))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(isSelected ? Color.white.opacity(0.12) : Color.clear, lineWidth: 0.5)
+                    .stroke(isSelected ? colors.borderDefault : Color.clear, lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)
@@ -163,6 +164,7 @@ private struct SidebarItem: View {
 struct SettingsView: View {
     @ObservedObject var viewModel: SettingsViewModel
     @ObservedObject private var localization = LocalizationService.shared
+    @Environment(\.themeColors) private var colors
     @State private var selectedTab: SettingsTab = .general
 
     private let sidebarWidth: CGFloat = 180
@@ -173,7 +175,7 @@ struct SettingsView: View {
             sidebar
 
             Divider()
-                .background(Color.white.opacity(0.08))
+                .background(colors.divider)
 
             // === 右侧内容区 ===
             VStack(spacing: 0) {
@@ -181,7 +183,7 @@ struct SettingsView: View {
                 HStack {
                     Text(selectedTab.title)
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(colors.textPrimary.opacity(0.94))
 
                     WindowDragHandle()
                         .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
@@ -191,7 +193,7 @@ struct SettingsView: View {
                 .padding(.vertical, 16)
 
                 Divider()
-                    .background(Color.white.opacity(0.06))
+                    .background(colors.divider)
 
                 // 内容区域
                 Group {
@@ -227,7 +229,7 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color(hex: "1C1C1E"))
+        .background(colors.settingsBackground)
         .id(localization.currentLanguage)
         .environment(\.locale, Locale(identifier: localization.currentLanguage.rawValue))
         .onAppear {
@@ -307,7 +309,7 @@ struct SettingsView: View {
                     Text(t("guide.settings.replay"))
                         .font(.system(size: 12, weight: .medium))
                 }
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(colors.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -322,7 +324,7 @@ struct SettingsView: View {
         .frame(width: sidebarWidth)
         .background(
             ZStack {
-                Color(hex: "1A1A1A").opacity(0.85)
+                colors.sidebarBackground
 
                 VisualEffectView(material: .sidebar)
                     .allowsHitTesting(false)
@@ -414,6 +416,7 @@ private struct ModulesSettingsTab: View {
 private struct GeneralSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
     @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
+    @Environment(\.themeColors) private var colors
     @AppStorage(CardMorphPreferences.enabledKey) private var detailLiquidAnimationEnabled = CardMorphPreferences.defaultEnabled
     @State private var showClearLockScreenAlert = false
     @State private var importProfileURL = ""
@@ -431,7 +434,7 @@ private struct GeneralSettingsTab: View {
         switch viewModel.lockScreenSelectionStatus {
         case .selected: return Color(hex: "30D158")
         case .notSelected: return Color(hex: "FF9F0A")
-        case .unknown: return Color.white.opacity(0.35)
+        case .unknown: return colors.textQuaternary
         }
     }
 
@@ -465,7 +468,7 @@ private struct GeneralSettingsTab: View {
                     HStack(spacing: 12) {
                         Text(t("displayLanguage"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.9))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                         Spacer()
 
@@ -478,20 +481,20 @@ private struct GeneralSettingsTab: View {
                         } label: {
                             Text(LocalizationService.shared.currentLanguage.displayName)
                                 .font(.system(size: 13, weight: .regular))
-                                .foregroundStyle(Color.white.opacity(0.6))
+                                .foregroundStyle(colors.textSecondary)
                         }
                         .menuStyle(.borderlessButton)
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
 
-                    Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                    Divider().background(colors.divider).padding(.leading, 16)
 
                     // 语言描述
                     HStack {
                         Text(t("displayLanguageDesc"))
                             .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.4))
+                            .foregroundStyle(colors.textTertiary)
                         Spacer()
                     }
                     .padding(.horizontal, 16)
@@ -501,6 +504,50 @@ private struct GeneralSettingsTab: View {
 
             // 外观设置组
             MacSettingsSection(header: t("appearance")) {
+                MacSettingsRow(
+                    title: t("appearanceMode"),
+                    subtitle: t("appearanceModeDesc"),
+                    showDivider: true
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach([ThemeMode.light, ThemeMode.dark, ThemeMode.system]) { mode in
+                            let selected = viewModel.themeMode == mode
+                            Button {
+                                viewModel.themeMode = mode
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: mode == .light ? "sun.max.fill" : (mode == .dark ? "moon.fill" : "circle.lefthalf.filled"))
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(t(mode == .light ? "appearanceMode.light" : (mode == .dark ? "appearanceMode.dark" : "appearanceMode.system")))
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .foregroundStyle(selected ? colors.textPrimary : colors.textSecondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(selected ? (colors.isDarkMode ? Color.white.opacity(0.14) : Color.white) : Color.clear)
+                                        .shadow(color: selected ? colors.shadowColor.opacity(0.7) : .clear, radius: 3, y: 1)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(colors.controlFill)
+                    )
+                    .animation(.easeOut(duration: 0.16), value: viewModel.themeMode)
+                    .layoutPriority(1)
+                }
+
                 MacSettingsRow(
                     title: t("grainTextureEffect"),
                     subtitle: t("grainTextureEffectDesc"),
@@ -513,7 +560,7 @@ private struct GeneralSettingsTab: View {
                     HStack(spacing: 12) {
                         Text(t("grainIntensity"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.9))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                         Spacer()
 
@@ -527,7 +574,7 @@ private struct GeneralSettingsTab: View {
 
                         Text("\(Int(viewModel.grainIntensity * 100))%")
                             .font(.system(size: 12, weight: .regular, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.6))
+                            .foregroundStyle(colors.textSecondary)
                             .frame(width: 36, alignment: .trailing)
                     }
                     .padding(.horizontal, 16)
@@ -831,18 +878,18 @@ private struct GeneralSettingsTab: View {
                             .padding(.vertical, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(0.07))
+                                    .fill(colors.inputBackground)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                                            .stroke(colors.borderSubtle, lineWidth: 0.5)
                                     )
                             )
-                            .foregroundStyle(Color.white.opacity(0.85))
+                            .foregroundStyle(colors.textPrimary.opacity(0.88))
                     }
 
                     MacSettingsRow(
                         title: t("proxyPort"),
-                        showDivider: false
+                        showDivider: true
                     ) {
                         TextField(t("proxyPortPlaceholder"), text: $viewModel.proxyPort)
                             .font(.system(size: 12, weight: .regular))
@@ -852,13 +899,13 @@ private struct GeneralSettingsTab: View {
                             .padding(.vertical, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(0.07))
+                                    .fill(colors.inputBackground)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                                            .stroke(colors.borderSubtle, lineWidth: 0.5)
                                     )
                             )
-                            .foregroundStyle(Color.white.opacity(0.85))
+                            .foregroundStyle(colors.textPrimary.opacity(0.88))
                     }
                 }
             }
@@ -924,6 +971,7 @@ private struct GeneralSettingsTab: View {
 // MARK: - 下载设置标签
 private struct DownloadSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.themeColors) private var colors
     @State private var showMigrationSheet = false
     @State private var isRepairing = false
     @State private var showRepairAlert = false
@@ -953,16 +1001,16 @@ private struct DownloadSettingsTab: View {
                     } label: {
                         Text(t("change"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(colors.textPrimary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(0.12))
+                                    .fill(colors.controlFillHover)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                                    .stroke(colors.borderStrong, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
@@ -987,7 +1035,7 @@ private struct DownloadSettingsTab: View {
                             Text(isRepairing ? t("repairing") : t("repair"))
                         }
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(colors.isDarkMode ? Color.white : Color(hex: "C2410C"))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
                         .background(
@@ -1039,13 +1087,13 @@ private struct DownloadSettingsTab: View {
                 HStack(spacing: 12) {
                     Text(t("clearCache"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                     Spacer()
 
                     Text(viewModel.cacheSize)
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.4))
+                        .foregroundStyle(colors.textTertiary)
 
                     Button(t("clear")) {
                         showClearCacheAlert = true
@@ -1133,6 +1181,7 @@ private struct DownloadSettingsTab: View {
 // MARK: - 调度器设置标签
 private struct SchedulerSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.themeColors) private var colors
 
     private var screens: [NSScreen] {
         // 勿直接用 NSScreen.screens：系统枚举顺序会在睡眠/唤醒后打乱，
@@ -1152,10 +1201,10 @@ private struct SchedulerSettingsTab: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(t("syncAllDisplaysWallpaper"))
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.9))
+                                .foregroundStyle(colors.textPrimary.opacity(0.92))
                             Text(t("syncAllDisplaysWallpaperDesc"))
                                 .font(.system(size: 11))
-                                .foregroundStyle(Color.white.opacity(0.48))
+                                .foregroundStyle(colors.textTertiary)
                         }
 
                         Spacer()
@@ -1176,7 +1225,7 @@ private struct SchedulerSettingsTab: View {
                         HStack(spacing: 12) {
                             Text(t("autoSwitchEnabled"))
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.9))
+                                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                             Spacer()
 
@@ -1209,7 +1258,7 @@ private struct SchedulerSettingsTab: View {
                             HStack(spacing: 12) {
                                 Text("\(t("display")) \(index + 1) · \(screen.localizedName)")
                                     .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(Color.white.opacity(0.9))
+                                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                                 Spacer()
 
@@ -1247,7 +1296,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("replaceInterval"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1267,7 +1316,7 @@ private struct SchedulerSettingsTab: View {
             } label: {
                 Text(intervalLabel(for: config.intervalMinutes))
                     .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.6))
+                    .foregroundStyle(colors.textSecondary)
             }
             .menuStyle(.borderlessButton)
         }
@@ -1281,7 +1330,7 @@ private struct SchedulerSettingsTab: View {
                 HStack(spacing: 12) {
                     Text(t("webSceneSwitchInterval"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                     Spacer()
 
@@ -1289,11 +1338,11 @@ private struct SchedulerSettingsTab: View {
                     if seconds == 0 {
                         Text(t("intervalOnEnd"))
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.6))
+                            .foregroundStyle(colors.textSecondary)
                     } else {
                         Text(seconds >= 60 ? "\(seconds / 60) \(t("minutes"))" : "\(seconds) \(t("seconds"))")
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.6))
+                            .foregroundStyle(colors.textSecondary)
                     }
                 }
 
@@ -1323,7 +1372,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("replaceOrder"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1347,7 +1396,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("contentTypes"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1358,7 +1407,7 @@ private struct SchedulerSettingsTab: View {
                 )) {
                     Text(t("wallpapers"))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.84))
                 }
                 .toggleStyle(.checkbox)
 
@@ -1368,7 +1417,7 @@ private struct SchedulerSettingsTab: View {
                 )) {
                     Text(t("media"))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.84))
                 }
                 .toggleStyle(.checkbox)
             }
@@ -1394,7 +1443,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("replaceInterval"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1414,7 +1463,7 @@ private struct SchedulerSettingsTab: View {
             } label: {
                 Text(intervalLabel(for: config.intervalMinutes))
                     .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.6))
+                    .foregroundStyle(colors.textSecondary)
             }
             .menuStyle(.borderlessButton)
         }
@@ -1429,7 +1478,7 @@ private struct SchedulerSettingsTab: View {
                 HStack(spacing: 12) {
                     Text(t("webSceneSwitchInterval"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.9))
+                        .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                     Spacer()
 
@@ -1437,11 +1486,11 @@ private struct SchedulerSettingsTab: View {
                     if seconds == 0 {
                         Text(t("intervalOnEnd"))
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.6))
+                            .foregroundStyle(colors.textSecondary)
                     } else {
                         Text(seconds >= 60 ? "\(seconds / 60) \(t("minutes"))" : "\(seconds) \(t("seconds"))")
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.6))
+                            .foregroundStyle(colors.textSecondary)
                     }
                 }
 
@@ -1472,7 +1521,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("replaceOrder"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1497,7 +1546,7 @@ private struct SchedulerSettingsTab: View {
         HStack(spacing: 12) {
             Text(t("contentTypes"))
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.9))
+                .foregroundStyle(colors.textPrimary.opacity(0.92))
 
             Spacer()
 
@@ -1510,7 +1559,7 @@ private struct SchedulerSettingsTab: View {
                 )) {
                     Text(t("wallpapers"))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.84))
                 }
                 .toggleStyle(.checkbox)
 
@@ -1522,7 +1571,7 @@ private struct SchedulerSettingsTab: View {
                 )) {
                     Text(t("media"))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.84))
                 }
                 .toggleStyle(.checkbox)
             }
@@ -1546,6 +1595,7 @@ private struct SchedulerSettingsTab: View {
 
     // MARK: - 文件夹选择组件（支持多选）
     private struct FolderPickerRow: View {
+        @Environment(\.themeColors) private var colors
         let folderIDs: [String]?
         let includeWallpapers: Bool
         let includeMedia: Bool
@@ -1557,7 +1607,7 @@ private struct SchedulerSettingsTab: View {
             HStack(spacing: 12) {
                 Text(t("folders"))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                 Spacer()
 
@@ -1591,7 +1641,7 @@ private struct SchedulerSettingsTab: View {
                 } label: {
                     Text(folderIDsLabel)
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1681,6 +1731,7 @@ private struct SchedulerSettingsTab: View {
 
     // MARK: - Global folder picker (multi-select against the shared global policy)
     private struct GlobalFolderPickerRow: View {
+        @Environment(\.themeColors) private var colors
         let folderIDs: [String]?
         let includeWallpapers: Bool
         let includeMedia: Bool
@@ -1691,7 +1742,7 @@ private struct SchedulerSettingsTab: View {
             HStack(spacing: 12) {
                 Text(t("folders"))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                 Spacer()
 
@@ -1725,7 +1776,7 @@ private struct SchedulerSettingsTab: View {
                 } label: {
                     Text(folderIDsLabel)
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.6))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1807,7 +1858,7 @@ private struct SchedulerSettingsTab: View {
 
     private var dividerLine: some View {
         Divider()
-            .background(Color.white.opacity(0.06))
+            .background(colors.controlFill)
             .padding(.leading, 16)
     }
 
@@ -1837,6 +1888,7 @@ private struct SchedulerSettingsTab: View {
 // MARK: - 关于设置标签
 private struct AboutSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.themeColors) private var colors
     @State private var showResetAlert = false
     @State private var showExportLogConfirm = false
     @State private var showExportResultAlert = false
@@ -1865,7 +1917,7 @@ private struct AboutSettingsTab: View {
                         }
                     })
 
-                    Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                    Divider().background(colors.divider).padding(.leading, 16)
 
                     MacLinkRow(title: t("reportProblem"), action: {
                         if let url = URL(string: "https://github.com/jipika/WaifuX/issues") {
@@ -1873,7 +1925,7 @@ private struct AboutSettingsTab: View {
                         }
                     })
 
-                    Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                    Divider().background(colors.divider).padding(.leading, 16)
 
                     MacLinkRow(title: t("joinQQGroup"), action: {
                         if let url = URL(string: "https://qm.qq.com/q/NuLBHJQrKu") {
@@ -1881,7 +1933,7 @@ private struct AboutSettingsTab: View {
                         }
                     })
 
-                    Divider().background(Color.white.opacity(0.06)).padding(.leading, 16)
+                    Divider().background(colors.divider).padding(.leading, 16)
 
                     MacRewardRow(title: t("reward"), imageName: "RewardQRCode")
                 }
@@ -1898,7 +1950,7 @@ private struct AboutSettingsTab: View {
                     HStack(spacing: 12) {
                         Text(t("resetAllData"))
                             .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.9))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
 
                         Spacer()
 
@@ -1972,7 +2024,7 @@ private struct AboutSettingsTab: View {
         MacInfoRow(title: title, value: value)
         if !isLast {
             Divider()
-                .background(Color.white.opacity(0.06))
+                .background(colors.controlFill)
                 .padding(.leading, 16)
         }
     }
@@ -1994,11 +2046,11 @@ private struct AboutSettingsTab: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("WaifuX")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .foregroundStyle(colors.textPrimary.opacity(0.94))
 
                         Text("\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") · \(WallpaperEngineAvailability.currentArchitecture)")
                             .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.4))
+                            .foregroundStyle(colors.textTertiary)
                     }
 
                     Spacer()
@@ -2049,6 +2101,7 @@ private enum SteamLoginMethod {
 
 private struct WorkshopSettingsTab: View {
     @ObservedObject var viewModel: SettingsViewModel
+    @Environment(\.themeColors) private var colors
     @ObservedObject private var sourceManager = WorkshopSourceManager.shared
     @ObservedObject private var workshopService = WorkshopService.shared
     @ObservedObject private var steamService = SteamServiceManager.shared
@@ -2196,11 +2249,12 @@ private struct WorkshopSettingsTab: View {
                                 Text(t("workshop.perfModeBalanced")).tag("balanced")
                                 Text(t("workshop.perfModePower")).tag("power")
                             }
+                            .labelsHidden()
                             .pickerStyle(.segmented)
+                            .fixedSize()
                             // 整页任一 @Published 变更都会重建本 tab，segmented 高亮会跟着重放隐式动画（抖动）；
                             // 掐掉流入的事务动画，点击选中仍由 AppKit 原生高亮，不受影响
                             .transaction { $0.animation = nil }
-                            .frame(width: 180)
                         }
                         MacSettingsRow(title: t("workshop.webRenderScale"), subtitle: t("workshop.webRenderScaleDesc"), showDivider: false) {
                             HStack(spacing: 8) {
@@ -2372,7 +2426,7 @@ private struct WorkshopSettingsTab: View {
                     .controlSize(.small)
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.03))
+                .background(colors.controlFill.opacity(0.6))
                 .cornerRadius(8)
             } else if steamLoginMethod == .qr, !isVerifyingSteamLogin {
                 steamQRLoginView
@@ -2525,7 +2579,7 @@ private struct WorkshopSettingsTab: View {
                     }
                 }
                 .padding(12)
-                .background(Color.white.opacity(0.03))
+                .background(colors.controlFill.opacity(0.6))
                 .cornerRadius(8)
             }
 
@@ -2570,7 +2624,7 @@ private struct WorkshopSettingsTab: View {
                     .lineLimit(2)
             }
             .padding(12)
-            .background(Color.white.opacity(0.03))
+            .background(colors.controlFill.opacity(0.6))
             .cornerRadius(8)
         }
     }
@@ -2610,7 +2664,7 @@ private struct WorkshopSettingsTab: View {
             }
         }
         .padding(12)
-        .background(Color.white.opacity(0.03))
+        .background(colors.controlFill.opacity(0.6))
         .cornerRadius(8)
     }
 
@@ -2699,7 +2753,7 @@ private struct WorkshopSettingsTab: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .frame(width: 168, height: 168)
-                        .background(Color.white.opacity(0.06))
+                        .background(colors.controlFill)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
             }
@@ -2852,7 +2906,7 @@ private struct WorkshopSettingsTab: View {
                 .disabled(isCleaningUp)
             }
             .padding(12)
-            .background(Color.white.opacity(0.03))
+            .background(colors.controlFill.opacity(0.6))
             .cornerRadius(8)
         }
     }
@@ -2984,6 +3038,7 @@ private struct WorkshopSettingsTab: View {
 
 // MARK: - 目录迁移 Sheet
 private struct DirectoryMigrationSheet: View {
+    private let colors = ThemeColors(isDarkMode: true)
     @Binding var isPresented: Bool
     @State private var isMigrating = false
     @State private var progress: MigrationProgress = MigrationProgress(
@@ -3003,11 +3058,11 @@ private struct DirectoryMigrationSheet: View {
             VStack(spacing: 8) {
                 Text(t("migrateDownloadDirectory"))
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 Text(t("migrateDownloadDirectoryDesc"))
                     .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(colors.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 400)
             }
@@ -3026,6 +3081,8 @@ private struct DirectoryMigrationSheet: View {
         }
         .frame(width: 480, height: 320)
         .background(DarkLiquidGlassBackground(cornerRadius: 16, isHovered: false))
+        .environment(\.colorScheme, .dark)
+        .environment(\.themeColors, colors)
     }
 
     private var directorySelectionView: some View {
@@ -3033,22 +3090,22 @@ private struct DirectoryMigrationSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(t("currentPath"))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(colors.textSecondary)
 
                 Text(downloadPathManager.currentRootPathDisplay)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(colors.textPrimary.opacity(0.92))
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
+                            .fill(colors.inputBackground)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                            .stroke(colors.borderDefault, lineWidth: 1)
                     )
             }
             .padding(.horizontal, 24)
@@ -3057,10 +3114,10 @@ private struct DirectoryMigrationSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(colors.textSecondary)
                     Text(selectedDirectoryPath)
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -3073,12 +3130,12 @@ private struct DirectoryMigrationSheet: View {
                 } label: {
                     Text(t("cancel"))
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(colors.textPrimary.opacity(0.84))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
+                                .fill(colors.controlFill)
                         )
                 }
                 .buttonStyle(.plain)
@@ -3127,13 +3184,13 @@ private struct DirectoryMigrationSheet: View {
             // 阶段描述
             Text(progress.step.description)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.5))
+                .foregroundStyle(colors.textTertiary)
                 .lineLimit(1)
 
             // 当前文件名
             Text(progress.currentFileName.isEmpty ? t("preparing") : progress.currentFileName)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(colors.textPrimary.opacity(0.84))
                 .lineLimit(1)
                 .frame(maxWidth: 360)
 
@@ -3141,7 +3198,7 @@ private struct DirectoryMigrationSheet: View {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.1))
+                            .fill(colors.controlFillHover)
                             .frame(height: 8)
 
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -3160,13 +3217,13 @@ private struct DirectoryMigrationSheet: View {
                 HStack {
                     Text("\(progress.processedCount) / \(progress.totalCount)")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(colors.textTertiary)
 
                     Spacer()
 
                     Text("\(Int(progress.fractionCompleted * 100))%")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(colors.textSecondary)
                 }
             }
             .frame(maxWidth: 360)
@@ -3188,11 +3245,11 @@ private struct DirectoryMigrationSheet: View {
 
                 Text(t("migrationSuccess"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 Text("\(t("migratedFiles")): \(movedFiles)")
                     .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(colors.textSecondary)
 
             case .partial(let successCount, let failCount, let errors):
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -3201,7 +3258,7 @@ private struct DirectoryMigrationSheet: View {
 
                 Text(t("migrationPartial"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("\(t("success")): \(successCount)")
@@ -3218,7 +3275,7 @@ private struct DirectoryMigrationSheet: View {
                             ForEach(Array(errors.prefix(5).enumerated()), id: \.offset) { _, error in
                                 Text(error)
                                     .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.5))
+                                    .foregroundStyle(colors.textTertiary)
                                     .lineLimit(1)
                             }
                         }
@@ -3233,11 +3290,11 @@ private struct DirectoryMigrationSheet: View {
 
                 Text(t("migrationFailed"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
 
                 Text(error)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(colors.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
             }
@@ -3247,16 +3304,16 @@ private struct DirectoryMigrationSheet: View {
             } label: {
                 Text(t("done"))
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 8)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.white.opacity(0.12))
+                            .fill(colors.controlFillHover)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                            .stroke(colors.borderStrong, lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)

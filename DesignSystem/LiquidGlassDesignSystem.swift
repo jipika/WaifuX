@@ -349,6 +349,8 @@ public struct LiquidGlassAtmosphereBackground: View {
     
     /// 轻量模式（减少特效层数）
     var lightweight: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
 
     @MainActor
     public init(
@@ -376,9 +378,9 @@ public struct LiquidGlassAtmosphereBackground: View {
                 endPoint: .bottomTrailing
             )
 
-            // 主色调光晕（简化版）
+        // 主色调光晕（简化版）
             Circle()
-                .fill(primary.opacity(lightweight ? 0.18 : 0.22))
+                .fill(primary.opacity(lightweight ? 0.14 : 0.18))
                 .frame(width: lightweight ? 600 : 720, height: lightweight ? 600 : 720)
                 .blur(radius: lightweight ? 45 : 60)
                 .offset(x: -180, y: -220)
@@ -386,27 +388,25 @@ public struct LiquidGlassAtmosphereBackground: View {
             // 轻量模式下跳过次要光晕
             if !lightweight {
                 Circle()
-                    .fill(secondary.opacity(0.18))
+                    .fill(secondary.opacity(isDark ? 0.18 : 0.12))
                     .frame(width: 640, height: 640)
                     .blur(radius: 60)
                     .offset(x: 220, y: -120)
 
                 Circle()
-                    .fill(tertiary.opacity(0.12))
+                    .fill(tertiary.opacity(isDark ? 0.12 : 0.10))
                     .frame(width: 560, height: 560)
                     .blur(radius: 50)
                     .offset(x: 60, y: 220)
             }
 
-            // 顶部渐变遮罩（极轻微，避免整体过暗）
+            // 顶部渐变遮罩
             Rectangle()
                 .fill(
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.03),
-                            Color.clear,
-                            Color.black.opacity(0.06)
-                        ],
+                        colors: isDark
+                            ? [Color.white.opacity(0.03), Color.clear, Color.black.opacity(0.06)]
+                            : [Color.white.opacity(0.28), Color.clear, Color.black.opacity(0.03)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
@@ -761,6 +761,8 @@ struct FallbackGlassModifier: ViewModifier {
     let level: LiquidGlassLevel
     let tint: Color?
     var lightweight: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
 
     func body(content: Content) -> some View {
         content
@@ -795,11 +797,17 @@ struct FallbackGlassModifier: ViewModifier {
                         AnyShape(shape)
                             .fill(
                                 LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(level.highlightOpacity * 1.2),
-                                        Color.white.opacity(0.03),
-                                        Color.clear
-                                    ],
+                                    colors: isDark
+                                        ? [
+                                            Color.white.opacity(level.highlightOpacity * 1.2),
+                                            Color.white.opacity(0.03),
+                                            Color.clear
+                                        ]
+                                        : [
+                                            Color.white.opacity(0.55),
+                                            Color.white.opacity(0.16),
+                                            Color.clear
+                                        ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
@@ -812,15 +820,21 @@ struct FallbackGlassModifier: ViewModifier {
                 AnyShape(shape)
                     .stroke(
                         LinearGradient(
-                            colors: [
-                                Color.white.opacity(level.borderOpacity * 1.3),
-                                Color.white.opacity(level.borderOpacity * 0.5),
-                                tint?.opacity(level.borderOpacity * 0.5) ?? Color.clear
-                            ],
+                            colors: isDark
+                                ? [
+                                    Color.white.opacity(level.borderOpacity * 1.3),
+                                    Color.white.opacity(level.borderOpacity * 0.5),
+                                    tint?.opacity(level.borderOpacity * 0.5) ?? Color.clear
+                                ]
+                                : [
+                                    Color.black.opacity(0.10),
+                                    Color.black.opacity(0.06),
+                                    tint?.opacity(0.18) ?? Color.black.opacity(0.04)
+                                ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: lightweight ? 0.5 : 1
+                        lineWidth: lightweight ? 0.5 : (isDark ? 1 : 0.75)
                     )
             }
     }
@@ -937,51 +951,132 @@ public extension Color {
 // MARK: - 主题颜色
 struct ThemeColors {
     let isDarkMode: Bool
-    
+
+    init(isDarkMode: Bool) {
+        self.isDarkMode = isDarkMode
+    }
+
+    init(colorScheme: ColorScheme) {
+        self.isDarkMode = (colorScheme == .dark)
+    }
+
     // 背景色
     var background: Color {
-        isDarkMode ? Color(hex: "0D0D0D") : Color(hex: "F5F5F7")
+        isDarkMode ? Color(hex: "0D0D0D") : Color(hex: "F4F5F7")
     }
-    
+
+    var secondaryBackground: Color {
+        isDarkMode ? Color(hex: "141418") : Color(hex: "ECEEF2")
+    }
+
     var surface: Color {
         isDarkMode ? Color(hex: "1A1A1A") : Color(hex: "FFFFFF")
     }
-    
+
+    var settingsBackground: Color {
+        isDarkMode ? Color(hex: "1C1C1E") : Color(hex: "F4F5F7")
+    }
+
+    var sidebarBackground: Color {
+        isDarkMode ? Color(hex: "1A1A1A").opacity(0.85) : Color(hex: "ECEEF2").opacity(0.78)
+    }
+
+    var cardBackground: Color {
+        isDarkMode ? Color.white.opacity(0.05) : Color.white.opacity(0.88)
+    }
+
     var elevatedSurface: Color {
         isDarkMode ? Color(hex: "242424") : Color(hex: "FFFFFF")
     }
-    
+
+    // 控件与分割线
+    var controlFill: Color {
+        isDarkMode ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+    }
+
+    var controlFillHover: Color {
+        isDarkMode ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
+    }
+
+    var inputBackground: Color {
+        isDarkMode ? Color.white.opacity(0.07) : Color.black.opacity(0.04)
+    }
+
+    var divider: Color {
+        isDarkMode ? Color.white.opacity(0.07) : Color.black.opacity(0.08)
+    }
+
+    var borderSubtle: Color {
+        isDarkMode ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    var borderDefault: Color {
+        isDarkMode ? Color.white.opacity(0.14) : Color.black.opacity(0.12)
+    }
+
+    var borderStrong: Color {
+        isDarkMode ? Color.white.opacity(0.24) : Color.black.opacity(0.18)
+    }
+
+    var toggleOffTrack: Color {
+        isDarkMode ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
+    }
+
     // 玻璃效果颜色
     var glassBackground: Color {
-        isDarkMode ? Color.white.opacity(0.1) : Color.black.opacity(0.05)
+        isDarkMode ? Color.white.opacity(0.10) : Color.white.opacity(0.72)
     }
-    
+
+    var glassTint: Color {
+        isDarkMode ? Color.black.opacity(0.22) : Color.white.opacity(0.62)
+    }
+
     var glassBorder: Color {
-        isDarkMode ? Color.white.opacity(0.2) : Color.black.opacity(0.1)
+        isDarkMode ? Color.white.opacity(0.20) : Color.black.opacity(0.10)
     }
-    
+
+    var glassStrokeTop: Color {
+        isDarkMode ? Color.white.opacity(0.32) : Color.white.opacity(0.75)
+    }
+
+    var glassStrokeBottom: Color {
+        isDarkMode ? Color.white.opacity(0.08) : Color.black.opacity(0.10)
+    }
+
+    var shadowColor: Color {
+        isDarkMode ? Color.black.opacity(0.28) : Color.black.opacity(0.10)
+    }
+
+    var dimmedBackdrop: Color {
+        isDarkMode ? Color.black.opacity(0.42) : Color.black.opacity(0.22)
+    }
+
     // 文字颜色
     var textPrimary: Color {
-        isDarkMode ? .white : Color(hex: "1A1A1A")
+        isDarkMode ? .white : Color(hex: "16171A")
     }
-    
+
     var textSecondary: Color {
-        isDarkMode ? .white.opacity(0.7) : Color(hex: "666666")
+        isDarkMode ? .white.opacity(0.72) : Color(hex: "555861")
     }
-    
+
     var textTertiary: Color {
-        isDarkMode ? .white.opacity(0.5) : Color(hex: "999999")
+        isDarkMode ? .white.opacity(0.50) : Color(hex: "7A7E8A")
     }
-    
+
+    var textQuaternary: Color {
+        isDarkMode ? .white.opacity(0.34) : Color(hex: "9CA1AD")
+    }
+
     // 主色调
     var primary: Color {
         Color(hex: "FF3366")
     }
-    
+
     var secondary: Color {
         Color(hex: "8B5CF6")
     }
-    
+
     // 渐变背景
     var meshGradientColors: [Color] {
         isDarkMode ? [
@@ -1013,11 +1108,21 @@ extension EnvironmentValues {
 // MARK: - 视图修饰器
 struct ThemeModifier: ViewModifier {
     @ObservedObject var themeManager = ThemeManager.shared
-    
+
+    private var preferredScheme: ColorScheme? {
+        switch themeManager.themeMode {
+        case .system: return nil
+        case .dark: return .dark
+        case .light: return .light
+        }
+    }
+
     func body(content: Content) -> some View {
+        let isDark = themeManager.isDarkMode
         content
-            .environment(\.themeColors, ThemeColors(isDarkMode: themeManager.isDarkMode))
-            .preferredColorScheme(themeManager.isDarkMode ? .dark : .light)
+            .environment(\.themeColors, ThemeColors(isDarkMode: isDark))
+            .environment(\.arcIsLightMode, !isDark)
+            .preferredColorScheme(preferredScheme)
     }
 }
 

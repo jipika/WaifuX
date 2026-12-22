@@ -8,6 +8,7 @@ struct ImportProgressView: View {
     /// 可选：导入完成后的回调
     var onComplete: ((ImportResult) -> Void)?
 
+    @Environment(\.themeColors) private var colors
     @State private var showResult = false
     @State private var lastResult: ImportResult?
 
@@ -37,10 +38,10 @@ struct ImportProgressView: View {
         .frame(width: 380)
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(hex: "1C1C1E"))
+                .fill(colors.settingsBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                        .stroke(colors.borderDefault, lineWidth: 1)
                 )
         )
         .onChange(of: importService.isImporting) { _, isImporting in
@@ -78,13 +79,13 @@ struct ImportProgressView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(importService.isImporting ? t("import.in.progress") : t("import.completed"))
                     .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.96))
+                    .foregroundStyle(colors.textPrimary.opacity(0.96))
 
                 Text(importService.isImporting
                      ? String(format: t("import.processing.count"), importService.progress.completedFiles, importService.progress.totalFiles)
                      : t("import.result.summary"))
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(colors.textTertiary)
             }
 
             Spacer()
@@ -110,11 +111,11 @@ struct ImportProgressView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "doc.fill")
                         .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(colors.textTertiary)
 
                     Text(importService.progress.currentFileName)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(colors.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -128,7 +129,7 @@ struct ImportProgressView: View {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.white.opacity(0.1))
+                            .fill(colors.controlFillHover)
                             .frame(height: 8)
 
                         RoundedRectangle(cornerRadius: 4)
@@ -183,16 +184,16 @@ struct ImportProgressView: View {
                 } label: {
                     Text(t("cancel"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(colors.textSecondary)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.white.opacity(0.08))
+                                .fill(colors.controlFill)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                .stroke(colors.borderDefault, lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
@@ -218,14 +219,14 @@ struct ImportProgressView: View {
                     value: result.failedImports,
                     label: t("import.failed"),
                     icon: "xmark.circle.fill",
-                    color: result.failedImports > 0 ? failColor : .white.opacity(0.3)
+                    color: result.failedImports > 0 ? failColor : colors.textQuaternary
                 )
 
                 statBadge(
                     value: result.totalFiles,
                     label: t("import.total"),
                     icon: "doc.fill",
-                    color: .white.opacity(0.6)
+                    color: colors.textSecondary
                 )
             }
 
@@ -240,11 +241,11 @@ struct ImportProgressView: View {
                     .padding(.vertical, 10)
                     .background(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(accentColor.opacity(0.4))
+                            .fill(accentColor.opacity(colors.isDarkMode ? 0.45 : 0.85))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(accentColor.opacity(0.25), lineWidth: 1)
+                            .stroke(accentColor.opacity(0.35), lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)
@@ -263,7 +264,7 @@ struct ImportProgressView: View {
 
             Text(label)
                 .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(colors.textTertiary)
         }
         .frame(minWidth: 70)
     }

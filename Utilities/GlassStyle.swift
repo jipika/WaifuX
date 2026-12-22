@@ -622,32 +622,51 @@ private struct DetailGlassChromeModifier<S: Shape>: ViewModifier {
     let shadowYOffset: CGFloat
     let topBorderOpacity: Double
     let bottomBorderOpacity: Double
+    var adaptsToColorScheme: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { adaptsToColorScheme ? (colorScheme == .dark) : true }
 
-    func body(content: Content) -> some View {
+    @ViewBuilder
+    private func styled(_ content: Content) -> some View {
         content
             .liquidGlassSurface(level, tint: tint, in: shape)
             .overlay {
                 shape
                     .stroke(
                         LinearGradient(
-                            colors: [
-                                Color.white.opacity(topBorderOpacity),
-                                Color.white.opacity(bottomBorderOpacity)
-                            ],
+                            colors: isDark
+                                ? [
+                                    Color.white.opacity(topBorderOpacity),
+                                    Color.white.opacity(bottomBorderOpacity)
+                                ]
+                                : [
+                                    Color.black.opacity(0.11),
+                                    Color.black.opacity(0.06)
+                                ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1
+                        lineWidth: isDark ? 1 : 0.75
                     )
                     .allowsHitTesting(false)
             }
+    }
+
+    func body(content: Content) -> some View {
+        if adaptsToColorScheme {
+            styled(content)
+        } else {
+            styled(content)
+                .environment(\.colorScheme, .dark)
+        }
     }
 }
 
 extension View {
     func detailGlassCircleChrome(
         tint: Color? = nil,
-        level: LiquidGlassLevel = .max
+        level: LiquidGlassLevel = .max,
+        adaptsToColorScheme: Bool = false
     ) -> some View {
         modifier(
             DetailGlassChromeModifier(
@@ -658,14 +677,16 @@ extension View {
                 shadowRadius: 16,
                 shadowYOffset: 8,
                 topBorderOpacity: 0.34,
-                bottomBorderOpacity: 0.10
+                bottomBorderOpacity: 0.10,
+                adaptsToColorScheme: adaptsToColorScheme
             )
         )
     }
 
     func detailGlassCapsuleChrome(
         tint: Color? = nil,
-        level: LiquidGlassLevel = .max
+        level: LiquidGlassLevel = .max,
+        adaptsToColorScheme: Bool = false
     ) -> some View {
         modifier(
             DetailGlassChromeModifier(
@@ -676,12 +697,16 @@ extension View {
                 shadowRadius: 16,
                 shadowYOffset: 8,
                 topBorderOpacity: 0.32,
-                bottomBorderOpacity: 0.08
+                bottomBorderOpacity: 0.08,
+                adaptsToColorScheme: adaptsToColorScheme
             )
         )
     }
 
-    func detailPrimaryGlassButtonChrome(tint: Color? = nil) -> some View {
+    func detailPrimaryGlassButtonChrome(
+        tint: Color? = nil,
+        adaptsToColorScheme: Bool = false
+    ) -> some View {
         modifier(
             DetailGlassChromeModifier(
                 shape: Capsule(style: .continuous),
@@ -691,7 +716,8 @@ extension View {
                 shadowRadius: 18,
                 shadowYOffset: 10,
                 topBorderOpacity: 0.34,
-                bottomBorderOpacity: 0.10
+                bottomBorderOpacity: 0.10,
+                adaptsToColorScheme: adaptsToColorScheme
             )
         )
     }
@@ -699,7 +725,8 @@ extension View {
     func detailGlassRoundedRectChrome(
         cornerRadius: CGFloat = 18,
         tint: Color? = nil,
-        level: LiquidGlassLevel = .prominent
+        level: LiquidGlassLevel = .prominent,
+        adaptsToColorScheme: Bool = false
     ) -> some View {
         modifier(
             DetailGlassChromeModifier(
@@ -710,7 +737,8 @@ extension View {
                 shadowRadius: 18,
                 shadowYOffset: 8,
                 topBorderOpacity: 0.28,
-                bottomBorderOpacity: 0.06
+                bottomBorderOpacity: 0.06,
+                adaptsToColorScheme: adaptsToColorScheme
             )
         )
     }
@@ -718,7 +746,8 @@ extension View {
     func detailGlassCarouselChrome(
         cornerRadius: CGFloat = 28,
         tint: Color? = nil,
-        level: LiquidGlassLevel = .prominent
+        level: LiquidGlassLevel = .prominent,
+        adaptsToColorScheme: Bool = false
     ) -> some View {
         modifier(
             DetailGlassChromeModifier(
@@ -729,7 +758,8 @@ extension View {
                 shadowRadius: 22,
                 shadowYOffset: 12,
                 topBorderOpacity: 0.36,
-                bottomBorderOpacity: 0.10
+                bottomBorderOpacity: 0.10,
+                adaptsToColorScheme: adaptsToColorScheme
             )
         )
     }
@@ -785,6 +815,7 @@ private struct DetailGlassTitleModifier: ViewModifier {
                                 .foregroundStyle(.white)
                         }
                 )
+                .environment(\.colorScheme, .dark)
         } else {
             // Fallback: 使用 ultraThinMaterial 模拟透明玻璃文字
             ZStack {
@@ -906,7 +937,8 @@ struct DetailGlassPopoverCard<Content: View>: View {
                     NativeAppKitGlassEffectView(
                         cornerRadius: 28,
                         tintColor: variant.tintColor,
-                        style: .regular
+                        style: .regular,
+                        locksDarkAppearance: variant == .dark
                     )
 
                     ScrollView(.vertical, showsIndicators: false) {
@@ -978,12 +1010,14 @@ private struct NativeAppKitGlassEffectView: NSViewRepresentable {
     var cornerRadius: CGFloat
     var tintColor: NSColor?
     var style: NSGlassEffectView.Style = .regular
+    var locksDarkAppearance: Bool = false
 
     func makeNSView(context: Context) -> NSGlassEffectView {
         let view = NSGlassEffectView()
         view.cornerRadius = cornerRadius
         view.tintColor = tintColor
         view.style = style
+        view.appearance = locksDarkAppearance ? NSAppearance(named: .darkAqua) : nil
         view.contentView = NSView(frame: .zero)
         return view
     }
@@ -992,6 +1026,7 @@ private struct NativeAppKitGlassEffectView: NSViewRepresentable {
         nsView.cornerRadius = cornerRadius
         nsView.tintColor = tintColor
         nsView.style = style
+        nsView.appearance = locksDarkAppearance ? NSAppearance(named: .darkAqua) : nil
     }
 }
 

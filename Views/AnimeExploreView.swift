@@ -906,10 +906,15 @@ private struct AnimeGridSkeleton: View {
 }
 
 private struct AnimeCardSkeleton: View {
+    @Environment(\.themeColors) private var themeColors
+    @Environment(\.arcIsLightMode) private var isLightMode
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             LinearGradient(
-                colors: [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")],
+                colors: isLightMode
+                    ? [Color(hex: "E2E6EE"), Color(hex: "D5DCE8"), Color(hex: "E8ECF2")]
+                    : [Color(hex: "1C2431"), Color(hex: "233B5A"), Color(hex: "14181F")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
@@ -937,7 +942,10 @@ private struct AnimeCardSkeleton: View {
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color.clear)
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.06), lineWidth: 1))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(themeColors.borderDefault, lineWidth: 1)
+                )
         )
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .shimmer()

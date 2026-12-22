@@ -612,17 +612,25 @@ struct SceneConfigOverridePanel: View {
 
 // MARK: - Glass Background Modifier
 
-private extension View {
-    func glassBackground() -> some View {
-        self.background(
+private struct SceneConfigGlassBackgroundModifier: ViewModifier {
+    @Environment(\.themeColors) private var themeColors
+
+    func body(content: Content) -> some View {
+        content.background(
             ZStack {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(.regularMaterial)
                     .opacity(0.82)
 
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                    .stroke(themeColors.borderSubtle, lineWidth: 0.5)
             }
         )
+    }
+}
+
+private extension View {
+    func glassBackground() -> some View {
+        modifier(SceneConfigGlassBackgroundModifier())
     }
 }
