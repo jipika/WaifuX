@@ -1,14 +1,14 @@
 {
   "wgpu": {
-    "version": "1.0.63",
-    "revision": 64,
+    "version": "1.0.69",
+    "revision": 70,
     "sourceSHA256": {
       "dxc": "c4febd2c06b893aaa69c6ef3ef3498108f395aeee572a290dcbdd2a0609216f9",
       "dxc-x86_64": "fe842195bc4ba49b24cd866ddd940e0445208bfa06697eebd79e872777e878d4",
       "lib/libdxcompiler.dylib": "183f7e651bca16e7a05962a13128523ba2d7a10fb2ed988bcc73e0f30cdc2a32",
       "libdxcompiler-x86_64.dylib": "baea7a81192a47e90b8e50b1301b3fe2f6d7cd1032e87f13b13403698760255c",
-      "wallpaper-wgpu": "3a8bdaf1ad351eee520fbb593e26fa01d01cd5db8649d3ad0c1edf1f4e82b768",
-      "wallpaper-wgpu-x86_64": "c198ef20da7e4db0818b8603ecc32644df35c4cd5487cc46d8165de8b2fa76fc"
+      "wallpaper-wgpu": "4aee929ac76a66b8fe77329015ff1e61dcc165f556b9d46fa470d387e3cd4524",
+      "wallpaper-wgpu-x86_64": "fd896d51ec95550891211d1a1dbcf31c37c5382d51bd146a7b4a3c1546e5c815"
     }
   },
   "web": {

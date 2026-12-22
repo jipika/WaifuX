@@ -3090,6 +3090,10 @@ enum SceneOfflineBakeService {
                !assets.isEmpty {
                 args += ["--assets", assets]
             }
+            let textGlassMode = WallpaperEngineXBridge.resolvedTextGlassMode()
+            if textGlassMode != "off" {
+                args += ["--text-glass", textGlassMode]
+            }
             // 与烘焙同一套自适应内存阈值：预览和烘焙都是主屏像素级的实时渲染，
             // Metal 分配的 phys_footprint 会超过固定 1.5GB（实测 4K 预览 ~1.9GB）。
             let displaySize = mainDisplayPixelSize()
@@ -3878,6 +3882,10 @@ enum SceneOfflineBakeService {
         }
         if let timeVariant {
             args += ["--override-time", timeVariant.overrideTimeHHMM]
+        }
+        let textGlassMode = WallpaperEngineXBridge.resolvedTextGlassMode()
+        if textGlassMode != "off" {
+            args += ["--text-glass", textGlassMode]
         }
 
         // 自动检测周期时不需要传 --duration，让 bake 自己检测

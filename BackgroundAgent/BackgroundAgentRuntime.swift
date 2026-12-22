@@ -762,6 +762,9 @@ final class BackgroundAgentRuntime {
         case "engine.designReload":
             WallpaperEngineXBridge.shared.reloadCurrentSceneWallpaperForDesign()
             return [:]
+        case "engine.textGlass":
+            WallpaperEngineXBridge.shared.applyTextGlassChange(try a.string("mode"))
+            return [:]
         case "engine.toggle":
             WallpaperEngineXBridge.shared.toggleWallpaper()
             return [:]

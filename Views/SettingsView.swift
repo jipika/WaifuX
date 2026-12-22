@@ -2282,6 +2282,34 @@ private struct WorkshopSettingsTab: View {
                         .padding(.leading, 2)
                 }
 
+                // 场景壁纸文字玻璃效果
+                MacSettingsSection {
+                    MacSettingsRow(
+                        title: t("workshop.textGlass"),
+                        subtitle: t("workshop.textGlassDesc"),
+                        showDivider: viewModel.sceneTextGlassEnabled
+                    ) {
+                        MacToggle(isOn: $viewModel.sceneTextGlassEnabled)
+                    }
+
+                    if viewModel.sceneTextGlassEnabled {
+                        MacSettingsRow(
+                            title: t("workshop.textGlassStyle"),
+                            subtitle: t("workshop.textGlassStyleDesc"),
+                            showDivider: false
+                        ) {
+                            Picker("", selection: $viewModel.sceneTextGlassStyle) {
+                                Text(t("workshop.textGlassStyleLiquid")).tag("liquid")
+                                Text(t("workshop.textGlassStyleFrosted")).tag("frosted")
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .fixedSize()
+                            .transaction { $0.animation = nil }
+                        }
+                    }
+                }
+
                 // 桌面动态元素（时钟、音频柱状图等）
                 MacSettingsSection {
                     MacSettingsRow(title: t("workshop.desktopDynamicElements"), subtitle: t("workshop.desktopDynamicElementsDesc"), showDivider: false) {

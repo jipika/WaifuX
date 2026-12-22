@@ -241,6 +241,43 @@ class SettingsViewModel: ObservableObject {
         }
     }
 
+    /// 场景壁纸文字玻璃渲染开关（默认关闭）
+    @Published var sceneTextGlassEnabled = false {
+        didSet {
+            guard !isBatchUpdating else { return }
+            WaifuXPreferences.shared.set(sceneTextGlassEnabled, forKey: "wallpaper_engine_text_glass_enabled")
+            if oldValue != sceneTextGlassEnabled {
+                WallpaperEngineXBridge.shared.applyTextGlassChange(resolvedSceneTextGlassMode)
+            }
+        }
+    }
+
+    /// 场景壁纸文字玻璃样式：全系统支持 "liquid"（液态玻璃，默认）/ "frosted"（毛玻璃）
+    @Published var sceneTextGlassStyle: String = "liquid" {
+        didSet {
+            guard !isBatchUpdating else { return }
+            let value = normalizedSceneTextGlassStyle(sceneTextGlassStyle)
+            if value != sceneTextGlassStyle {
+                sceneTextGlassStyle = value
+                return
+            }
+            WaifuXPreferences.shared.set(value, forKey: "wallpaper_engine_text_glass_style")
+            if sceneTextGlassEnabled && oldValue != value {
+                WallpaperEngineXBridge.shared.applyTextGlassChange(resolvedSceneTextGlassMode)
+            }
+        }
+    }
+
+    /// 传给 wallpaper-wgpu 的文字玻璃模式（"off" / "liquid" / "frosted"）
+    var resolvedSceneTextGlassMode: String {
+        guard sceneTextGlassEnabled else { return "off" }
+        return normalizedSceneTextGlassStyle(sceneTextGlassStyle)
+    }
+
+    private func normalizedSceneTextGlassStyle(_ raw: String?) -> String {
+        return raw == "frosted" ? "frosted" : "liquid"
+    }
+
     /// Web 壁纸画布分辨率比例；100% 保持原画质，降低后减少 WebGL 像素占用。
     @Published var webWallpaperRenderScalePercent: Double = 100 {
         didSet {
@@ -643,6 +680,8 @@ class SettingsViewModel: ObservableObject {
                 ? max(60, min(240, savedWallpaperFPS)) : 60.0
             let savedPerfMode = defaults.object(forKey: "wallpaper_engine_perf_mode") as? String ?? "balanced"
             wallpaperPerfMode = ["high", "balanced", "power"].contains(savedPerfMode) ? savedPerfMode : "balanced"
+            sceneTextGlassEnabled = defaults.object(forKey: "wallpaper_engine_text_glass_enabled") as? Bool ?? false
+            sceneTextGlassStyle = normalizedSceneTextGlassStyle(defaults.string(forKey: "wallpaper_engine_text_glass_style"))
             webWallpaperRenderScalePercent = defaults.object(forKey: "web_wallpaper_render_scale_percent") as? Double ?? 100.0
             sceneBakeFPS = defaults.object(forKey: "scene_bake_fps") as? Double ?? 30.0
             sceneBakeDuration = defaults.object(forKey: "scene_bake_duration") as? Double ?? 15

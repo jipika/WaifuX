@@ -1515,6 +1515,8 @@ final class WallpaperEngineXBridge: ObservableObject {
                 // 性能模式（perfMode）：只影响 effect RT 精度，不影响帧率。
                 let perfModeRaw = WaifuXPreferences.shared.string(forKey: "wallpaper_engine_perf_mode") ?? "balanced"
                 let perfMode = ["high", "balanced", "power"].contains(perfModeRaw) ? perfModeRaw : "balanced"
+                let textGlassMode = Self.resolvedTextGlassMode()
+                print("[WallpaperEngineXBridge] 📋   textGlass=\(textGlassMode)")
 
                 // 热切换必须先清除旧裁切和旧 canvas-size，再通知 renderer 加载新壁纸。
                 // 否则等待新画布尺寸的任务会把仍可读取的旧文件误判为新场景尺寸，
@@ -1560,6 +1562,7 @@ final class WallpaperEngineXBridge: ObservableObject {
                     upscalingPercent: upscalingPercentValue,
                     effectReduction: effectReductionEnabled,
                     perfMode: perfMode,
+                    textGlass: textGlassMode,
                     handoff: hotCommand
                 ) else {
                     let error = WallpaperEngineError.executionFailed(
@@ -1693,6 +1696,11 @@ final class WallpaperEngineXBridge: ObservableObject {
             let perfModeRaw = WaifuXPreferences.shared.string(forKey: "wallpaper_engine_perf_mode") ?? "balanced"
             let perfMode = ["high", "balanced", "power"].contains(perfModeRaw) ? perfModeRaw : "balanced"
             perScreenArgs += ["--perf-mode", perfMode]
+            let textGlassMode = Self.resolvedTextGlassMode()
+            if textGlassMode != "off" {
+                perScreenArgs += ["--text-glass", textGlassMode]
+            }
+            print("[WallpaperEngineXBridge] 📋   textGlass=\(textGlassMode)")
 
             // 控制文件路径（首次启动就创建，后续热切换复用）
             let cropControlURL = createCropControlURL(screenID: screenID)
@@ -5408,6 +5416,7 @@ final class WallpaperEngineXBridge: ObservableObject {
         upscalingPercent: Int? = nil,
         effectReduction: Bool? = nil,
         perfMode: String? = nil,
+        textGlass: String? = nil,
         handoff: SceneHandoffCommand? = nil
     ) -> Bool {
         var dict: [String: Any] = [:]
@@ -5426,7 +5435,7 @@ final class WallpaperEngineXBridge: ObservableObject {
            let props = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             dict["setProperties"] = props
         }
-        // 超分辨率 / 性能模式参数
+        // 超分辨率 / 性能模式 / 文字玻璃参数
         if let upscaling = upscaling {
             dict["upscaling"] = upscaling
         }
@@ -5439,13 +5448,16 @@ final class WallpaperEngineXBridge: ObservableObject {
         if let perfMode = perfMode {
             dict["perfMode"] = perfMode
         }
+        if let textGlass = textGlass {
+            dict["textGlass"] = textGlass
+        }
         do {
             let data = try JSONSerialization.data(withJSONObject: dict, options: [])
             try data.write(to: url, options: .atomic)
             let desc: String
             if setWallpaper != nil {
                 desc = "切换壁纸"
-            } else if upscaling != nil || effectReduction != nil {
+            } else if upscaling != nil || effectReduction != nil || perfMode != nil || textGlass != nil {
                 desc = "更新渲染设置"
             } else {
                 desc = "仅更新属性"
@@ -5455,6 +5467,58 @@ final class WallpaperEngineXBridge: ObservableObject {
         } catch {
             print("[WallpaperEngineXBridge] ⚠️ 写入壁纸控制文件失败: \(error.localizedDescription)")
             return false
+        }
+    }
+
+    /// 规范化存储的文字玻璃样式：全系统支持 liquid / frosted（默认 liquid）。
+    nonisolated static func normalizedTextGlassStyle(_ raw: String?) -> String {
+        return raw == "frosted" ? "frosted" : "liquid"
+    }
+
+    /// 规范化传给 wallpaper-wgpu 的 --text-glass / textGlass 模式值（off / liquid / frosted）。
+    nonisolated static func normalizedTextGlassMode(_ raw: String?) -> String {
+        switch raw {
+        case "liquid", "auto":
+            return "liquid"
+        case "frosted":
+            return "frosted"
+        default:
+            return "off"
+        }
+    }
+
+    /// 从共享偏好解析当前生效的文字玻璃模式（off / liquid / frosted）。
+    nonisolated static func resolvedTextGlassMode(defaults: UserDefaults = WaifuXPreferences.shared) -> String {
+        guard defaults.bool(forKey: "wallpaper_engine_text_glass_enabled") else {
+            return "off"
+        }
+        return normalizedTextGlassStyle(defaults.string(forKey: "wallpaper_engine_text_glass_style"))
+    }
+
+    /// 设置页「文字玻璃效果」变更 → 控制文件热推 textGlass 给运行中的渲染器
+    /// （渲染器轮询控制文件，无需重载场景即可即时切换 off / liquid / frosted）。
+    func applyTextGlassChange(_ mode: String) {
+        let normalized = Self.normalizedTextGlassMode(mode)
+        if BackgroundRuntimeRole.isRemoteUI {
+            BackgroundRuntimeBridge.send("engine.textGlass", ["mode": normalized])
+            return
+        }
+        var updatedPIDs = Set<pid_t>()
+        for info in screenProcesses.values {
+            guard !updatedPIDs.contains(info.pid),
+                  let wcURL = info.wallpaperControlURL,
+                  info.process.isRunning else { continue }
+            let ok = writeWallpaperControl(
+                url: wcURL,
+                setWallpaper: nil,
+                assets: nil,
+                setProperties: nil,
+                textGlass: normalized
+            )
+            if ok {
+                updatedPIDs.insert(info.pid)
+                print("[WallpaperEngineXBridge] ✅ 屏幕 \(info.screenID) 文字玻璃模式热更新: \(normalized)")
+            }
         }
     }
 
