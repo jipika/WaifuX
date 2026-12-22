@@ -66,6 +66,9 @@ final class BackgroundAgentRuntime {
     private var replyOrder: [String] = []
     private var migrationProgress: MigrationProgress?
     private var libraryRevision: UInt64 = 0
+    private var lastPublishedDownloadsRevision: UInt64?
+    private var cachedDownloadsPayload: (revision: UInt64, data: Data)?
+    private var lastPublishedSnapshotData: Data?
     /// Helper 侧库记录是否已从磁盘恢复完（收藏/下载/文件夹三套都齐）。
     ///
     /// 这是 `library.snapshot` 快速读通道的闸门：没恢复完就读会返回空或半量
@@ -304,16 +307,22 @@ final class BackgroundAgentRuntime {
                 }
             }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: WaifuXPreferences.shared)
-            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.schedulePublish() }.store(in: &subscriptions)
+            .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.schedulePublish() }.store(in: &subscriptions)
     }
 
     func subscribe(_ connection: NSXPCConnection) {
         observers[ObjectIdentifier(connection)] = connection
+        // 新订阅者必须收到包含完整 downloads 的首帧快照，并清空去重缓存。
+        lastPublishedDownloadsRevision = nil
+        lastPublishedSnapshotData = nil
         if !BackgroundRuntimeRole.isIsolatedTest { DSHHarnessBridge.shared.startAvailabilityMonitor() }
     }
     func unsubscribe(_ id: ObjectIdentifier) {
         observers.removeValue(forKey: id)
         if observers.isEmpty {
+            lastPublishedDownloadsRevision = nil
+            lastPublishedSnapshotData = nil
             GlobalShortcutManager.shared.clearAllRecordingSuspensions()
             DSHHarnessBridge.shared.stopAvailabilityMonitor()
             if applicationQuitRequested && !stopAllStarted {
@@ -347,7 +356,19 @@ final class BackgroundAgentRuntime {
             values["libraryRevision"] = NSNumber(value: libraryRevision)
             values["bakes"] = (try? JSONEncoder().encode(SceneOfflineBakeProgressTracker.shared.entries)) ?? Data()
             values["optimization"] = VideoOptimizationQueueService.shared.backgroundSnapshot()
-            values["downloads"] = (try? JSONEncoder().encode(DownloadTaskService.shared.tasks)) ?? Data()
+            let downloadsRev = DownloadTaskService.shared.snapshotRevision
+            values["downloadsRevision"] = NSNumber(value: downloadsRev)
+            if lastPublishedDownloadsRevision != downloadsRev {
+                let encodedDownloads: Data
+                if let cached = cachedDownloadsPayload, cached.revision == downloadsRev {
+                    encodedDownloads = cached.data
+                } else {
+                    encodedDownloads = (try? JSONEncoder().encode(DownloadTaskService.shared.tasks)) ?? Data()
+                    cachedDownloadsPayload = (revision: downloadsRev, data: encodedDownloads)
+                }
+                values["downloads"] = encodedDownloads
+                lastPublishedDownloadsRevision = downloadsRev
+            }
             values["cloud"] = CloudSyncService.shared.backgroundSnapshot()
             values["current"] = CurrentWallpaperService.shared.activeURLByScreenID.mapValues(\.absoluteString)
         }
@@ -358,14 +379,19 @@ final class BackgroundAgentRuntime {
     private func schedulePublish() {
         guard !stopping, !upgrading, !observers.isEmpty, publishTask == nil else { return }
         publishTask = Task {
-            try? await Task.sleep(for: .milliseconds(30))
+            try? await Task.sleep(for: .milliseconds(100))
             publishTask = nil
             publish()
         }
     }
     private func publish() {
         guard !observers.isEmpty else { return }
-        let data = snapshot() as NSData
+        let bytes = snapshot()
+        if let last = lastPublishedSnapshotData, last == bytes {
+            return
+        }
+        lastPublishedSnapshotData = bytes
+        let data = bytes as NSData
         for (id, connection) in observers {
             let proxy = connection.remoteObjectProxyWithErrorHandler { @Sendable _ in
                 Task { @MainActor in BackgroundAgentRuntime.shared.unsubscribe(id) }
@@ -457,6 +483,45 @@ final class BackgroundAgentRuntime {
         return result
     }
     private func encodeReply(_ reply: BackgroundAgentReply) -> Data { (try? JSONEncoder().encode(reply)) ?? Data() }
+
+    private func trackLibraryMove(_ args: AgentArguments, id: String, content: LibraryGridContentKind,
+                                  hasFallback: Bool, perform: () -> Void) {
+        guard let group = args.optionalString("undoGroup"), UUID(uuidString: group) != nil else {
+            perform()
+            return
+        }
+        let target = LibraryGridOrderScope(content: content,
+            collection: args.optionalString("scope") == "favorites" ? .favorites : .downloads,
+            parentFolderID: args.optionalString("folderID"))
+        let origin = target.membership(of: id) ?? (hasFallback ? target.folder(nil) : nil)
+        // 保留正在执行的这批；原服务的同步发布会清空属性，执行成功后再交回。
+        let receipt = lastLibraryMove?.group == group ? lastLibraryMove : nil
+        perform()
+        guard let origin, target.membership(of: id) == target else { lastLibraryMove = nil; return }
+        let batch = receipt ?? LibraryMoveReceipt(group: group, source: origin, destination: target)
+        lastLibraryMove = batch.append(id, from: origin, to: target) ? batch : nil
+    }
+
+    private func undoLibraryMove(_ args: AgentArguments) throws -> Bool {
+        guard let batch = lastLibraryMove,
+              batch.matches(group: try args.string("group"), count: args.integer("count"),
+                            from: try args.string("source"), to: try args.string("destination")) else { return false }
+        lastLibraryMove = nil
+        // 整批检查完再写，中间没有 await。锁的变更会同步销毁回执，当前解锁态另由 UI 检查。
+        guard batch.source.hasValidPath(allow: { _ in true }), batch.destination.hasValidPath(allow: { _ in true }),
+              batch.ids.allSatisfy({ batch.destination.membership(of: $0) == batch.destination }) else { return false }
+        for id in batch.ids {
+            switch batch.source.content {
+            case .wallpaper:
+                LibraryFolderStore.shared.moveWallpaperToFolder(wallpaperID: id, folderID: batch.source.parentFolderID,
+                    scope: batch.source.collection == .favorites ? .favorites : .downloads)
+            case .media:
+                LibraryFolderStore.shared.moveMediaToFolder(mediaID: id, folderID: batch.source.parentFolderID,
+                    scope: batch.source.collection == .favorites ? .favorites : .downloads)
+            }
+        }
+        return batch.ids.allSatisfy { batch.source.membership(of: $0) == batch.source }
+    }
 
     private func execute(_ operation: String, _ a: AgentArguments) async throws -> [String: Any] {
         guard BackgroundRuntimeRole.permitsOperation(operation) else {

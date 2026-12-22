@@ -33,6 +33,7 @@ struct BackgroundAgentHello: Codable, Sendable {
     let processIdentifier: Int32
     let runtimeReady: Bool
     var buildIdentity: String? = nil
+    var preferencesMigrated: Bool? = nil
 }
 
 /// Compare loaded code with the embedded executable. Xcode Debug uses a stable

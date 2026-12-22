@@ -46,9 +46,17 @@ class DownloadTaskService: ObservableObject {
     static let shared = DownloadTaskService()
 
     @Published var tasks: [DownloadTask] = []
+    /// 单调递增的任务快照版本号，供 Helper 侧增量跳过未变化的 `downloads` 编码，
+    /// 以及 UI 侧跳过重复的 JSON 解码。
+    private(set) var snapshotRevision: UInt64 = 0
     /// Presentation-only revision used when toast suppression changes without a
     /// transfer-state mutation.
     @Published private(set) var toastPresentationRevision = 0
+
+    /// 历史终态任务（已完成/失败/已取消）保留上限。已完成作品已持久化在
+    /// `WallpaperLibraryService` / `MediaLibraryService`，这里仅保留最近记录
+    /// 供短时 Toast 与失败重试，防止 `download_tasks` 与 XPC 快照无限膨胀至数 MB。
+    nonisolated static let maxRetainedTerminalTasks = 64
 
     private let userDefaultsKey = "download_tasks"
     private var saveTask: Task<Void, Never>?
@@ -57,6 +65,30 @@ class DownloadTaskService: ObservableObject {
     private var suppressedToastTaskIDs = Set<String>()
     /// UI 根据快照中的等待状态派生登录提示；重复快照不能反复弹窗。
     private var waitingForSteamLoginTaskIDs = Set<String>()
+    private var lastAppliedSnapshotRevision: UInt64?
+
+    /// 裁剪历史终态任务：保留全部非终态任务（进行中/等待/暂停），终态任务按更新时间降序截断。
+    nonisolated static func pruneRetainedTasks(
+        _ tasks: [DownloadTask],
+        maxTerminalCount: Int = maxRetainedTerminalTasks
+    ) -> [DownloadTask] {
+        let cap = max(0, maxTerminalCount)
+        let active = tasks.filter { !$0.isTerminal }
+        let terminal = tasks.filter(\.isTerminal)
+        guard terminal.count > cap else { return tasks }
+        let keptTerminalIDs = Set(
+            terminal
+                .sorted { lhs, rhs in
+                    if lhs.lastUpdatedAt != rhs.lastUpdatedAt {
+                        return lhs.lastUpdatedAt > rhs.lastUpdatedAt
+                    }
+                    return lhs.id < rhs.id
+                }
+                .prefix(cap)
+                .map(\.id)
+        )
+        return active + terminal.filter { keptTerminalIDs.contains($0.id) }
+    }
 
     // MARK: - Active Download Tasks Management
     /// 使用 actor 隔离存储确保线程安全
@@ -65,7 +97,15 @@ class DownloadTaskService: ObservableObject {
     private init() {
         if BackgroundRuntimeRole.isRemoteUI {
             BackgroundRuntimeBridge.observe { [weak self] snapshot in
-                guard let bytes = snapshot["downloads"] as? Data, let tasks = try? JSONDecoder().decode([DownloadTask].self, from: bytes) else { return }
+                let incomingRevision = (snapshot["downloadsRevision"] as? NSNumber)?.uint64Value
+                if let incomingRevision, incomingRevision == self?.lastAppliedSnapshotRevision {
+                    return
+                }
+                guard let bytes = snapshot["downloads"] as? Data,
+                      let tasks = try? JSONDecoder().decode([DownloadTask].self, from: bytes) else { return }
+                if let incomingRevision {
+                    self?.lastAppliedSnapshotRevision = incomingRevision
+                }
                 self?.applyBackgroundTasks(tasks)
             }
         }
@@ -103,12 +143,24 @@ class DownloadTaskService: ObservableObject {
         upsertTask(DownloadTask(workshopWallpaper: workshopWallpaper))
     }
 
+    private func bumpSnapshotRevision() {
+        snapshotRevision &+= 1
+    }
+
+    private func pruneTerminalTasksIfNeeded() {
+        let pruned = Self.pruneRetainedTasks(tasks)
+        if pruned.count != tasks.count {
+            tasks = pruned
+        }
+    }
+
     func updateWallpaper(_ wallpaper: Wallpaper, id: String? = nil) {
         let targetID = id ?? "wallpaper.\(wallpaper.id)"
         guard let index = tasks.firstIndex(where: { $0.id == targetID }) else { return }
         objectWillChange.send()
         tasks[index].wallpaper = wallpaper
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -118,6 +170,7 @@ class DownloadTaskService: ObservableObject {
         objectWillChange.send()
         tasks[index].mediaItem = item
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -128,6 +181,8 @@ class DownloadTaskService: ObservableObject {
         } else {
             tasks.insert(task, at: 0)
         }
+        pruneTerminalTasksIfNeeded()
+        bumpSnapshotRevision()
         persistTasks()
         return task
     }
@@ -147,6 +202,7 @@ class DownloadTaskService: ObservableObject {
         objectWillChange.send()
         tasks[index].status = .paused
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
 
         print("[DownloadTaskService] Task \(id) paused")
@@ -164,6 +220,7 @@ class DownloadTaskService: ObservableObject {
         tasks[index].status = .pending
         tasks[index].completedAt = nil
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
 
         PersistentDownloadQueueService.shared.resume(jobID: id)
@@ -188,6 +245,8 @@ class DownloadTaskService: ObservableObject {
         tasks[index].lastUpdatedAt = .now
         lastProgressUpdateTimes.removeValue(forKey: id)
         let removedSuppression = suppressedToastTaskIDs.remove(id) != nil
+        pruneTerminalTasksIfNeeded()
+        bumpSnapshotRevision()
         persistTasks()
         if removedSuppression { publishToastPresentationChange() }
 
@@ -256,6 +315,7 @@ class DownloadTaskService: ObservableObject {
         tasks.removeAll { $0.id == id }
         lastProgressUpdateTimes.removeValue(forKey: id)
         suppressedToastTaskIDs.remove(id)
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -332,6 +392,7 @@ class DownloadTaskService: ObservableObject {
         }
         tasks[index].lastUpdatedAt = .now
         lastProgressUpdateTimes[id] = now
+        bumpSnapshotRevision()
         schedulePersistTasks()
     }
 
@@ -344,6 +405,8 @@ class DownloadTaskService: ObservableObject {
         tasks[index].lastUpdatedAt = .now
         lastProgressUpdateTimes.removeValue(forKey: id)
         let removedSuppression = suppressedToastTaskIDs.remove(id) != nil
+        pruneTerminalTasksIfNeeded()
+        bumpSnapshotRevision()
         persistTasks()
         if removedSuppression { publishToastPresentationChange() }
         scheduleVisibilityRefresh()
@@ -354,6 +417,7 @@ class DownloadTaskService: ObservableObject {
         objectWillChange.send()
         tasks[index].status = .downloading
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -363,6 +427,7 @@ class DownloadTaskService: ObservableObject {
         tasks[index].status = .pending
         tasks[index].completedAt = nil
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -373,6 +438,7 @@ class DownloadTaskService: ObservableObject {
         tasks[index].completedAt = nil
         tasks[index].lastUpdatedAt = .now
         lastProgressUpdateTimes.removeValue(forKey: id)
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -381,6 +447,7 @@ class DownloadTaskService: ObservableObject {
         objectWillChange.send()
         tasks[index].status = .paused
         tasks[index].lastUpdatedAt = .now
+        bumpSnapshotRevision()
         persistTasks()
     }
 
@@ -392,6 +459,8 @@ class DownloadTaskService: ObservableObject {
         tasks[index].lastUpdatedAt = .now
         lastProgressUpdateTimes.removeValue(forKey: id)
         let removedSuppression = suppressedToastTaskIDs.remove(id) != nil
+        pruneTerminalTasksIfNeeded()
+        bumpSnapshotRevision()
         persistTasks()
         if removedSuppression { publishToastPresentationChange() }
     }
@@ -433,13 +502,20 @@ class DownloadTaskService: ObservableObject {
         if let data = WaifuXPreferences.shared.data(forKey: userDefaultsKey),
            let loadedTasks = try? JSONDecoder().decode([DownloadTask].self, from: data) {
             // 重置中间态任务为暂停状态（因为重启后下载不会自动继续）
-            tasks = loadedTasks.map { task in
+            let normalized = loadedTasks.map { task in
                 var modifiedTask = task
                 if task.status == .downloading || task.status == .pending {
                     modifiedTask.status = .paused
                     modifiedTask.lastUpdatedAt = .now
                 }
                 return modifiedTask
+            }
+            let pruned = Self.pruneRetainedTasks(normalized)
+            tasks = pruned
+            bumpSnapshotRevision()
+            if pruned.count != normalized.count {
+                // 存量用户启动即收缩历史终态任务，避免旧的数 MB `download_tasks` 继续常驻偏好库。
+                persistTasks()
             }
         }
     }

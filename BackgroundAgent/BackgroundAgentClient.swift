@@ -527,11 +527,14 @@ final class BackgroundAgentClient: ObservableObject {
         try BackgroundAgentRegistration.ensureEnabled(service)
         requiresApproval = false
         connect()
-        try await ensureCurrentHelper(watchingLaunchdLabel: mode.launchdLabel)
+        let helperHello = try await ensureCurrentHelper(watchingLaunchdLabel: mode.launchdLabel)
         try Task.checkCancellation()
-        let legacy = UserDefaults.standard.persistentDomain(forName: "com.waifux.app") ?? [:]
-        _ = try await perform("preferences.migrate", ["preferences": legacy])
-        try Task.checkCancellation()
+        let alreadyMigrated = helperHello.preferencesMigrated ?? WaifuXPreferences.shared.hasCompletedLegacyMigration
+        if !alreadyMigrated {
+            let legacy = UserDefaults.standard.persistentDomain(forName: "com.waifux.app") ?? [:]
+            _ = try await perform("preferences.migrate", ["preferences": legacy])
+            try Task.checkCancellation()
+        }
         try await configureMediaEnvironment()
         _ = WaifuXPreferences.shared.takeBufferedMutations()
         try await replayPendingPreferences()
@@ -797,7 +800,8 @@ final class BackgroundAgentClient: ObservableObject {
         }
     }
 
-    private func ensureCurrentHelper(watchingLaunchdLabel label: String? = nil) async throws {
+    @discardableResult
+    private func ensureCurrentHelper(watchingLaunchdLabel label: String? = nil) async throws -> BackgroundAgentHello {
         try Task.checkCancellation()
         let url = WaifuXHostBundle.bundleURL.appendingPathComponent("Contents/Helpers/WaifuXHelper.app/Contents/MacOS/WaifuXHelper")
         guard let expected = BackgroundAgentBuildIdentity.executable(url) else { throw CocoaError(.executableNotLoadable) }
@@ -834,6 +838,7 @@ final class BackgroundAgentClient: ObservableObject {
         }
         knownHelperPID = status.processIdentifier
         observedHelperStop = false
+        return status
     }
 
     /// 发一次 `hello` 并解码。超时可调：启动校验用默认 120s，
@@ -933,7 +938,7 @@ final class BackgroundAgentClient: ObservableObject {
     }
 
     func receive(_ data: Data) {
-        guard let snapshot = try? BackgroundPropertyList.decode(data) else { return }
+        guard var snapshot = try? BackgroundPropertyList.decode(data) else { return }
         if snapshot["quitRequested"] as? Bool == true {
             if !isQuittingApplication { onApplicationQuitRequested?() }
             return
@@ -980,6 +985,11 @@ final class BackgroundAgentClient: ObservableObject {
                     } catch { if !Task.isCancelled && !(error is CancellationError) { lastError = error.localizedDescription } }
                 }
             }
+        }
+        // Helper 侧按 downloadsRevision 增量省略未变化的 downloads 载荷；保留最近一次已知的
+        // downloads 字节供后续注册的观察者重放，已注册的 DownloadTaskService 会按版本号跳过解码。
+        if snapshot["downloads"] == nil, let cachedDownloads = latestSnapshot["downloads"] {
+            snapshot["downloads"] = cachedDownloads
         }
         latestSnapshot = snapshot
         for handler in handlers { handler(snapshot) }

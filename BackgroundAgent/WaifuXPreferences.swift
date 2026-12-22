@@ -45,11 +45,22 @@ final class WaifuXPreferences: UserDefaults, @unchecked Sendable {
         super.synchronize()
     }
 
+    /// App Group 偏好域是否已完成从旧 `com.waifux.app` 的一次性迁移。
+    var hasCompletedLegacyMigration: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (super.object(forKey: BackgroundAgentWire.migrationKey) as? NSNumber)?.boolValue == true
+    }
+
     func loadLegacyPreferences() {
         guard BackgroundRuntimeRole.isRemoteUI else { return }
         stateLock.lock()
+        defer { stateLock.unlock() }
+        if (super.object(forKey: BackgroundAgentWire.migrationKey) as? NSNumber)?.boolValue == true {
+            legacy = [:]
+            return
+        }
         legacy = legacyDomainSnapshot()
-        stateLock.unlock()
     }
 
     /// Helper 恢复 Steam 会话时按需读旧域。不能像 UI 那样用 legacy 字典兜底

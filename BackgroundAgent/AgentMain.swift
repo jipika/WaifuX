@@ -14,7 +14,14 @@ private final class AgentEndpoint: NSObject, BackgroundAgentXPC, @unchecked Send
             #if DEBUG
             if BackgroundRuntimeRole.isIsolatedTest && BackgroundAgentRuntime.shared.regressionStaleIdentity { identity = "regression-stale-helper" }
             #endif
-            let status = BackgroundAgentHello(protocolVersion: BackgroundAgentWire.protocolVersion, bundleIdentifier: Bundle.main.bundleIdentifier ?? "", processIdentifier: ProcessInfo.processInfo.processIdentifier, runtimeReady: BackgroundAgentRuntime.shared.isReady, buildIdentity: identity)
+            let status = BackgroundAgentHello(
+                protocolVersion: BackgroundAgentWire.protocolVersion,
+                bundleIdentifier: Bundle.main.bundleIdentifier ?? "",
+                processIdentifier: ProcessInfo.processInfo.processIdentifier,
+                runtimeReady: BackgroundAgentRuntime.shared.isReady,
+                buildIdentity: identity,
+                preferencesMigrated: WaifuXPreferences.shared.bool(forKey: BackgroundAgentWire.migrationKey)
+            )
             reply((try? JSONEncoder().encode(status) as NSData) ?? NSData())
         }
     }
