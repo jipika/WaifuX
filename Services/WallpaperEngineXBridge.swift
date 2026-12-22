@@ -790,6 +790,8 @@ final class WallpaperEngineXBridge: ObservableObject {
     /// 当前由本 Bridge 持有的桌面 renderer；覆盖检测不能把壁纸自身当作外应用。
     /// `_deinitPIDs` 也保留交接期间尚未退出的旧 Scene，不能只查新 screenProcesses。
     /// Web PID 文件须核对 UID、可执行文件和 daemon 参数，避免过期 PID 排除别的应用。
+    private var cachedLegacyCLIForAutoPause: (url: URL?, updatedAt: TimeInterval)?
+
     var autoPauseRendererProcessIDs: Set<pid_t> {
         guard !BackgroundRuntimeRole.isRemoteUI else { return [] }
         var result = Set(screenProcesses.values.filter { $0.process.isRunning }.map(\.pid))
@@ -799,11 +801,24 @@ final class WallpaperEngineXBridge: ObservableObject {
                   identity.stillMatches() else { continue }
             result.insert(pid)
         }
-        if let cli = Self.resolvedLegacyCLIExecutableURL(),
-           let identity = OwnedDaemonPIDFile.identity(
-               at: URL(fileURLWithPath: "/tmp/wallpaperengine-cli.pid"), expectedExecutables: [cli]
-           ), identity.stillMatches() {
-            result.insert(identity.pid)
+        // 没有 web daemon pid 文件时绝不在主线程解析 CLI 路径或读磁盘 receipt。
+        let webPIDPath = "/tmp/wallpaperengine-cli.pid"
+        if access(webPIDPath, R_OK) == 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            let legacyCLI: URL?
+            if let cached = cachedLegacyCLIForAutoPause, now - cached.updatedAt < 10.0 {
+                legacyCLI = cached.url
+            } else {
+                let resolved = Self.resolvedLegacyCLIExecutableURL()
+                cachedLegacyCLIForAutoPause = (resolved, now)
+                legacyCLI = resolved
+            }
+            if let cli = legacyCLI,
+               let identity = OwnedDaemonPIDFile.identity(
+                   at: URL(fileURLWithPath: webPIDPath), expectedExecutables: [cli]
+               ), identity.stillMatches() {
+                result.insert(identity.pid)
+            }
         }
         return result
     }

@@ -112,6 +112,16 @@ final class WaifuXScreenSaverView: ScreenSaverView {
         reconcilePlaybackGate()
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        reconcilePlaybackGate()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        reconcilePlaybackGate()
+    }
+
     override func startAnimation() {
         if !isAnimatingWallpaper {
             playbackGate.start(preview: isPreview)
@@ -286,7 +296,8 @@ final class WaifuXScreenSaverView: ScreenSaverView {
     private func reconcilePlaybackGate(sampleSession: Bool = true) {
         guard isAnimatingWallpaper else { return }
         playbackGate.updateWindow(attached: window != nil, fullScreen: isFullScreenHostWindow,
-                                  visible: window?.occlusionState.contains(.visible) == true)
+                                  visible: window?.occlusionState.contains(.visible) == true,
+                                  viewHidden: isHiddenOrHasHiddenAncestor)
         if sampleSession, playbackGate.monitorsSession {
             let session = CGSessionCopyCurrentDictionary() as? [String: Any]
             let onConsole = session?["kCGSSessionOnConsoleKey"] as? Bool
@@ -788,12 +799,14 @@ final class WaifuXScreenSaverView: ScreenSaverView {
 
 struct SaverPlaybackGate: Sendable {
     enum Interruption: Sendable { case systemSleep, screensSleep, systemWake, screensWake, inactive, active }
+    private enum WindowVisibility { case unknown, visible, occluded }
     private(set) var generation = UUID()
     private(set) var isRunning = false
     private var preview = false
     private var wasFullScreen = false
     private var attached = false
-    private var visible = false
+    private var visibility: WindowVisibility = .unknown
+    private var viewHidden = false
     private var systemAsleep = false
     private var screensAsleep = false
     private var sessionActive = true
@@ -803,7 +816,7 @@ struct SaverPlaybackGate: Sendable {
 
     var monitorsSession: Bool { isRunning && wasFullScreen && !preview }
     var needsTimer: Bool { isRunning && attached && !systemAsleep && !screensAsleep }
-    var shouldPlay: Bool { needsTimer && sessionActive && onConsole && visible }
+    var shouldPlay: Bool { needsTimer && sessionActive && onConsole && !viewHidden && visibility != .occluded }
 
     mutating func start(preview: Bool) {
         guard !isRunning else { return }
@@ -814,9 +827,15 @@ struct SaverPlaybackGate: Sendable {
 
     mutating func stop() { self = Self() }
 
-    mutating func updateWindow(attached: Bool, fullScreen: Bool, visible: Bool) {
+    mutating func updateWindow(attached: Bool, fullScreen: Bool, visible: Bool, viewHidden: Bool = false) {
         self.attached = attached
-        self.visible = visible
+        self.viewHidden = viewHidden
+        // 远程宿主可能整轮都不报告 .visible。只有本轮确实见过可见窗口，
+        // 后续丢失该标志才表示遮挡；脱窗和显式隐藏独立停播。
+        if attached {
+            if visible { visibility = .visible }
+            else if visibility == .visible { visibility = .occluded }
+        }
         // 收起窗口之后再收到退场，仍按这一轮曾经的全屏身份处理。
         wasFullScreen = wasFullScreen || fullScreen
     }

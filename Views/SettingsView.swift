@@ -1895,6 +1895,11 @@ private struct AboutSettingsTab: View {
     @State private var exportedLogURL: URL?
     @State private var exportResultTitle = ""
     @State private var exportResultMessage = ""
+    @State private var showResetWallpaperIndexConfirm = false
+    @State private var showResetWallpaperIndexResult = false
+    @State private var resetWallpaperIndexBackupURL: URL?
+    @State private var resetWallpaperIndexResultTitle = ""
+    @State private var resetWallpaperIndexResultMessage = ""
 
     var body: some View {
         ZStack {
@@ -1943,6 +1948,13 @@ private struct AboutSettingsTab: View {
                     MacLinkRow(title: t("settings.exportLog"), action: {
                         showExportLogConfirm = true
                     })
+
+                    Divider().background(colors.divider).padding(.leading, 16)
+
+                    resetWallpaperIndexRow
+                }
+                .onAppear {
+                    viewModel.refreshWallpaperIndexStatus()
                 }
 
                 // 重置所有数据
@@ -1983,7 +1995,110 @@ private struct AboutSettingsTab: View {
             .glassAlert(exportResultTitle, isPresented: $showExportResultAlert,
                         message: exportResultMessage,
                         actions: exportResultActions)
+            .glassAlert(t("settings.resetWallpaperIndex"), isPresented: $showResetWallpaperIndexConfirm,
+                        message: t("settings.resetWallpaperIndex.confirm"),
+                        actions: [
+                            GlassAlertAction(t("cancel"), role: .cancel),
+                            GlassAlertAction(t("settings.resetWallpaperIndex.action"), role: .destructive) {
+                                Task { await performResetWallpaperIndex() }
+                            }
+                        ])
+            .glassAlert(resetWallpaperIndexResultTitle, isPresented: $showResetWallpaperIndexResult,
+                        message: resetWallpaperIndexResultMessage,
+                        actions: resetWallpaperIndexResultActions)
         }
+    }
+
+    private var resetWallpaperIndexRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(t("settings.resetWallpaperIndex"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(colors.textPrimary.opacity(0.92))
+                    if let status = viewModel.wallpaperIndexStatus, status.isBloated {
+                        Text(t("settings.resetWallpaperIndex.bloatedBadge"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(hex: "FF9F0A"))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(hex: "FF9F0A").opacity(0.14), in: Capsule())
+                    }
+                }
+                Text(wallpaperIndexSubtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(
+                        (viewModel.wallpaperIndexStatus?.isBloated == true)
+                            ? Color(hex: "FF9F0A").opacity(0.95)
+                            : colors.textSecondary
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer()
+
+            if viewModel.isResettingWallpaperIndex {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button(t("settings.resetWallpaperIndex.action")) {
+                    showResetWallpaperIndexConfirm = true
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color(hex: "FF9F0A"))
+                .disabled(viewModel.wallpaperIndexStatus?.exists == false)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var wallpaperIndexSubtitle: String {
+        guard let status = viewModel.wallpaperIndexStatus else {
+            return t("settings.resetWallpaperIndex.desc")
+        }
+        if !status.exists {
+            return t("settings.resetWallpaperIndex.missing")
+        }
+        let sizeText = ByteCountFormatter.string(fromByteCount: status.fileSizeBytes, countStyle: .file)
+        if status.unreadable {
+            return String(format: t("settings.resetWallpaperIndex.unreadable"), sizeText)
+        }
+        if status.isBloated {
+            return String(format: t("settings.resetWallpaperIndex.bloatedStatus"), status.spacesCount, sizeText)
+        }
+        return String(format: t("settings.resetWallpaperIndex.status"), status.spacesCount, sizeText)
+    }
+
+    private var resetWallpaperIndexResultActions: [GlassAlertAction] {
+        var actions: [GlassAlertAction] = []
+        if let url = resetWallpaperIndexBackupURL {
+            actions.append(GlassAlertAction(t("settings.resetWallpaperIndex.revealBackup")) {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            })
+        }
+        actions.append(GlassAlertAction(t("ok"), role: .cancel))
+        return actions
+    }
+
+    private func performResetWallpaperIndex() async {
+        let result = await viewModel.resetSystemWallpaperIndex()
+        switch result {
+        case .success(let outcome):
+            resetWallpaperIndexBackupURL = outcome.backupURL
+            resetWallpaperIndexResultTitle = t("settings.resetWallpaperIndex.successTitle")
+            let backupName = outcome.backupURL?.lastPathComponent ?? "-"
+            resetWallpaperIndexResultMessage = String(
+                format: t("settings.resetWallpaperIndex.success"),
+                outcome.previousSpacesCount,
+                backupName
+            )
+        case .failure(let error):
+            resetWallpaperIndexBackupURL = nil
+            resetWallpaperIndexResultTitle = t("settings.resetWallpaperIndex.failedTitle")
+            resetWallpaperIndexResultMessage = error.localizedDescription
+        }
+        showResetWallpaperIndexResult = true
     }
 
     /// 导出结果弹窗按钮：成功时附加「在 Finder 中显示」

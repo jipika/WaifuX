@@ -355,6 +355,55 @@ class SettingsViewModel: ObservableObject {
         }
     }
 
+    /// 系统墙纸索引（`Store/Index.plist`）的只读诊断状态。
+    @Published var wallpaperIndexStatus: SystemWallpaperIndexMaintenance.Status?
+    @Published var isResettingWallpaperIndex = false
+    private var wallpaperIndexProbeGeneration: UInt64 = 0
+
+    /// 后台只读读取系统墙纸索引的 `Spaces` 数量和体积，避免阻塞设置页主线程。
+    func refreshWallpaperIndexStatus() {
+        wallpaperIndexProbeGeneration &+= 1
+        let generation = wallpaperIndexProbeGeneration
+        Task(priority: .utility) {
+            let status = await Task.detached(priority: .utility) {
+                SystemWallpaperIndexMaintenance.inspect()
+            }.value
+            guard !Task.isCancelled,
+                  generation == wallpaperIndexProbeGeneration else { return }
+            wallpaperIndexStatus = status
+        }
+    }
+
+    /// 仅由用户在设置页二次确认后调用：备份并删除系统 `Index.plist`，安全重启单一 `WallpaperAgent`。
+    func resetSystemWallpaperIndex() async -> Result<SystemWallpaperIndexMaintenance.ResetResult, Error> {
+        guard !isResettingWallpaperIndex else {
+            return .failure(SystemWallpaperIndexMaintenance.ResetError.isolatedTestBlocked)
+        }
+        isResettingWallpaperIndex = true
+        defer { isResettingWallpaperIndex = false }
+        let result: Result<SystemWallpaperIndexMaintenance.ResetResult, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let outcome = try SystemWallpaperIndexMaintenance.resetForUserAction()
+                return .success(outcome)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        if case .success(let outcome) = result {
+            AppLogger.info(.wallpaper, "用户手动重置系统墙纸索引", metadata: [
+                "previousSpaces": outcome.previousSpacesCount,
+                "previousBytes": outcome.previousFileSizeBytes,
+                "agentRestarted": outcome.agentRestarted,
+                "backupPath": outcome.backupURL?.path ?? ""
+            ])
+            try? await Task.sleep(for: .milliseconds(1500))
+            refreshWallpaperIndexStatus()
+        } else if case .failure(let error) = result {
+            AppLogger.error(.wallpaper, "重置系统墙纸索引失败", metadata: ["error": error.localizedDescription])
+        }
+        return result
+    }
+
     /// 壁纸扩展守护（keeper）开关。默认开启：App 退出后由 LaunchAgent 常驻守卫，
     /// 扩展被 pkd 清杀时自动重新注册拉载（详见 WallpaperExtensionKeeper 顶部注释）。
     @Published var wallpaperExtensionKeeperEnabled = true {

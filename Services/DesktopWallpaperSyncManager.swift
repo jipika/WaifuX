@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 
 /// 旧的路径只是恢复线索。一个新请求即使选回同一个作品，也不能复用上个请求的写入权限。
 struct DesktopPosterRegistration: Equatable {
@@ -37,6 +38,91 @@ struct DesktopReadbackPolicy {
     }
 }
 
+/// 系统壁纸写入的空间安全策略（纯逻辑，供隔离回归单测）：
+/// macOS 不会回收写入 `Store/Index.plist -> Spaces` 的历史临时全屏 Space UUID；
+/// 任何全屏/分屏/系统 Space（`type != 0`）写入都会让 `Index.plist` 单调膨胀，
+/// 最终导致调度中心（三指上滑）时 `WallpaperAgent` 全量编解码与日志风暴飙高 CPU。
+enum DesktopSpaceWriteDecision: Equatable, Sendable {
+    /// 允许使用 `NSWorkspaceDesktopImageAllSpacesKey` 批量同步（仅当所有托管显示器上
+    /// 全部 Space 均为普通用户桌面 `type == 0`，且目标屏存在 ≥ 2 个桌面 Space 时）。
+    case allSpaces
+    /// 仅写当前激活的普通桌面 Space（禁止带 `NSWorkspaceDesktopImageAllSpacesKey`）。
+    case currentSpaceOnly
+    /// 当前目标屏处于全屏/分屏/系统 Space（`type != 0`），延迟写入，等切回用户桌面再同步。
+    case deferOffDesktop
+}
+
+enum DesktopSpaceWritePolicy {
+    static let userSpaceType = 0
+
+    static func decide(
+        rows: [[String: Any]]?,
+        displayUUID: String?,
+        preferAllSpaces: Bool
+    ) -> DesktopSpaceWriteDecision {
+        guard let rows, !rows.isEmpty else {
+            // SkyLight 不可用时对全空间选项 fail-closed，只写当前 Space，避免向全屏空间扩散。
+            return .currentSpaceOnly
+        }
+        guard let targetRow = matchingDisplayRow(in: rows, displayUUID: displayUUID) else {
+            return .currentSpaceOnly
+        }
+        guard let currentSpace = targetRow["Current Space"] as? [String: Any],
+              spaceType(of: currentSpace) == userSpaceType else {
+            return .deferOffDesktop
+        }
+        guard preferAllSpaces else {
+            return .currentSpaceOnly
+        }
+        guard allManagedSpacesAreUserDesktops(in: rows),
+              let targetSpaces = targetRow["Spaces"] as? [[String: Any]],
+              targetSpaces.count >= 2 else {
+            return .currentSpaceOnly
+        }
+        return .allSpaces
+    }
+
+    private static func matchingDisplayRow(
+        in rows: [[String: Any]],
+        displayUUID: String?
+    ) -> [String: Any]? {
+        if let displayUUID, !displayUUID.isEmpty,
+           let matched = rows.first(where: {
+               ($0["Display Identifier"] as? String)?.caseInsensitiveCompare(displayUUID) == .orderedSame
+           }) {
+            return matched
+        }
+        // 关闭「显示器具有单独的空间」时，SkyLight 仅返回一条 Display Identifier == "Main" 的共享记录。
+        if rows.count == 1,
+           (rows[0]["Display Identifier"] as? String)?.caseInsensitiveCompare("Main") == .orderedSame {
+            return rows[0]
+        }
+        return nil
+    }
+
+    private static func allManagedSpacesAreUserDesktops(in rows: [[String: Any]]) -> Bool {
+        for row in rows {
+            guard let currentSpace = row["Current Space"] as? [String: Any],
+                  spaceType(of: currentSpace) == userSpaceType,
+                  let spaces = row["Spaces"] as? [[String: Any]],
+                  !spaces.isEmpty else {
+                return false
+            }
+            if spaces.contains(where: { spaceType(of: $0) != userSpaceType }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func spaceType(of space: [String: Any]) -> Int? {
+        if let number = space["type"] as? NSNumber {
+            return number.intValue
+        }
+        return space["type"] as? Int
+    }
+}
+
 /// 桌面壁纸跨 Space 同步管理器
 ///
 /// macOS 的 `NSWorkspace.setDesktopImageURL` 默认只更新当前 active Space 的壁纸。
@@ -66,6 +152,10 @@ final class DesktopWallpaperSyncManager {
 
     private func cancelCheck(_ id: String) {
         checks.removeValue(forKey: id)?.task.cancel()
+    }
+
+    func cancelWriteCheck(for screen: NSScreen) {
+        cancelCheck(screen.wallpaperScreenIdentifier)
     }
 
     func isRegisteredDesktopCopy(_ url: URL) -> Bool {
@@ -101,7 +191,8 @@ final class DesktopWallpaperSyncManager {
             while !Task.isCancelled {
                 let generation = WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id)
                 guard target.matches(generation: generation, fingerprint: screen.wallpaperScreenFingerprint),
-                      isCurrent(), Self.permitsWrite(to: screen) else { return false }
+                      isCurrent(), Self.permitsWrite(to: screen),
+                      Self.allowsCurrentSpaceWrite(for: screen) else { return false }
                 let actual = workspace.desktopImageURL(for: screen)
                 switch policy.next(elapsed: start.duration(to: .now), matches: Self.desktopPathsMatch(actual, url),
                                    current: !Task.isCancelled) {
@@ -143,7 +234,8 @@ final class DesktopWallpaperSyncManager {
             }
             return !Task.isCancelled && zip(screens, pending).allSatisfy { screen, check in
                 let id = screen.wallpaperScreenIdentifier
-                return checks[id]?.token == check.token && Self.permitsWrite(to: screen) && check.target.matches(
+                return checks[id]?.token == check.token && Self.permitsWrite(to: screen)
+                    && Self.allowsCurrentSpaceWrite(for: screen) && check.target.matches(
                     generation: WallpaperCrossTypeTransitionCoordinator.shared.generation(for: id),
                     fingerprint: screen.wallpaperScreenFingerprint)
                     && Self.desktopPathsMatch(NSWorkspace.shared.desktopImageURL(for: screen), url)
@@ -164,12 +256,54 @@ final class DesktopWallpaperSyncManager {
             forFingerprint: screen.wallpaperScreenFingerprint) != nil && !WallpaperEngineXBridge.shared.isManaging(screen: screen)
             && !VideoWallpaperManager.shared.hasActiveWallpaper(on: screen)
     }
+
+    private static let skyLightLibrary = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+
+    /// 只读查询 SkyLight 托管空间拓扑，决定本次系统壁纸写入模式。
+    /// 绝不修改或触碰 `Store/Index.plist`。
+    static func spaceWriteDecision(for screen: NSScreen, preferAllSpaces: Bool) -> DesktopSpaceWriteDecision {
+        guard let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+              displayID != 0,
+              let library = skyLightLibrary,
+              let uuidAddress = dlsym(library, "CGDisplayCreateUUIDFromDisplayID"),
+              let mainAddress = dlsym(library, "CGSMainConnectionID"),
+              let spacesAddress = dlsym(library, "CGSCopyManagedDisplaySpaces") else {
+            return DesktopSpaceWritePolicy.decide(rows: nil, displayUUID: nil, preferAllSpaces: preferAllSpaces)
+        }
+        let makeUUID = unsafeBitCast(uuidAddress, to: (@convention(c) (UInt32) -> UnsafeRawPointer?).self)
+        let displayUUID: String?
+        if let pointer = makeUUID(displayID) {
+            let uuid = Unmanaged<CFUUID>.fromOpaque(pointer).takeRetainedValue()
+            displayUUID = CFUUIDCreateString(nil, uuid) as String
+        } else {
+            displayUUID = nil
+        }
+        let main = unsafeBitCast(mainAddress, to: (@convention(c) () -> UInt32).self)
+        let spaces = unsafeBitCast(spacesAddress, to: (@convention(c) (UInt32) -> UnsafeRawPointer?).self)
+        let rows: [[String: Any]]?
+        if let pointer = spaces(main()) {
+            rows = Unmanaged<AnyObject>.fromOpaque(pointer).takeRetainedValue() as? [[String: Any]]
+        } else {
+            rows = nil
+        }
+        return DesktopSpaceWritePolicy.decide(
+            rows: rows,
+            displayUUID: displayUUID,
+            preferAllSpaces: preferAllSpaces
+        )
+    }
+
+    static func allowsCurrentSpaceWrite(for screen: NSScreen) -> Bool {
+        spaceWriteDecision(for: screen, preferAllSpaces: false) != .deferOffDesktop
+    }
     private var staticSourceByFingerprint: [String: URL] = [:]
     private var cropTasks: [String: Task<Void, Never>] = [:]
     private var cropGenerations: [String: UUID] = [:]
     private static let sourceStateKey = "desktop_wallpaper_static_sources_v1"
     /// 每个物理显示器指纹最后设置的静态壁纸 URL，用于外接屏重连后 screenID 变化时恢复。
     private var lastSetImageURLByFingerprint: [String: URL] = [:]
+    private var lastPersistedSourceData: Data?
+    private var lastPersistedFingerprintJSON: String?
 
     /// 每个屏幕最后设置的选项
     private var lastOptionsByScreen: [String: [NSWorkspace.DesktopImageOptionKey: Any]] = [:]
@@ -658,19 +792,33 @@ final class DesktopWallpaperSyncManager {
     }
 
     private func persistFingerprintState() {
-        if let data = try? JSONEncoder().encode(staticSourceByFingerprint) {
+        var didWritePreferences = false
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(staticSourceByFingerprint), data != lastPersistedSourceData {
             WaifuXPreferences.shared.set(data, forKey: Self.sourceStateKey)
+            lastPersistedSourceData = data
+            didWritePreferences = true
         }
         let fpDict = lastSetImageURLByFingerprint.mapValues { $0.absoluteString }
         if fpDict.isEmpty {
-            WaifuXPreferences.shared.removeObject(forKey: Self.fingerprintStateKey)
-        } else if let data = try? JSONSerialization.data(withJSONObject: fpDict),
-                  let str = String(data: data, encoding: .utf8) {
+            if lastPersistedFingerprintJSON != "" {
+                WaifuXPreferences.shared.removeObject(forKey: Self.fingerprintStateKey)
+                lastPersistedFingerprintJSON = ""
+                didWritePreferences = true
+            }
+        } else if let data = try? JSONSerialization.data(withJSONObject: fpDict, options: [.sortedKeys]),
+                  let str = String(data: data, encoding: .utf8),
+                  str != lastPersistedFingerprintJSON {
             WaifuXPreferences.shared.set(str, forKey: Self.fingerprintStateKey)
+            lastPersistedFingerprintJSON = str
+            didWritePreferences = true
         }
         // Static wallpaper changes have no video/overlay event when system sync
         // is enabled. Publish after updating the maps so Helper followers see it.
-        NotificationCenter.default.post(name: Self.registrationDidChangeNotification, object: self)
+        if didWritePreferences {
+            NotificationCenter.default.post(name: Self.registrationDidChangeNotification, object: self)
+        }
     }
 
     private func loadFingerprintState() {
@@ -810,6 +958,16 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
 
+            // 全屏 / 分屏 / 系统 Space（type != 0）禁止写系统壁纸，避免永久写入临时 Space UUID。
+            guard Self.allowsCurrentSpaceWrite(for: screen) else {
+                cancelCheck(screenID)
+                continue
+            }
+            // 被动同步（切空间 / 多屏激活）绝不广播全空间，且当前桌面已匹配时直接跳过，
+            // 避免多屏切回 WaifuX 时反复触发 WallpaperImageExtension 重载与读回超时循环。
+            let isPassiveSync = (source == "spaceChange" || source == "appActivation")
+            let preferAllSpaces = !isPassiveSync
+
             guard canReplayRegistration(on: screen) else { continue }
             // 切 Space 的延迟同步不能抢走首帧屏障正在等的同一笔写入。
             if let check = checks[screenID], check.pending, !check.task.isCancelled,
@@ -823,9 +981,9 @@ final class DesktopWallpaperSyncManager {
                 // ⚠️ 动态锁屏启用时跳过 poster 同步，避免触发 setDesktopImageURL 导致系统重置扩展选择
                 if shouldSkipStaticDesktopWrites {
                     print("[DesktopWallpaperSyncManager] [\(source)] 🔒 动态锁屏已启用，跳过 poster 同步 for screen \(screen.localizedName)")
-                } else if source == "spaceChange",
+                } else if isPassiveSync,
                           Self.desktopPathsMatch(workspace.desktopImageURL(for: screen), posterURL) {
-                    // 当前 Space 已与目标底图一致（NSWorkspaceDesktopImageAllSpacesKey 已生效），避免切 Space 重复写入。
+                    // 当前 Space 已与目标底图一致，避免切 Space / 多屏激活重复写入。
                 } else {
                     do {
                         let writeStart = Date()
@@ -834,7 +992,9 @@ final class DesktopWallpaperSyncManager {
                             .imageScaling: NSNumber(value: NSImageScaling.scaleProportionallyUpOrDown.rawValue),
                             .allowClipping: true
                         ]
-                        try workspace.setDesktopImageURLForAllSpaces(posterURL, for: screen, options: fillOptions)
+                        try workspace.setDesktopImageURLForAllSpaces(
+                            posterURL, for: screen, options: fillOptions, preferAllSpaces: preferAllSpaces
+                        )
                         syncWrites += 1
                         let elapsedMS = Date().timeIntervalSince(writeStart) * 1000
                         if elapsedMS >= 250 {
@@ -870,6 +1030,10 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
             if let sourceURL = WallpaperScreenIdentity.value(in: staticSourceByFingerprint, forFingerprint: fingerprint) {
+                if isPassiveSync,
+                   Self.desktopPathsMatch(workspace.desktopImageURL(for: screen), registeredURL) {
+                    continue
+                }
                 let expectedSettings = DisplayCropSettingsStore.shared.settings(for: screen)
                 cropTasks[screenID]?.cancel()
                 let generation = UUID()
@@ -887,6 +1051,7 @@ final class DesktopWallpaperSyncManager {
                           NSScreen.screens.contains(where: { $0.wallpaperScreenIdentifier == screenID }),
                           VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled,
                           !VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection,
+                          Self.allowsCurrentSpaceWrite(for: screen),
                           !VideoWallpaperManager.shared.hasActiveWallpaper(on: screen),
                           !WallpaperEngineXBridge.shared.isManaging(screen: screen),
                           !StaticImageWallpaperOverlayManager.shared.hasActiveWallpaper(on: [screen]) else { return }
@@ -899,10 +1064,18 @@ final class DesktopWallpaperSyncManager {
                               DisplayCropSettingsStore.shared.settings(for: screen) == expectedSettings,
                               VideoWallpaperManager.shared.isSystemWallpaperSyncEnabled,
                               !VideoWallpaperManager.shared.shouldPreserveLockScreenWallpaperSelection,
+                              Self.allowsCurrentSpaceWrite(for: screen),
                               !VideoWallpaperManager.shared.hasActiveWallpaper(on: screen),
                               !WallpaperEngineXBridge.shared.isManaging(screen: screen),
                               !StaticImageWallpaperOverlayManager.shared.hasActiveWallpaper(on: [screen]) else { return }
-                        try NSWorkspace.shared.setDesktopImageURLForAllSpaces(prepared.url, for: screen, options: prepared.options)
+                        if isPassiveSync,
+                           Self.desktopPathsMatch(NSWorkspace.shared.desktopImageURL(for: screen), prepared.url) {
+                            return
+                        }
+                        try NSWorkspace.shared.setDesktopImageURLForAllSpaces(
+                            prepared.url, for: screen, options: prepared.options,
+                            preferAllSpaces: preferAllSpaces
+                        )
                         self.registerWallpaperSet(prepared.url, for: screen, options: prepared.options, sourceURL: sourceURL)
                     } catch is CancellationError {
                     } catch {
@@ -930,7 +1103,7 @@ final class DesktopWallpaperSyncManager {
                 continue
             }
 
-            if source == "spaceChange",
+            if isPassiveSync,
                Self.desktopPathsMatch(workspace.desktopImageURL(for: screen), url) {
                 continue
             }
@@ -946,7 +1119,9 @@ final class DesktopWallpaperSyncManager {
                     )
                     ?? (url.pathComponents.contains("DisplayLayouts") ? [
                         .imageScaling: NSNumber(value: NSImageScaling.scaleAxesIndependently.rawValue), .allowClipping: false] : [:])
-                try workspace.setDesktopImageURLForAllSpaces(url, for: screen, options: options)
+                try workspace.setDesktopImageURLForAllSpaces(
+                    url, for: screen, options: options, preferAllSpaces: preferAllSpaces
+                )
                 syncWrites += 1
                 let elapsedMS = Date().timeIntervalSince(writeStart) * 1000
                 if elapsedMS >= 250 {

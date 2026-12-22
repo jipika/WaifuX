@@ -430,6 +430,9 @@ final class DynamicWallpaperAutoPauseManager {
     }
 
     @objc private func handleWorkspaceApplicationLifecycleChange(_ notification: Notification) {
+        // 任意应用启动或退出时立即使运行中应用身份缓存失效，保证下次自动暂停检测拿到最新 PID。
+        cachedRunningApplicationIdentities = nil
+        cachedRunningApplicationsUpdatedAt = 0
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               WallpaperAutoPauseApplicationIdentity.isWindowEffectOverlayApplication(app.bundleIdentifier) else {
             return
@@ -1296,13 +1299,30 @@ final class DynamicWallpaperAutoPauseManager {
         return WallpaperAutoPauseApplicationIdentity.shouldInspectForeground(frontmostApp.bundleIdentifier)
     }
 
+    private var cachedRunningApplicationIdentities: [(bundleIdentifier: String?, processIdentifier: pid_t)]?
+    private var cachedRunningApplicationsUpdatedAt: TimeInterval = 0
+    private static let runningApplicationsCacheTTL: TimeInterval = 5.0
+
     /// Capture app identities once on the main actor for each existing window
-    /// check. The background queue uses only this snapshot, with no extra poll.
+    /// check. Caches `NSWorkspace.runningApplications` across polls (invalidated
+    /// immediately on app launch/terminate notifications, with a short TTL safety
+    /// net) to avoid synchronous LaunchServices XPC on every auto-pause tick.
     private func autoPauseExcludedProcessIDs() -> Set<pid_t> {
-        WallpaperAutoPauseApplicationIdentity.excludedProcessIDs(
-            applications: NSWorkspace.shared.runningApplications.map {
+        let now = ProcessInfo.processInfo.systemUptime
+        let applications: [(bundleIdentifier: String?, processIdentifier: pid_t)]
+        if let cached = cachedRunningApplicationIdentities,
+           now - cachedRunningApplicationsUpdatedAt < Self.runningApplicationsCacheTTL {
+            applications = cached
+        } else {
+            let fresh = NSWorkspace.shared.runningApplications.map {
                 (bundleIdentifier: $0.bundleIdentifier, processIdentifier: $0.processIdentifier)
-            },
+            }
+            cachedRunningApplicationIdentities = fresh
+            cachedRunningApplicationsUpdatedAt = now
+            applications = fresh
+        }
+        return WallpaperAutoPauseApplicationIdentity.excludedProcessIDs(
+            applications: applications,
             currentProcessIdentifier: ProcessInfo.processInfo.processIdentifier,
             rendererProcessIDs: WallpaperEngineXBridge.shared.autoPauseRendererProcessIDs
         )

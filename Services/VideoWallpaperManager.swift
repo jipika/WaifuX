@@ -791,6 +791,19 @@ final class VideoWallpaperManager: ObservableObject {
         for screen in targets {
             let screenID = screen.wallpaperScreenIdentifier
             if let entry = existingVideoWindowEntry(for: screen) {
+                // 跨类型预热或尚无首帧的初始窗口不能被提前抬到可见，
+                // 否则会覆盖旧 Scene/Web 或直接暴露纯黑底色。
+                if pendingCrossTypeVideoScreenIDs.contains(entry.screenID)
+                    || pendingCrossTypeVideoScreenIDs.contains(screenID) {
+                    continue
+                }
+                if let container = entry.window.contentView as? WallpaperVideoContainerView,
+                   let player = players[entry.screenID] ?? players[screenID],
+                   playerItemObservers[entry.screenID] != nil,
+                   !container.playerLayer.isReadyForDisplay,
+                   player.currentItem?.status != .readyToPlay {
+                    continue
+                }
                 synchronizeWindow(entry.window, to: screen)
                 Self.revealDesktopWallpaperWindow(entry.window)
                 if let container = entry.window.contentView as? WallpaperVideoContainerView,
@@ -2464,14 +2477,22 @@ final class VideoWallpaperManager: ObservableObject {
         )
         DesktopWallpaperSyncManager.shared.captureOriginalSystemWallpaperIfNeeded(for: captureScreens)
 
-        // Scene/Web/独立静态图 → 视频：旧内容保留到新视频首帧就绪后再无黑场提交。
-        // 视频 → 视频不走跨类型标记：由 per-screen replacement / global stage 保留旧 AVPlayer 窗口。
-        // 若误把旧视频标成 cross-type，stage 失败 teardown 后 createWindow 会 alpha=1 露黑窗。
+        // Scene/Web/独立静态图 → 视频：
+        // - 若关闭动态锁屏且有本地 poster 且开启系统壁纸同步，下面会先写静态底图并暴露桌面
+        //   0.6s 供菜单栏采样，此时必须先停掉旧 Scene/Web 让桌面静态帧可见；
+        // - 否则（例如开启了动态锁屏或无可用 poster）不存在前置桌面采样窗口期，必须保留旧
+        //   Scene/Web/静态叠加到新视频首帧就绪后再交接，避免提前杀旧渲染器导致黑屏。
+        let willPerformDesktopSamplingBeforeWindow = !animatedTransition
+            && !shouldSkipStaticPosterForDynamicLockScreen
+            && isSystemWallpaperSyncEnabled
+            && (posterURL?.isFileURL == true)
+        let preserveExternalUntilVideoReady = requestedAnimatedTransition
+            && !willPerformDesktopSamplingBeforeWindow
         for screen in captureScreens {
             let screenID = screen.wallpaperScreenIdentifier
             let hasExternalRenderer = WallpaperEngineXBridge.shared.hasLivePresentation(on: screen)
             let hasStaticOverlay = StaticImageWallpaperOverlayManager.shared.hasActiveWallpaper(on: [screen])
-            if animatedTransition && (hasExternalRenderer || hasStaticOverlay) {
+            if preserveExternalUntilVideoReady && (hasExternalRenderer || hasStaticOverlay) {
                 pendingCrossTypeVideoScreenIDs.insert(screenID)
                 if hasStaticOverlay {
                     StaticImageWallpaperOverlayManager.shared.keepPresentationFront(on: [screen])
@@ -6623,13 +6644,16 @@ final class VideoWallpaperManager: ObservableObject {
     }
 
     /// 进入采样保持：复用窗改成非不透明 + 0.99999（视觉无差别），桌面层不被挂起。
+    /// 若窗口仍在跨类型预热隐藏态（alpha=0），仅切非不透明，留给 reveal 按 isOpaque=false 淡入到 0.99999。
     @discardableResult
     private func beginVideoSamplingHold(screenID: String) -> UUID {
         let token = UUID()
         videoSamplingHoldTokens[screenID] = token
         if let window = windows[screenID] {
             window.isOpaque = false
-            window.alphaValue = Self.videoSamplingWindowAlpha
+            if !pendingCrossTypeVideoScreenIDs.contains(screenID), window.alphaValue >= 0.01 {
+                window.alphaValue = Self.videoSamplingWindowAlpha
+            }
         }
         return token
     }
@@ -10526,9 +10550,9 @@ final class VideoWallpaperManager: ObservableObject {
         // 菜单栏/非 key 时只 orderBack 仍可能拿不到 surface，需 orderFrontRegardless
         // 再压回 desktop 层，否则 isReadyForDisplay 一直不来，表现为“要点一下才变”。
         let isCrossTypeWarmup = pendingCrossTypeVideoScreenIDs.contains(screenID)
-        // 预热期 alpha=0（完全隐藏），首帧就绪后直接 alpha=1 reveal。
-        // 不再用 0.02 半透明维持合成——桌面已在切换前写好并采样完毕。
-        window.alphaValue = isCrossTypeWarmup ? 1 : 0
+        // 预热期统一 alpha=0（完全隐藏），避免 orderFrontRegardless 时把黑窗闪到旧 Scene/Web 上方；
+        // 首帧就绪后由 presentPreparedVideo / commitPreparedContent 正式 reveal。
+        window.alphaValue = 0
         window.orderFrontRegardless()
         window.orderBack(nil)
         window.displayIfNeeded()
@@ -10581,14 +10605,25 @@ final class VideoWallpaperManager: ObservableObject {
                     self.teardownWindow(for: screenID)
                     return
                 }
-                await WallpaperCrossTypeTransitionCoordinator.shared.commitPreparedContent(on: [transitionScreen]) {
-                    await WallpaperEngineXBridge.shared.ensureStoppedForNonCLIWallpaperForTransition(
-                        for: transitionScreen
-                    )
-                    StaticImageWallpaperOverlayManager.shared.clearState(for: transitionScreen)
-                    Self.revealDesktopWallpaperWindow(window)
-                    window.orderFrontRegardless()
+                let activeToken = self.videoSamplingOwnershipByScreen[screenID].flatMap {
+                    WallpaperCrossTypeTransitionCoordinator.shared.isCurrent($0, on: transitionScreen) ? $0 : nil
                 }
+                await WallpaperCrossTypeTransitionCoordinator.shared.commitPreparedContent(
+                    on: [transitionScreen],
+                    requestToken: activeToken,
+                    revealPreparedContent: {
+                        Self.revealDesktopWallpaperWindow(window)
+                    },
+                    teardownOldContent: {
+                        await WallpaperEngineXBridge.shared.ensureStoppedForNonCLIWallpaperForTransition(
+                            for: transitionScreen
+                        )
+                        StaticImageWallpaperOverlayManager.shared.clearState(for: transitionScreen)
+                        window.orderFrontRegardless()
+                        window.orderBack(nil)
+                    }
+                )
+                guard self.windows[screenID] === window else { return }
                 self.presentedVideoScreenIDs.insert(screenID)
                 self.scheduleDisplaySwitchStableRelease(screenID: screenID, reason: "crossTypeVideoReady")
                 return
@@ -10614,11 +10649,17 @@ final class VideoWallpaperManager: ObservableObject {
         let warmupVolume = volumeByScreen[screenID] ?? volume
         applyPlayerAudioPolicy(player, muted: isMuted, volume: warmupVolume)
         if !isSharedWarmupFollower {
-            // 菜单栏切换时 isReadyForDisplay / preroll 回调可能长期不来。
-            // 短延迟强制 reveal，避免一直停在旧采样直到用户点一下其它 App。
+            // 菜单栏切换时 isReadyForDisplay 回调可能延迟。仅在已有可显示帧或媒体已
+            // readyToPlay 时才走 0.18s 短延迟强制 reveal；禁止在媒体未就绪/失败时把
+            // 纯黑窗口抬到不透明并提前掐断失败检测。
             if !isCrossTypeWarmup {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak containerView, weak player, weak window] in
                     Task { @MainActor in
+                        guard let self, let containerView, let player, let window,
+                              self.playerItemObserverTokens[screenID] == readinessToken,
+                              self.windows[screenID] === window else { return }
+                        guard containerView.playerLayer.isReadyForDisplay
+                                || player.currentItem?.status == .readyToPlay else { return }
                         await presentPreparedVideo()
                     }
                 }
@@ -10631,11 +10672,20 @@ final class VideoWallpaperManager: ObservableObject {
                           self.windows[screenID] === window else { return }
                     if let currentItem = player.currentItem {
                         if currentItem.status == .failed {
+                            self.playerItemObservers[screenID]?.invalidate()
+                            self.playerItemObservers.removeValue(forKey: screenID)
+                            self.playerItemObserverTokens.removeValue(forKey: screenID)
+                            self.fadeInTimeouts[screenID]?.cancel()
+                            self.fadeInTimeouts.removeValue(forKey: screenID)
+                            let wasCrossType = self.pendingCrossTypeVideoScreenIDs.remove(screenID) != nil
                             AppLogger.error(.wallpaper, "Video warmup item failed", metadata: [
                                 "screenID": screenID,
                                 "video": videoURL.lastPathComponent,
+                                "crossType": wasCrossType,
                                 "error": currentItem.error?.localizedDescription ?? "nil"
                             ])
+                            // 解码失败绝不抬出纯黑窗口：直接拆除失败窗，跨类型路径保留旧壁纸可见。
+                            self.teardownWindow(for: screenID)
                             return
                         }
                         if currentItem.status == .readyToPlay {
@@ -10648,6 +10698,7 @@ final class VideoWallpaperManager: ObservableObject {
                                 atRate: Float(self.playbackRate(forScreenID: screenID))
                             ) { success in
                                 Task { @MainActor in
+                                    guard player.currentItem?.status != .failed else { return }
                                     // preroll 失败也强制 reveal：菜单栏路径上 success=false 很常见，
                                     // 继续等 isReadyForDisplay 会卡到用户点一下才动。
                                     await presentPreparedVideo()
@@ -10707,6 +10758,17 @@ final class VideoWallpaperManager: ObservableObject {
                 ])
                 self.teardownWindow(for: screenID)
                 NSLog("[VideoWallpaperManager] Cross-type video first-frame timeout on \(screenID); old wallpaper kept visible")
+                return
+            }
+            if player.currentItem?.status == .failed || components.item.status == .failed {
+                AppLogger.error(.wallpaper, "Video first-frame timeout with failed item; aborting reveal", metadata: [
+                    "screenID": screenID,
+                    "video": videoURL.lastPathComponent,
+                    "itemError": player.currentItem?.error?.localizedDescription
+                        ?? components.item.error?.localizedDescription
+                        ?? "nil"
+                ])
+                self.teardownWindow(for: screenID)
                 return
             }
             // 超时兜底。全局手动暂停时仍保留封面，避免新播放器尚未
@@ -11631,6 +11693,7 @@ final class WallpaperCrossTypeTransitionCoordinator {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
+        window.isExcludedFromWindowsMenu = true
         window.setFrame(screen.frame, display: false)
 
         let contentView = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -12738,13 +12801,15 @@ extension NSWorkspace {
         rawValue: "NSWorkspaceDesktopImageAllSpacesKey"
     )
 
-    /// 设置桌面壁纸到指定屏幕的**所有 Spaces**（而不仅是当前 active Space）。
-    /// 无需用户在系统设置中开启「在所有空间显示」，AppKit 会按所有 Space UUID 逐一写入，
-    /// 并配合 `DesktopWallpaperSyncManager` 兜底新创建的 Space。
+    /// 设置桌面壁纸到指定屏幕的**用户桌面 Spaces**（禁止向全屏/分屏/系统 Space 写入）。
+    /// 仅当所有托管显示器上全部 Space 均为普通用户桌面且目标屏存在多个桌面 Space 时，
+    /// 才附带 `NSWorkspaceDesktopImageAllSpacesKey` 批量写入；其余情况降级为当前单 Space 写入，
+    /// 目标屏处于非用户 Space 时延迟写入，待切回普通桌面 Space 后由 `DesktopWallpaperSyncManager` 补同步。
     @MainActor
     func setDesktopImageURLForAllSpaces(_ url: URL, for screen: NSScreen,
                                         options: [DesktopImageOptionKey: Any] = [:],
                                         restoringOriginal: Bool = false,
+                                        preferAllSpaces: Bool = true,
                                         isCurrent: @escaping @MainActor () -> Bool = { true }) throws {
         // Rendering opt-in for an isolated test never authorizes changing the
         // user's persisted system wallpaper or broadcasting production events.
@@ -12753,17 +12818,35 @@ extension NSWorkspace {
         guard restoringOriginal || (isCurrent() && DesktopWallpaperSyncManager.permitsWrite(to: screen)) else {
             throw CancellationError()
         }
+        let writeDecision = DesktopWallpaperSyncManager.spaceWriteDecision(
+            for: screen,
+            preferAllSpaces: preferAllSpaces
+        )
+        if writeDecision == .deferOffDesktop {
+            // 全屏 / 分屏 / 系统 Space 不写系统壁纸，避免把一次性 Space UUID 永久刻进 Index.plist。
+            // 保持正常返回，让调用方继续登记目标壁纸；切回普通桌面 Space 时由 DesktopWallpaperSyncManager 补同步。
+            if BackgroundRuntimeRole.isHelper {
+                DesktopWallpaperSyncManager.shared.cancelWriteCheck(for: screen)
+            }
+            return
+        }
         let before = desktopImageURL(for: screen)
-        var merged = options
-        merged[Self.desktopImageAllSpacesOptionKey] = NSNumber(value: true)
         var retried = false
-        do {
-            try setDesktopImageURL(url, for: screen, options: merged)
-        } catch {
-            // 非公开选项不受支持时仍可走公开的当前桌面接口。
-            guard !restoringOriginal, isCurrent(), DesktopWallpaperSyncManager.permitsWrite(to: screen) else { throw error }
+        if writeDecision == .allSpaces {
+            var merged = options
+            merged[Self.desktopImageAllSpacesOptionKey] = NSNumber(value: true)
+            do {
+                try setDesktopImageURL(url, for: screen, options: merged)
+            } catch {
+                // 非公开选项不受支持时仍可走公开的当前桌面接口。
+                guard !restoringOriginal, isCurrent(),
+                      DesktopWallpaperSyncManager.permitsWrite(to: screen),
+                      DesktopWallpaperSyncManager.allowsCurrentSpaceWrite(for: screen) else { throw error }
+                try setDesktopImageURL(url, for: screen, options: options)
+                retried = true
+            }
+        } else {
             try setDesktopImageURL(url, for: screen, options: options)
-            retried = true
         }
         if BackgroundRuntimeRole.isHelper, !restoringOriginal {
             DesktopWallpaperSyncManager.shared.monitorWrite(url, on: screen, options: options,

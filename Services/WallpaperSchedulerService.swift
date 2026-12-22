@@ -95,6 +95,14 @@ class WallpaperSchedulerService: ObservableObject {
     private var pendingManualGlobalRotation: PendingManualGlobalRotation?
     /// Blocks a timer callback while a user-initiated apply is committing.
     private var manualWallpaperApplyInFlight = false
+    /// Non-nil when a manual apply is scoped to specific screens (global sync off).
+    private var manualWallpaperApplyScreenIDs: Set<String>?
+
+    private func isManualWallpaperApplyInFlight(for screenID: String) -> Bool {
+        guard manualWallpaperApplyInFlight else { return false }
+        guard let scoped = manualWallpaperApplyScreenIDs else { return true }
+        return scoped.contains(screenID)
+    }
     /// Cached per-root health result; UI reads only this cache.
     /// Actual switches retain root and candidate/resource preflight checks.
     private var managedLibraryRootAvailability: (path: String, isAvailable: Bool)?
@@ -811,7 +819,7 @@ class WallpaperSchedulerService: ObservableObject {
             return
         }
         guard !isPreparingForProcessTermination else { return }
-        if case .onEnd? = requiredMode, manualWallpaperApplyInFlight {
+        if case .onEnd? = requiredMode, isManualWallpaperApplyInFlight(for: screenID) {
             print("\(logTag) Skipping on-end next for \(screenID): manual wallpaper setting in progress")
             return
         }
@@ -930,7 +938,7 @@ class WallpaperSchedulerService: ObservableObject {
             }
             guard !Task.isCancelled,
                   self.onEndSwitchGeneration == generation,
-                  !self.manualWallpaperApplyInFlight else {
+                  !self.isManualWallpaperApplyInFlight(for: screenID) else {
                 return
             }
             print("\(logTag) Applying next wallpaper '\(item.title)' (\(item.fileURL.lastPathComponent)) to screen \(screenID)")
@@ -941,7 +949,7 @@ class WallpaperSchedulerService: ObservableObject {
             )
             guard !Task.isCancelled,
                   self.onEndSwitchGeneration == generation,
-                  !self.manualWallpaperApplyInFlight else {
+                  !self.isManualWallpaperApplyInFlight(for: screenID) else {
                 return
             }
             if success {
@@ -962,7 +970,7 @@ class WallpaperSchedulerService: ObservableObject {
                     retryAttempts += 1
                     guard !Task.isCancelled,
                           self.onEndSwitchGeneration == generation,
-                          !self.manualWallpaperApplyInFlight else {
+                          !self.isManualWallpaperApplyInFlight(for: screenID) else {
                         return
                     }
                     guard let retryItem = selectNextItem(from: remaining, lastID: lastChangedItemID, screenID: screenID, order: order) else { break }
@@ -974,7 +982,7 @@ class WallpaperSchedulerService: ObservableObject {
                     )
                     guard !Task.isCancelled,
                           self.onEndSwitchGeneration == generation,
-                          !self.manualWallpaperApplyInFlight else {
+                          !self.isManualWallpaperApplyInFlight(for: screenID) else {
                         return
                     }
                     if retrySuccess {
@@ -1612,15 +1620,25 @@ class WallpaperSchedulerService: ObservableObject {
     /// 用户开始应用壁纸前调用：取消已经排队/在途的自动切换，避免它在用户操作
     /// 期间覆盖手动选择。成功/失败后的时间状态由 completeManualWallpaperApply 处理。
     @MainActor
-    func beginManualWallpaperApply() async {
+    func beginManualWallpaperApply(forScreenIDs targetScreenIDs: Set<String>? = nil) async {
         if BackgroundRuntimeRole.isRemoteUI {
             // UI 进程调用过 begin/complete，但事务门只活在 Helper 里；
             // 缺这条转发时 Helper 永远不置起 manualWallpaperApplyInFlight，
             // 定时 tick 有机会在用户手动设置过程中覆盖选择。
-            _ = try? await BackgroundRuntimeBridge.request("scheduler.beginManualApply", [:])
+            let payload: [String: Any]
+            if let targetScreenIDs, !targetScreenIDs.isEmpty {
+                payload = ["screenIDs": Array(targetScreenIDs)]
+            } else {
+                payload = [:]
+            }
+            _ = try? await BackgroundRuntimeBridge.request("scheduler.beginManualApply", payload)
             return
         }
         guard BackgroundRuntimeRole.isHelper else { return }
+
+        let scopedIDs: Set<String>? = (!config.isGlobalDisplaySyncEnabled && targetScreenIDs?.isEmpty == false)
+            ? targetScreenIDs
+            : nil
 
         var tasksToDrain: [Task<Void, Never>] = []
         if let unlockRotationTask { tasksToDrain.append(unlockRotationTask) }
@@ -1635,12 +1653,11 @@ class WallpaperSchedulerService: ObservableObject {
         if let displayModeTransitionTask {
             tasksToDrain.append(displayModeTransitionTask)
         }
-        tasksToDrain.append(contentsOf: onEndSwitchTasks.values)
 
         manualWallpaperApplyInFlight = true
+        manualWallpaperApplyScreenIDs = scopedIDs
         cancelDispatchTimer()
         cancelTimedRotation()
-        pendingOnEndSwitchScreenIDs.removeAll()
 
         globalRotationGeneration &+= 1
         globalRotationTask?.cancel()
@@ -1650,11 +1667,26 @@ class WallpaperSchedulerService: ObservableObject {
         displayModeTransitionGeneration &+= 1
         displayModeTransitionTask?.cancel()
         displayModeTransitionTask = nil
-        onEndSwitchGeneration &+= 1
-        onEndSwitchTasks.removeAll()
-        onEndSwitchInFlightScreens.removeAll()
-        onEndSwitchCooldownUntilByScreen.removeAll()
-        globalOnEndSwitchCooldownUntil = nil
+
+        if let scopedIDs {
+            for id in scopedIDs {
+                pendingOnEndSwitchScreenIDs.remove(id)
+                if let task = onEndSwitchTasks.removeValue(forKey: id) {
+                    tasksToDrain.append(task)
+                }
+                onEndSwitchInFlightScreens.remove(id)
+                onEndSwitchCooldownUntilByScreen.removeValue(forKey: id)
+            }
+        } else {
+            tasksToDrain.append(contentsOf: onEndSwitchTasks.values)
+            pendingOnEndSwitchScreenIDs.removeAll()
+            onEndSwitchGeneration &+= 1
+            onEndSwitchTasks.removeAll()
+            onEndSwitchInFlightScreens.removeAll()
+            onEndSwitchCooldownUntilByScreen.removeAll()
+            globalOnEndSwitchCooldownUntil = nil
+        }
+
         for task in tasksToDrain {
             task.cancel()
             await task.value
@@ -1677,6 +1709,7 @@ class WallpaperSchedulerService: ObservableObject {
         guard BackgroundRuntimeRole.isHelper else { return }
 
         manualWallpaperApplyInFlight = false
+        manualWallpaperApplyScreenIDs = nil
         guard success else {
             if isRunning {
                 scheduleNextChange()
@@ -1858,6 +1891,7 @@ class WallpaperSchedulerService: ObservableObject {
         }
 
         manualWallpaperApplyInFlight = false
+        manualWallpaperApplyScreenIDs = nil
         cancelTimedRotation()
         let now = Date()
         if config.isGlobalDisplaySyncEnabled {
@@ -3013,6 +3047,13 @@ class WallpaperSchedulerService: ObservableObject {
             unavailableSchedulableItemRetryAfter[item.id] = Date().addingTimeInterval(unavailableLibraryRetryDelay)
             AppLogger.error(.wallpaper, "onEnd 项文件缺失，移出本轮换池", metadata: ["item": item.fileURL.lastPathComponent])
             return false
+        } catch let error as VideoRepairService.RepairError {
+            unavailableSchedulableItemRetryAfter[item.id] = Date().addingTimeInterval(unavailableLibraryRetryDelay)
+            AppLogger.error(.wallpaper, "自动切换视频不可解码，移出本轮换池", metadata: [
+                "item": item.fileURL.lastPathComponent,
+                "error": error.localizedDescription
+            ])
+            return false
         } catch {
             AppLogger.error(.wallpaper, "onEnd applyItem 失败（将走重试）", metadata: [
                 "item": item.fileURL.lastPathComponent,
@@ -3102,6 +3143,13 @@ class WallpaperSchedulerService: ObservableObject {
         } catch LocalWallpaperApplyService.ApplyError.missingFile {
             unavailableSchedulableItemRetryAfter[item.id] = Date().addingTimeInterval(unavailableLibraryRetryDelay)
             print("\(logTag) Removed missing global item '\(item.title)' from this session's rotation pool")
+            return false
+        } catch let error as VideoRepairService.RepairError {
+            unavailableSchedulableItemRetryAfter[item.id] = Date().addingTimeInterval(unavailableLibraryRetryDelay)
+            AppLogger.error(.wallpaper, "全局自动切换视频不可解码，移出本轮换池", metadata: [
+                "item": item.fileURL.lastPathComponent,
+                "error": error.localizedDescription
+            ])
             return false
         } catch {
             print("\(logTag) Global apply failed for '\(item.title)': \(error.localizedDescription)")

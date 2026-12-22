@@ -38,48 +38,177 @@ enum VideoRepairService {
         }
     }
 
+    // MARK: - 解码探测缓存
+
+    private struct FileFingerprint: Hashable, Sendable {
+        let path: String
+        let size: Int64
+        let mtime: TimeInterval
+    }
+
+    private enum ProbeOutcome: Sendable {
+        case playable(URL)
+        case unplayable
+    }
+
+    /// 进程内探测缓存（键 = 标准化路径 + 文件大小 + 修改时间戳）：
+    /// - `.playable(url)` 表示 AVFoundation 已验证能真实解码出帧（可能是原文件或已修复副本），
+    ///   避免 LocalWallpaperApplyService 与 VideoWallpaperManager 双重探测，以及自动轮换重复命中开销。
+    /// - `.unplayable` 表示原文件不可解码且转封装修复无效，避免自动切换反复重跑 ffmpeg。
+    private actor ProbeCache {
+        private var entries: [FileFingerprint: ProbeOutcome] = [:]
+        private var order: [FileFingerprint] = []
+        private let maxEntries = 512
+
+        func cached(for key: FileFingerprint) -> ProbeOutcome? {
+            entries[key]
+        }
+
+        func store(_ value: ProbeOutcome, for key: FileFingerprint) {
+            if entries[key] == nil {
+                order.append(key)
+            }
+            entries[key] = value
+            while order.count > maxEntries {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private static let probeCache = ProbeCache()
+
+    private static func fileFingerprint(for url: URL) -> FileFingerprint? {
+        let path = url.standardizedFileURL.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return FileFingerprint(path: path, size: size, mtime: mtime)
+    }
+
     // MARK: - 对外入口
 
-    /// 返回一个 AVFoundation 可打开的视频 URL：源可播返回原 URL；不可播且可修复
-    /// 时返回缓存副本。文件不存在（交由上层既有守卫报「视频文件不存在」）与源在
-    /// 容器外的场景不参与修复。
+    /// 返回一个 AVFoundation 可打开且可真实解码出帧的视频 URL：源可播返回原 URL；
+    /// 不可播且可修复时返回缓存副本。文件不存在（交由上层既有守卫报「视频文件不存在」）
+    /// 与源在容器外的场景不参与修复。
     static func playableVideoURL(for original: URL) async throws -> URL {
         guard original.isFileURL else { return original }
         guard FileManager.default.fileExists(atPath: original.path) else { return original }
 
-        if await canAVFoundationOpen(original) {
+        let originalFingerprint = fileFingerprint(for: original)
+        if let originalFingerprint, let cached = await probeCache.cached(for: originalFingerprint) {
+            switch cached {
+            case .playable(let url):
+                if FileManager.default.fileExists(atPath: url.path) {
+                    return url
+                }
+            case .unplayable:
+                throw RepairError.stillUnplayable
+            }
+        }
+
+        if try await canAVFoundationOpen(original) {
+            if let originalFingerprint {
+                await probeCache.store(.playable(original), for: originalFingerprint)
+            }
             return original
         }
 
-        AppLogger.error(.wallpaper, "[VideoRepair] AVFoundation 无法打开壁纸视频，启动转封装修复", metadata: [
+        AppLogger.error(.wallpaper, "[VideoRepair] AVFoundation 无法解码壁纸视频，启动转封装修复", metadata: [
             "video": original.lastPathComponent,
             "path": original.path,
         ])
 
-        let repaired = try await remux(original: original)
-        guard await canAVFoundationOpen(repaired) else {
-            AppLogger.error(.wallpaper, "[VideoRepair] 转封装后仍不可播，放弃修复", metadata: [
+        let repaired: URL
+        do {
+            repaired = try await remux(original: original)
+        } catch let error as RepairError {
+            if case .ffmpegFailed = error, let originalFingerprint {
+                await probeCache.store(.unplayable, for: originalFingerprint)
+            }
+            throw error
+        }
+
+        guard try await canAVFoundationOpen(repaired) else {
+            try? FileManager.default.removeItem(at: repaired)
+            if let originalFingerprint {
+                await probeCache.store(.unplayable, for: originalFingerprint)
+            }
+            AppLogger.error(.wallpaper, "[VideoRepair] 转封装后仍无法解码，放弃修复", metadata: [
                 "video": original.lastPathComponent,
                 "repairedPath": repaired.path,
             ])
             throw RepairError.stillUnplayable
+        }
+        if let originalFingerprint {
+            await probeCache.store(.playable(repaired), for: originalFingerprint)
+        }
+        if let repairedFingerprint = fileFingerprint(for: repaired) {
+            await probeCache.store(.playable(repaired), for: repairedFingerprint)
         }
         return repaired
     }
 
     // MARK: - AVFoundation 可播性探测
 
-    private static func canAVFoundationOpen(_ url: URL) async -> Bool {
+    /// 仅用于在 `withTaskCancellationHandler` 中把线程安全的 `cancelAllCGImageGeneration()`
+    /// 转发给非 Sendable 的 `AVAssetImageGenerator`，满足 Swift 6 严格并发校验。
+    private final class ImageGeneratorCancelBox: @unchecked Sendable {
+        let generator: AVAssetImageGenerator
+        init(_ generator: AVAssetImageGenerator) { self.generator = generator }
+        func cancel() { generator.cancelAllCGImageGeneration() }
+    }
+
+    /// 不仅校验容器元数据（duration + video track），还校验轨道 `isDecodable` 并用
+    /// 64×64 小图探针验证 AVFoundation 确实能解出至少一帧；避免出现 moov 可读但
+    /// 编码格式/色度子采样不被系统支持（如 H.264 4:4:4 / 10-bit）时直接放行成黑屏。
+    private static func canAVFoundationOpen(_ url: URL) async throws -> Bool {
+        try Task.checkCancellation()
         let asset = AVURLAsset(url: url)
+        let duration: CMTime
         do {
-            let duration = try await asset.load(.duration)
+            duration = try await asset.load(.duration)
             guard duration.isNumeric, duration.seconds > 0 else { return false }
             let videoTracks = try await asset.loadTracks(withMediaType: .video)
-            guard videoTracks.first != nil else { return false }
-            return true
+            guard let firstTrack = videoTracks.first else { return false }
+            let isDecodable = try await firstTrack.load(.isDecodable)
+            guard isDecodable else { return false }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             return false
         }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 64, height: 64)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
+        let cancelBox = ImageGeneratorCancelBox(generator)
+
+        let fallbackSeconds = min(max(duration.seconds * 0.1, 0.0), 1.0)
+        let probeTimes: [CMTime] = fallbackSeconds > 0
+            ? [.zero, CMTime(seconds: fallbackSeconds, preferredTimescale: 600)]
+            : [.zero]
+
+        for probeTime in probeTimes {
+            try Task.checkCancellation()
+            do {
+                _ = try await withTaskCancellationHandler(operation: {
+                    try await cancelBox.generator.image(at: probeTime).image
+                }, onCancel: {
+                    cancelBox.cancel()
+                })
+                return true
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                continue
+            }
+        }
+        return false
     }
 
     // MARK: - 转封装产品缓存

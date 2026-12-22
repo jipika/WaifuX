@@ -87,12 +87,29 @@ enum LocalWallpaperApplyService {
             screens = NSScreen.screens
         }
         guard !screens.isEmpty else { return false }
+        let isSchedulerInitiated = options.reason.hasPrefix("scheduler") || options.reason.hasPrefix("globalScheduler")
+        let managesManualApplyLifecycle = !isSchedulerInitiated && !options.isGlobalTransaction
+        let targetScreenIDs = Set(screens.map(\.wallpaperScreenIdentifier))
+        var applySucceeded = false
+        if managesManualApplyLifecycle {
+            await WallpaperSchedulerService.shared.beginManualWallpaperApply(forScreenIDs: targetScreenIDs)
+        }
+        defer {
+            if managesManualApplyLifecycle {
+                WallpaperSchedulerService.shared.completeManualWallpaperApply(
+                    success: applySucceeded,
+                    screenIDs: targetScreenIDs
+                )
+            }
+        }
+        try Task.checkCancellation()
+
         let transitionToken: WallpaperCrossTypeTransitionCoordinator.RequestToken
         if let generations = options.wallpaperTransitionToken {
             let supplied = WallpaperCrossTypeTransitionCoordinator.RequestToken(generationsByScreen: generations)
             guard let token = WallpaperCrossTypeTransitionCoordinator.shared.subset(supplied, screens: screens) else {
                 throw GlobalWallpaperSyncCoordinator.WallpaperApplySupersededError(
-                    screenIDs: Set(screens.map(\.wallpaperScreenIdentifier)), requestToken: supplied
+                    screenIDs: targetScreenIDs, requestToken: supplied
                 )
             }
             transitionToken = token
@@ -107,22 +124,6 @@ enum LocalWallpaperApplyService {
         // 继续烘焙只浪费资源，失控时还会拖垮系统（2026-08-31 实测 16.4GB）。
         SceneOfflineBakeService.cancelRealtimeCompanionBake(reason: "apply:\(options.reason)")
 
-        let isSchedulerInitiated = options.reason.hasPrefix("scheduler") || options.reason.hasPrefix("globalScheduler")
-        let managesManualApplyLifecycle = !isSchedulerInitiated && !options.isGlobalTransaction
-        let targetScreenIDs = Set(screens.map(\.wallpaperScreenIdentifier))
-        var applySucceeded = false
-        if managesManualApplyLifecycle {
-            await WallpaperSchedulerService.shared.beginManualWallpaperApply()
-        }
-        defer {
-            if managesManualApplyLifecycle {
-                WallpaperSchedulerService.shared.completeManualWallpaperApply(
-                    success: applySucceeded,
-                    screenIDs: targetScreenIDs
-                )
-            }
-        }
-        try Task.checkCancellation()
         func succeeded() throws -> Bool {
             try checkRequestCurrent(transitionToken, on: screens)
             VideoWallpaperManager.shared.forceCommitDesktopPresentation(on: screens)

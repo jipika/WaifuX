@@ -1,5 +1,7 @@
 import Foundation
 import AppKit
+import Darwin
+import Security
 
 // MARK: - macOS 系统壁纸缓存清理器（Janitor）
 ///
@@ -412,5 +414,200 @@ final class WallpaperSystemCacheJanitor {
     /// 那会让提示滞后一整轮 sweep。只做目录级探测，不遍历文件内容。
     nonisolated static func inaccessibleRootsNow() -> [URL] {
         collectCacheRoots().filter { probeEmptyRoot($0) == .blocked }
+    }
+}
+
+// MARK: - 系统墙纸索引只读诊断与用户主动重置
+
+/// 只读检测 `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` 的
+/// 膨胀程度，并提供仅由用户在设置页二次确认后手动触发的「备份 + 删除 + 安全重启单一 WallpaperAgent」
+/// 维护动作。
+///
+/// 纪律约束：
+/// - 绝不自动删除或手写 `Index.plist`（只允许删除让系统自行重建）；
+/// - 绝不调用 `killall`，绝不操作 `WindowServer`；
+/// - 重启 `WallpaperAgent` 前必须核验固定系统路径、Apple 签名、当前用户 UID 与唯一 PID。
+enum SystemWallpaperIndexMaintenance {
+    static let bloatedSpacesThreshold = 300
+    static let bloatedBytesThreshold: Int64 = 256 * 1024
+    static let maxReadableStoreBytes: Int64 = 64 * 1024 * 1024
+
+    private static let agentBundleID = "com.apple.wallpaper.agent"
+    private static let agentExecutablePath = "/System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent"
+
+    struct Status: Equatable, Sendable {
+        let exists: Bool
+        let fileSizeBytes: Int64
+        let spacesCount: Int
+        let unreadable: Bool
+
+        var isBloated: Bool {
+            exists && !unreadable && (spacesCount >= bloatedSpacesThreshold || fileSizeBytes >= bloatedBytesThreshold)
+        }
+    }
+
+    struct ResetResult: Sendable {
+        let backupURL: URL?
+        let previousSpacesCount: Int
+        let previousFileSizeBytes: Int64
+        let agentRestarted: Bool
+    }
+
+    enum ResetError: LocalizedError {
+        case isolatedTestBlocked
+        case indexMissing
+        case backupFailed(String)
+        case removeFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .isolatedTestBlocked:
+                return "Isolated test environment blocks wallpaper index reset."
+            case .indexMissing:
+                return "Index.plist does not exist."
+            case .backupFailed(let detail):
+                return detail
+            case .removeFailed(let detail):
+                return detail
+            }
+        }
+    }
+
+    nonisolated static var defaultStoreURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
+    }
+
+    nonisolated static var defaultBackupDirectoryURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WaifuX/WallpaperIndexBackups", isDirectory: true)
+    }
+
+    /// 纯只读解析指定 `Index.plist` 的文件大小与 `Spaces` 字典条目数。
+    nonisolated static func inspect(storeURL: URL = defaultStoreURL) -> Status {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: storeURL.path) else {
+            return Status(exists: false, fileSizeBytes: 0, spacesCount: 0, unreadable: false)
+        }
+        guard let values = try? storeURL.resourceValues(forKeys: [.fileSizeKey]),
+              let rawSize = values.fileSize else {
+            return Status(exists: true, fileSizeBytes: 0, spacesCount: 0, unreadable: true)
+        }
+        let size = Int64(rawSize)
+        guard size > 0, size <= maxReadableStoreBytes,
+              let data = try? Data(contentsOf: storeURL),
+              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return Status(exists: true, fileSizeBytes: size, spacesCount: 0, unreadable: true)
+        }
+        let spacesCount = (root["Spaces"] as? [String: Any])?.count ?? 0
+        return Status(exists: true, fileSizeBytes: size, spacesCount: spacesCount, unreadable: false)
+    }
+
+    /// 备份并删除指定 `Index.plist`（不写任何内容到目标位置），供单测和用户主动重置复用。
+    nonisolated static func backupAndRemoveIndex(
+        storeURL: URL = defaultStoreURL,
+        backupDirectoryURL: URL = defaultBackupDirectoryURL,
+        now: Date = Date()
+    ) throws -> (backupURL: URL, previousStatus: Status) {
+        let fm = FileManager.default
+        let status = inspect(storeURL: storeURL)
+        guard status.exists else { throw ResetError.indexMissing }
+
+        let backupURL: URL
+        do {
+            try fm.createDirectory(at: backupDirectoryURL, withIntermediateDirectories: true)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let baseName = "Index-\(formatter.string(from: now)).plist"
+            var candidate = backupDirectoryURL.appendingPathComponent(baseName)
+            var suffix = 1
+            while fm.fileExists(atPath: candidate.path) {
+                candidate = backupDirectoryURL.appendingPathComponent("Index-\(formatter.string(from: now))-\(suffix).plist")
+                suffix += 1
+            }
+            try fm.copyItem(at: storeURL, to: candidate)
+            backupURL = candidate
+        } catch {
+            throw ResetError.backupFailed(error.localizedDescription)
+        }
+
+        do {
+            try fm.removeItem(at: storeURL)
+        } catch {
+            throw ResetError.removeFailed(error.localizedDescription)
+        }
+        return (backupURL, status)
+    }
+
+    /// 用户在设置页二次确认后执行的完整重置：先备份、再删除原 `Index.plist`，
+    /// 最后向经身份复核的单一本用户 `WallpaperAgent` 发送一次 SIGTERM 让系统重建索引。
+    nonisolated static func resetForUserAction() throws -> ResetResult {
+        guard !BackgroundRuntimeRole.isIsolatedTest else { throw ResetError.isolatedTestBlocked }
+        let (backupURL, previous) = try backupAndRemoveIndex()
+        let restarted = restartValidatedCurrentUserWallpaperAgent()
+        return ResetResult(
+            backupURL: backupURL,
+            previousSpacesCount: previous.spacesCount,
+            previousFileSizeBytes: previous.fileSizeBytes,
+            agentRestarted: restarted
+        )
+    }
+
+    private struct AgentIdentity: Equatable {
+        let pid: Int32
+        let uid: UInt32
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+        let path: String
+    }
+
+    nonisolated private static func restartValidatedCurrentUserWallpaperAgent() -> Bool {
+        guard getuid() == geteuid(),
+              let target = currentValidatedAgentTarget(),
+              appleSignatureIsValid(),
+              currentValidatedAgentTarget() == target else {
+            return false
+        }
+        return Darwin.kill(target.pid, SIGTERM) == 0
+    }
+
+    nonisolated private static func currentValidatedAgentTarget() -> AgentIdentity? {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: agentBundleID)
+            .filter { !$0.isTerminated }
+        guard apps.count == 1, let app = apps.first,
+              app.executableURL?.standardizedFileURL.path == agentExecutablePath else {
+            return nil
+        }
+        let pid = app.processIdentifier
+        guard pid > 1, pid != getpid() else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        guard info.pbi_uid == geteuid(), info.pbi_uid != 0, info.pbi_start_tvsec > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0, Int(length) < buffer.count else { return nil }
+        let path = String(decoding: buffer.prefix(Int(length)).prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard path == agentExecutablePath else { return nil }
+        return AgentIdentity(
+            pid: pid,
+            uid: info.pbi_uid,
+            startSeconds: info.pbi_start_tvsec,
+            startMicroseconds: info.pbi_start_tvusec,
+            path: path
+        )
+    }
+
+    nonisolated private static func appleSignatureIsValid() -> Bool {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        let url = URL(fileURLWithPath: agentExecutablePath)
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              SecRequirementCreateWithString("anchor apple" as CFString, [], &requirement) == errSecSuccess,
+              let code, let requirement else {
+            return false
+        }
+        return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
     }
 }
