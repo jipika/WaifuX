@@ -1,6 +1,7 @@
 import Foundation
 import WebKit
 import Combine
+import Network
 import OSLog
 
 // MARK: - Video Extraction Result
@@ -141,10 +142,19 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
     @Published var logMessages: [String] = []
 
     private var webView: WKWebView?
+    private var directProxy: LocalDirectConnectProxy?
+    private var usingDirectProxy = false
+    private var didRetryWithSystemProxy = false
+    private var currentTimeout: TimeInterval = 30
+    private var currentEpisodeURL: URL?
     private var continuation: CheckedContinuation<VideoExtractionResult, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var videoFoundTask: Task<Void, Never>?
+    private var errorPageCheckTask: Task<Void, Never>?
     private var directHLSProbe: Task<Void, Never>?
+    private var weakProbeTasks: [String: Task<Void, Never>] = [:]
+    private var probedWeakURLs: Set<String> = []
+    private var verifiedWeakVerdicts: [String: AnimePlaybackPreflight.Verdict] = [:]
     private var allowsDirectMXdmHLS = false
     private var resolveId = 0
     private var candidates: [String: AnimeMediaCandidate] = [:]
@@ -211,13 +221,19 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
             return .success([source])
         }
         let requestID = resolveId
+        currentEpisodeURL = url
+        currentTimeout = timeout
+        didRetryWithSystemProxy = false
         startedAt = Date()
         lastImprovementAt = startedAt
         firstConfirmedAt = nil
         candidates.removeAll()
+        probedWeakURLs.removeAll()
+        verifiedWeakVerdicts.removeAll()
         navigationReferrers.removeAll()
         isLoading = true
         progressMessage = LocalizationService.shared.t("正在初始化解析器...")
+        let preferDirectWebView = AnimeNetworkRouting.shouldTryDirectFirst(for: url)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
@@ -226,25 +242,16 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
                     self.finish(with: .error("已取消"), resolveId: requestID)
                     return
                 }
-                self.timeoutTask = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(max(1, timeout))) } catch { return }
-                    guard let self, self.resolveId == requestID else { return }
-                    await self.completeCandidates(resolveId: requestID, timedOut: true)
-                }
-                self.setupWebView(rule: rule, resolveId: requestID)
-                guard let sourceWebView = self.webView else { return }
-                Task { @MainActor [weak self, weak sourceWebView] in
-                    guard let self, let sourceWebView else { return }
-                    let store = sourceWebView.configuration.websiteDataStore.httpCookieStore
-                    for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
-                        guard self.isCurrent(sourceWebView, requestID) else { return }
-                        await store.setCookie(cookie)
-                    }
-                    guard self.isCurrent(sourceWebView, requestID) else { return }
-                    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-                    request.allHTTPHeaderFields = Self.requestHeaders(for: url, rule: rule, pageURL: rule.baseURL)
-                    sourceWebView.load(request)
-                    self.addLog("开始解析 host=\(Self.safeHost(url))")
+                Task { @MainActor [weak self] in
+                    guard let self, self.resolveId == requestID, self.continuation != nil else { return }
+                    let attemptTimeout = preferDirectWebView ? min(timeout, 18) : timeout
+                    await self.startWebViewAttempt(
+                        url: url,
+                        rule: rule,
+                        resolveId: requestID,
+                        useDirectProxy: preferDirectWebView,
+                        timeout: attemptTimeout
+                    )
                 }
             }
         } onCancel: {
@@ -255,21 +262,119 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
         }
     }
 
+    private func startWebViewAttempt(url: URL, rule: AnimeRule, resolveId requestID: Int,
+                                     useDirectProxy: Bool, timeout: TimeInterval) async {
+        teardownAttemptWebView()
+        guard self.resolveId == requestID, self.continuation != nil else { return }
+        startedAt = Date()
+        lastImprovementAt = startedAt
+        firstConfirmedAt = nil
+        navigationReferrers.removeAll()
+
+        var proxyConfig: ProxyConfiguration?
+        if useDirectProxy {
+            do {
+                let proxy = try LocalDirectConnectProxy()
+                let port = try await proxy.start()
+                guard self.resolveId == requestID, self.continuation != nil else {
+                    proxy.stop()
+                    return
+                }
+                self.directProxy = proxy
+                self.usingDirectProxy = true
+                proxyConfig = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port))
+            } catch {
+                self.usingDirectProxy = false
+                addLog("本地直连代理启动失败，回退系统代理 host=\(Self.safeHost(url))")
+            }
+        } else {
+            self.usingDirectProxy = false
+        }
+
+        self.timeoutTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(1, timeout))) } catch { return }
+            guard let self, self.resolveId == requestID else { return }
+            await self.completeCandidates(resolveId: requestID, timedOut: true)
+        }
+
+        self.setupWebView(rule: rule, resolveId: requestID, proxyConfiguration: proxyConfig)
+        guard let sourceWebView = self.webView else { return }
+        let store = sourceWebView.configuration.websiteDataStore.httpCookieStore
+        for cookie in HTTPCookieStorage.shared.cookies(for: url) ?? [] {
+            guard self.isCurrent(sourceWebView, requestID) else { return }
+            await store.setCookie(cookie)
+        }
+        guard self.isCurrent(sourceWebView, requestID) else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.allHTTPHeaderFields = Self.requestHeaders(for: url, rule: rule, pageURL: rule.baseURL)
+        sourceWebView.load(request)
+        self.addLog("开始解析 host=\(Self.safeHost(url)) route=\(self.usingDirectProxy ? "direct" : "system")")
+    }
+
+    /// 直连提取失败或超时无候选时，若本机启用了系统代理则自动无缝回退到系统代理重试一次。
+    @discardableResult
+    private func fallbackToSystemProxyIfEligible(resolveId requestID: Int, reason: String) -> Bool {
+        guard requestID == self.resolveId,
+              continuation != nil,
+              usingDirectProxy,
+              !didRetryWithSystemProxy,
+              AnimeNetworkRouting.isSystemProxyConfigured(),
+              candidates.values.allSatisfy({ $0.confidence < 70 }),
+              let url = currentEpisodeURL,
+              let rule = currentRule else { return false }
+        didRetryWithSystemProxy = true
+        AnimeNetworkRouting.markHostPrefersProxy(url.host)
+        addLog("直连提取失败(\(reason))，自动回退系统代理 host=\(Self.safeHost(url))")
+        Task { @MainActor [weak self] in
+            guard let self, self.resolveId == requestID, self.continuation != nil else { return }
+            await self.startWebViewAttempt(
+                url: url,
+                rule: rule,
+                resolveId: requestID,
+                useDirectProxy: false,
+                timeout: min(self.currentTimeout, 18)
+            )
+        }
+        return true
+    }
+
     func cancel() { cancelAndCleanup() }
 
     private func isCurrent(_ sourceWebView: WKWebView, _ requestID: Int) -> Bool {
         sourceWebView === webView && requestID == resolveId && continuation != nil
     }
 
-    private func cancelAndCleanup() {
-        resolveId += 1
+    private func teardownAttemptWebView() {
         timeoutTask?.cancel()
         timeoutTask = nil
         videoFoundTask?.cancel()
         videoFoundTask = nil
-        cleanupWebView()
+        errorPageCheckTask?.cancel()
+        errorPageCheckTask = nil
+        directHLSProbe?.cancel()
+        directHLSProbe = nil
+        for (_, task) in weakProbeTasks { task.cancel() }
+        weakProbeTasks.removeAll()
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        webView?.configuration.userContentController.removeAllScriptMessageHandlers()
+        webView?.configuration.userContentController.removeAllUserScripts()
+        webView?.configuration.userContentController.removeAllContentRuleLists()
+        webView?.loadHTMLString("", baseURL: nil)
+        webView = nil
+        directProxy?.stop()
+        directProxy = nil
+        usingDirectProxy = false
+    }
+
+    private func cancelAndCleanup() {
+        resolveId += 1
+        teardownAttemptWebView()
         candidates.removeAll()
+        probedWeakURLs.removeAll()
+        verifiedWeakVerdicts.removeAll()
         currentRule = nil
+        currentEpisodeURL = nil
         if let continuation {
             self.continuation = nil
             continuation.resume(returning: .error(LocalizationService.shared.t("已取消")))
@@ -277,11 +382,14 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
         isLoading = false
     }
 
-    private func setupWebView(rule: AnimeRule, resolveId: Int) {
+    private func setupWebView(rule: AnimeRule, resolveId: Int, proxyConfiguration: ProxyConfiguration? = nil) {
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         // Each extraction owns a clean store. Late cookie work can never mutate the next extraction.
         dataStore = WKWebsiteDataStore.nonPersistent()
+        if let proxyConfiguration {
+            dataStore.proxyConfigurations = [proxyConfiguration]
+        }
         config.websiteDataStore = dataStore
         let controller = WKUserContentController()
         controller.add(self, name: "VideoBridge")
@@ -414,6 +522,63 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
         addLog("媒体候选 host=\(Self.safeHost(candidate.url)) format=\(candidate.format) evidence=\(candidate.sourceKind) confidence=\(candidate.confidence)")
         startCollectionWindow()
         if let frameURL { probeDirectMXdmHLS(candidate, frameURL: frameURL) }
+        probeWeakMediaCandidate(candidate, frameURL: frameURL)
+    }
+
+    /// 通用弱候选预检：当页面发出了 m3u8/mp4 的 network-request 或 media-hint（confidence<70），
+    /// 但因为浏览器 CORS / 防盗链 / 代理拦截迟迟拿不到 JS 响应体时，由 Swift 侧用
+    /// `AnimePlaybackPreflight`（默认优先直连，失败自动回退代理）真实探测媒体字节并提升置信度，
+    /// 彻底避免类似 `cdn.yzzy30-play.com` / `vip.ffzy-plays.com` 干等 30 秒超时被丢弃。
+    private func probeWeakMediaCandidate(_ candidate: AnimeMediaCandidate, frameURL: URL?) {
+        guard candidate.confidence < 70,
+              ["m3u8", "mp4"].contains(candidate.format),
+              let rule = currentRule else { return }
+        let key = candidate.url.absoluteString
+        guard !probedWeakURLs.contains(key), probedWeakURLs.count < 6 else { return }
+        probedWeakURLs.insert(key)
+        let id = resolveId
+        let originPage = Self.nonempty(candidate.referrer)
+            ?? Self.nonempty(frameURL?.absoluteString)
+            ?? Self.nonempty(candidate.frameURL)
+            ?? currentPageURL
+        let headers = Self.requestHeaders(for: candidate.url, rule: rule, pageURL: originPage, userAgent: candidate.userAgent)
+        var probeSource = VideoSource(quality: Self.quality(url: candidate.url, format: candidate.format),
+                                      url: candidate.url.absoluteString,
+                                      type: candidate.format,
+                                      label: nil)
+        probeSource.httpHeaders = headers
+
+        weakProbeTasks[key] = Task { @MainActor [weak self] in
+            // 给 WebView 0.6s 窗口自行拿到响应级证据，避免多余请求。
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            guard let self, self.resolveId == id, self.continuation != nil else { return }
+            if let existing = self.candidates[key], existing.confidence >= 70 { return }
+
+            let verdict = await AnimePlaybackPreflight.check(probeSource, timeout: 7)
+            guard !Task.isCancelled, self.resolveId == id, self.continuation != nil else { return }
+            guard verdict.playable, verdict.verified else { return }
+
+            self.verifiedWeakVerdicts[key] = verdict
+            let promoted = AnimeMediaCandidate(
+                url: candidate.url,
+                format: candidate.format,
+                sourceKind: "preflight-verified",
+                frameURL: candidate.frameURL,
+                pageURL: candidate.pageURL,
+                referrer: originPage,
+                userAgent: candidate.userAgent,
+                confidence: 90,
+                responseStatus: 200
+            )
+            if (self.candidates[key]?.confidence ?? 0) < promoted.confidence {
+                self.candidates[key] = promoted
+                self.lastImprovementAt = Date()
+                if self.firstConfirmedAt == nil { self.firstConfirmedAt = Date() }
+                self.progressMessage = LocalizationService.shared.t("已验证可播地址，准备播放...")
+                self.addLog("预检确认弱候选 host=\(Self.safeHost(candidate.url)) format=\(candidate.format) relay=\(verdict.needsDirectRelay)")
+                self.startCollectionWindow()
+            }
+        }
     }
 
     /// MXdm 已验证站点/CDN 对的窄路径快速恢复（保留原行为，通用探测在预检阶段做）。
@@ -467,7 +632,10 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
             return $0.url.absoluteString < $1.url.absoluteString
         }
         guard !ranked.isEmpty else {
-            if timedOut { finish(with: .timeout, resolveId: resolveId) }
+            if timedOut {
+                if fallbackToSystemProxyIfEligible(resolveId: resolveId, reason: "timeout") { return }
+                finish(with: .timeout, resolveId: resolveId)
+            }
             return
         }
         if let sourceWebView = webView {
@@ -479,10 +647,19 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
             }
         }
         guard resolveId == self.resolveId, continuation != nil, let rule = currentRule else { return }
-        let sources = ranked.map { candidate in
+        let sources = ranked.map { candidate -> VideoSource in
             var source = VideoSource(quality: Self.quality(url: candidate.url, format: candidate.format), url: candidate.url.absoluteString, type: candidate.format, label: nil)
             let originPage = Self.nonempty(candidate.referrer) ?? Self.nonempty(candidate.frameURL) ?? candidate.pageURL
             source.httpHeaders = Self.requestHeaders(for: candidate.url, rule: rule, pageURL: originPage, userAgent: candidate.userAgent)
+            if let verdict = verifiedWeakVerdicts[candidate.url.absoluteString] {
+                if let resolved = verdict.resolvedURL {
+                    source.preflightResolvedURL = resolved.absoluteString
+                }
+                if verdict.needsDirectRelay {
+                    source.usesDirectHLSRelay = true
+                }
+                source.preflightVerified = verdict.verified
+            }
             return source
         }
         finish(with: .success(sources), resolveId: resolveId)
@@ -536,15 +713,43 @@ class AnimeVideoExtractor: NSObject, ObservableObject {
     }
 
     private func cleanupWebView() {
-        directHLSProbe?.cancel()
-        directHLSProbe = nil
-        webView?.navigationDelegate = nil
-        webView?.stopLoading()
-        webView?.configuration.userContentController.removeAllScriptMessageHandlers()
-        webView?.configuration.userContentController.removeAllUserScripts()
-        webView?.configuration.userContentController.removeAllContentRuleLists()
-        webView?.loadHTMLString("", baseURL: nil)
-        webView = nil
+        teardownAttemptWebView()
+    }
+
+    /// 识别上游播放器接口明确返回的短报错页（例如 moonci 的「解析出错!」），
+    /// 避免在确认无视频可播时依然干等 30 秒超时。
+    private func scheduleErrorPageCheck(in sourceWebView: WKWebView, resolveId id: Int) {
+        errorPageCheckTask?.cancel()
+        errorPageCheckTask = Task { @MainActor [weak self, weak sourceWebView] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard let self, let sourceWebView, self.isCurrent(sourceWebView, id),
+                  self.candidates.isEmpty else { return }
+            let script = #"""
+            (function() {
+                const pattern = /(解析出错|解析失败|视频不存在|资源已失效|暂无播放源)/;
+                function inspect(doc, depth) {
+                    if (!doc || depth > 4) return false;
+                    if (doc.querySelector('video')) return false;
+                    const text = (doc.body && doc.body.innerText || '').trim();
+                    if (text.length > 0 && text.length <= 240 && pattern.test(text)) return true;
+                    for (const frame of doc.querySelectorAll('iframe')) {
+                        try { if (frame.contentDocument && inspect(frame.contentDocument, depth + 1)) return true; } catch (_) {}
+                    }
+                    return false;
+                }
+                return inspect(document, 0);
+            })();
+            """#
+            sourceWebView.evaluateJavaScript(script) { [weak self, weak sourceWebView] value, _ in
+                Task { @MainActor in
+                    guard let self, let sourceWebView, self.isCurrent(sourceWebView, id),
+                          self.candidates.isEmpty, value as? Bool == true else { return }
+                    self.addLog("检测到上游播放器报错页，提前结束等待")
+                    if self.fallbackToSystemProxyIfEligible(resolveId: id, reason: "parser-error-page") { return }
+                    self.finish(with: .error("站点解析失败，请重试或切换线路"), resolveId: id)
+                }
+            }
+        }
     }
 }
 
@@ -887,6 +1092,7 @@ extension AnimeVideoExtractor: WKNavigationDelegate {
             guard webView === self.webView, self.continuation != nil else { return }
             self.progressMessage = LocalizationService.shared.t("页面加载完成，扫描视频...")
             self.detectCaptcha(in: webView, resolveId: self.resolveId)
+            self.scheduleErrorPageCheck(in: webView, resolveId: self.resolveId)
             // A muted play starts page-owned lazy media requests; no frame or overlay is captured here.
             webView.evaluateJavaScript("document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(() => {}); });", completionHandler: nil)
         }
@@ -934,6 +1140,7 @@ extension AnimeVideoExtractor: WKNavigationDelegate {
                 self.finish(with: .captcha, resolveId: self.resolveId)
             } else if self.candidates.values.allSatisfy({ $0.confidence < 75 }) {
                 self.addLog("页面请求失败 domain=\(nsError.domain) code=\(nsError.code)")
+                if self.fallbackToSystemProxyIfEligible(resolveId: self.resolveId, reason: "nav-\(nsError.code)") { return }
                 self.finish(with: .error("页面加载失败，请重试或切换线路"), resolveId: self.resolveId)
             }
         }

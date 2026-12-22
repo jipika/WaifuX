@@ -998,6 +998,12 @@ class AnimeDetailViewModel: ObservableObject {
         }
         currentHTTPHeaders = source.httpHeaders ?? AnimeVideoExtractor.requestHeaders(for: url, rule: rule, pageURL: episode.url)
 
+        // 提取阶段已通过真实媒体字节预检（例如弱候选直连探测）：免去二次重复网络往返直接起播。
+        if source.preflightVerified == true {
+            await setupPlayer(with: url, episode: episode, rule: rule, useDirectHLS: source.usesDirectHLSRelay == true)
+            return
+        }
+
         let verdict = await AnimePlaybackPreflight.check(source)
         guard playbackRequestID == requestID, !Task.isCancelled else { return }
         if !verdict.playable {
@@ -1008,6 +1014,7 @@ class AnimeDetailViewModel: ObservableObject {
         var playSource = source
         if let resolved = verdict.resolvedURL { playSource.preflightResolvedURL = resolved.absoluteString }
         if verdict.needsDirectRelay { playSource.usesDirectHLSRelay = true }
+        playSource.preflightVerified = verdict.verified
         videoSources[index] = playSource
         let playURL = verdict.resolvedURL ?? url
         await setupPlayer(with: playURL, episode: episode, rule: rule, useDirectHLS: playSource.usesDirectHLSRelay == true)

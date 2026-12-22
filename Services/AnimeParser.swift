@@ -9,6 +9,18 @@ actor AnimeParser {
     static let shared = AnimeParser()
 
     private let htmlParser = HTMLParser.shared
+    /// 绕过系统代理的直连会话（共享 Cookie 存储，供国内动漫源优先直连使用；不在 init 读偏好）。
+    private let directSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpCookieAcceptPolicy = .always
+        config.httpShouldSetCookies = true
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 25
+        return URLSession(configuration: config)
+    }()
 
     // MARK: - 搜索动漫
 
@@ -665,9 +677,104 @@ actor AnimeParser {
         return cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
     
+    /// 智能路由请求：按 `AnimeNetworkRouting` 决定优先直连（绕过系统代理）还是系统代理，
+    /// 失败/超时/403/5xx 时自动回退到另一条路由，兼顾国内直连与海外回国 VPN。
+    private func performRoutedData(for request: URLRequest, rule: AnimeRule) async throws -> (Data, URLResponse) {
+        let tryDirectFirst = AnimeNetworkRouting.shouldTryDirectFirst(for: request.url)
+        let proxyConfigured = AnimeNetworkRouting.isSystemProxyConfigured()
+
+        func isRetryableStatus(_ code: Int, data: Data) -> Bool {
+            if code == 403 {
+                // 规则显式配置的验证码页面属于站点挑战，不应盲目重跑代理；但普通 403 常见于出口 IP 限制。
+                if let anti = rule.antiCrawlerConfig, anti.enabled {
+                    let html = String(data: data, encoding: .utf8) ?? ""
+                    if detectCaptcha(in: html, config: anti) { return false }
+                }
+                return true
+            }
+            return code == 429 || (500...599).contains(code)
+        }
+
+        if tryDirectFirst {
+            var directRequest = request
+            directRequest.timeoutInterval = min(request.timeoutInterval, 8)
+            var directResponsePair: (Data, URLResponse)?
+            var directError: Error?
+            do {
+                let pair = try await directSession.data(for: directRequest)
+                if let http = pair.1 as? HTTPURLResponse {
+                    if (200...299).contains(http.statusCode) {
+                        AnimeNetworkRouting.markHostDirectOK(request.url?.host)
+                        return pair
+                    }
+                    if !isRetryableStatus(http.statusCode, data: pair.0) {
+                        return pair
+                    }
+                }
+                directResponsePair = pair
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if (error as NSError).code == NSURLErrorCancelled { throw error }
+                directError = error
+            }
+
+            // 直连失败或被拒，自动回退系统代理。
+            do {
+                let fallback = try await URLSession.shared.data(for: request)
+                if let http = fallback.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    AnimeNetworkRouting.markHostPrefersProxy(request.url?.host)
+                }
+                return fallback
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if let directResponsePair { return directResponsePair }
+                throw directError ?? error
+            }
+        }
+
+        // 先走系统代理；若用户开启了直连优先（只是该 host 先前偏好代理）且代理失败，允许兜底试直连。
+        var proxyResponsePair: (Data, URLResponse)?
+        var proxyError: Error?
+        do {
+            let pair = try await URLSession.shared.data(for: request)
+            if let http = pair.1 as? HTTPURLResponse {
+                if (200...299).contains(http.statusCode) || !AnimeNetworkRouting.preferDirect || !proxyConfigured || !isRetryableStatus(http.statusCode, data: pair.0) {
+                    return pair
+                }
+            } else {
+                return pair
+            }
+            proxyResponsePair = pair
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if (error as NSError).code == NSURLErrorCancelled || !AnimeNetworkRouting.preferDirect || !proxyConfigured {
+                throw error
+            }
+            proxyError = error
+        }
+
+        var directRequest = request
+        directRequest.timeoutInterval = min(request.timeoutInterval, 8)
+        do {
+            let fallback = try await directSession.data(for: directRequest)
+            if let http = fallback.1 as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                AnimeNetworkRouting.markHostDirectOK(request.url?.host)
+            }
+            return fallback
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if let proxyResponsePair { return proxyResponsePair }
+            throw proxyError ?? error
+        }
+    }
+
     /// API requests use the shared cookie jar; recognition only opens the existing manual verification flow.
     private func fetchAPIResponse(_ request: URLRequest, rule: AnimeRule) async throws -> Data {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await performRoutedData(for: request, rule: rule)
         let text = String(data: data, encoding: .utf8) ?? ""
         if (rule.antiCrawlerConfig.map { $0.enabled && detectCaptcha(in: text, config: $0) } ?? false) || detectCommonCaptcha(in: text) {
             throw AnimeParserError.captchaRequired
@@ -715,7 +822,7 @@ actor AnimeParser {
         }
 
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await performRoutedData(for: request, rule: rule)
 
         // 检查 HTTP 状态码
         guard let httpResponse = response as? HTTPURLResponse else {

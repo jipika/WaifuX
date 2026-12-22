@@ -370,41 +370,55 @@ final class AnimeDownloadEngine: ObservableObject {
         let fingerprint = AnimeDownloadRequestFingerprint.make(url: context.videoURL, headers: context.httpHeaders)
         let vault = AnimeDownloadResumeVault(url: resumeURL, fingerprint: fingerprint)
         let resumeData = vault.load()
-        let coordinator = DirectDownloadCoordinator(destination: destination, vault: vault, usedResumeData: resumeData != nil) { [weak self] written, expected in
-            Task { @MainActor [weak self] in
-                guard self?.tasks[id]?.status == .downloading else { return }
-                self?.updateState(id) {
-                    $0.downloadedBytes = written; $0.totalBytes = expected
-                    if let expected, expected > 0 { $0.progress = min(0.99, Double(written) / Double(expected)) }
+        let routes = AnimeNetworkRouting.attemptOrder(for: context.videoURL)
+        var lastError: Error = AnimeDownloadError.missingOutput
+        for (routeIndex, useDirect) in routes.enumerated() {
+            let attemptResumeData = routeIndex == 0 ? resumeData : nil
+            let coordinator = DirectDownloadCoordinator(destination: destination, vault: vault, usedResumeData: attemptResumeData != nil) { [weak self] written, expected in
+                Task { @MainActor [weak self] in
+                    guard self?.tasks[id]?.status == .downloading else { return }
+                    self?.updateState(id) {
+                        $0.downloadedBytes = written; $0.totalBytes = expected
+                        if let expected, expected > 0 { $0.progress = min(0.99, Double(written) / Double(expected)) }
+                    }
                 }
             }
-        }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false // 请求头快照即有效 Cookie，避免共享 jar 改变续传身份。
-        configuration.urlCredentialStorage = nil
-        let session = URLSession(configuration: configuration, delegate: coordinator, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: context.videoURL)
-        request.timeoutInterval = 60
-        request.allHTTPHeaderFields = context.httpHeaders
-        request.httpShouldHandleCookies = false
-        let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
-        task.resume()
-        do {
-            try await withTaskCancellationHandler {
-                while !coordinator.isFinished { try await Task.sleep(nanoseconds: 100_000_000) }
-                if let error = coordinator.lastFailure { throw error }
-                try Task.checkCancellation()
-            } onCancel: { coordinator.cancel(task) }
-        } catch {
-            // 等待取消回调把断点写完；否则立即恢复会与旧会话的 sidecar 写入冲突。
-            if Task.isCancelled {
-                await withCheckedContinuation { continuation in coordinator.whenSettled { continuation.resume() } }
+            let configuration = URLSessionConfiguration.ephemeral
+            if useDirect { configuration.connectionProxyDictionary = [:] }
+            configuration.httpShouldSetCookies = false // 请求头快照即有效 Cookie，避免共享 jar 改变续传身份。
+            configuration.urlCredentialStorage = nil
+            configuration.waitsForConnectivity = false
+            let session = URLSession(configuration: configuration, delegate: coordinator, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            var request = URLRequest(url: context.videoURL)
+            request.timeoutInterval = routeIndex + 1 < routes.count ? 15 : 60
+            request.allHTTPHeaderFields = context.httpHeaders
+            request.httpShouldHandleCookies = false
+            let task = attemptResumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: request)
+            task.resume()
+            do {
+                try await withTaskCancellationHandler {
+                    while !coordinator.isFinished { try await Task.sleep(nanoseconds: 100_000_000) }
+                    if let error = coordinator.lastFailure { throw error }
+                    try Task.checkCancellation()
+                } onCancel: { coordinator.cancel(task) }
+                guard FileManager.default.fileExists(atPath: destination.path) else { throw AnimeDownloadError.missingOutput }
+                if useDirect {
+                    AnimeNetworkRouting.markHostDirectOK(context.videoURL.host)
+                } else if routeIndex > 0 && routes.first == true {
+                    AnimeNetworkRouting.markHostPrefersProxy(context.videoURL.host)
+                }
+                return destination
+            } catch {
+                // 等待取消回调把断点写完；否则立即恢复会与旧会话的 sidecar 写入冲突。
+                if Task.isCancelled {
+                    await withCheckedContinuation { continuation in coordinator.whenSettled { continuation.resume() } }
+                    throw error
+                }
+                lastError = error
             }
-            throw error
         }
-        guard FileManager.default.fileExists(atPath: destination.path) else { throw AnimeDownloadError.missingOutput }
-        return destination
+        throw lastError
     }
 
     private func downloadHLS(context: Context, id: String) async throws -> URL {
@@ -729,37 +743,48 @@ final class AnimeDownloadEngine: ObservableObject {
 
     nonisolated static func fetchResource(_ url: URL, headers: [String: String], range: String? = nil, attempts: Int = 3) async throws -> HLSResource {
         var lastError: Error = AnimeDownloadError.badResponse(-1)
+        let routes = AnimeNetworkRouting.attemptOrder(for: url)
         for attempt in 0..<max(1, attempts) {
-            do {
-                try Task.checkCancellation()
-                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-                request.allHTTPHeaderFields = headers
-                request.httpShouldHandleCookies = false
-                if let range { request.setValue(range, forHTTPHeaderField: "Range") }
-                let configuration = URLSessionConfiguration.ephemeral
-                configuration.httpShouldSetCookies = false
-                configuration.urlCredentialStorage = nil
-                let session = URLSession(configuration: configuration)
-                defer { session.invalidateAndCancel() }
-                let (data, response) = try await session.data(for: request)
-                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                guard (200..<300).contains(code) else { throw AnimeDownloadError.badResponse(code) }
-                if let range {
-                    guard code == 206, let contentRange = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"),
-                          contentRange.hasPrefix(range.replacingOccurrences(of: "bytes=", with: "bytes ") + "/") else {
-                        throw AnimeDownloadError.hlsUnsupported("服务器未返回请求的分片范围")
+            for (routeIndex, useDirect) in routes.enumerated() {
+                do {
+                    try Task.checkCancellation()
+                    let timeout: TimeInterval = (routeIndex + 1 < routes.count) ? 12 : 30
+                    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+                    request.allHTTPHeaderFields = headers
+                    request.httpShouldHandleCookies = false
+                    if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+                    let configuration = URLSessionConfiguration.ephemeral
+                    if useDirect { configuration.connectionProxyDictionary = [:] }
+                    configuration.httpShouldSetCookies = false
+                    configuration.urlCredentialStorage = nil
+                    configuration.waitsForConnectivity = false
+                    let session = URLSession(configuration: configuration)
+                    defer { session.invalidateAndCancel() }
+                    let (data, response) = try await session.data(for: request)
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200..<300).contains(code) else { throw AnimeDownloadError.badResponse(code) }
+                    if let range {
+                        guard code == 206, let contentRange = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range"),
+                              contentRange.hasPrefix(range.replacingOccurrences(of: "bytes=", with: "bytes ") + "/") else {
+                            throw AnimeDownloadError.hlsUnsupported("服务器未返回请求的分片范围")
+                        }
                     }
+                    guard !data.isEmpty else { throw AnimeDownloadError.missingOutput }
+                    guard let finalURL = response.url, ["http", "https"].contains(finalURL.scheme?.lowercased() ?? "") else {
+                        throw AnimeDownloadError.hlsUnsupported("重定向地址无效")
+                    }
+                    if useDirect {
+                        AnimeNetworkRouting.markHostDirectOK(url.host)
+                    } else if routeIndex > 0 && routes.first == true {
+                        AnimeNetworkRouting.markHostPrefersProxy(url.host)
+                    }
+                    return HLSResource(data: data, url: finalURL)
+                } catch {
+                    if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw CancellationError() }
+                    lastError = error
                 }
-                guard !data.isEmpty else { throw AnimeDownloadError.missingOutput }
-                guard let finalURL = response.url, ["http", "https"].contains(finalURL.scheme?.lowercased() ?? "") else {
-                    throw AnimeDownloadError.hlsUnsupported("重定向地址无效")
-                }
-                return HLSResource(data: data, url: finalURL)
-            } catch {
-                if Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw CancellationError() }
-                lastError = error
-                if attempt + 1 < attempts { try await Task.sleep(nanoseconds: 600_000_000) }
             }
+            if attempt + 1 < attempts { try await Task.sleep(nanoseconds: 600_000_000) }
         }
         throw lastError
     }

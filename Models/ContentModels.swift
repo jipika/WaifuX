@@ -144,10 +144,12 @@ struct VideoSource: Codable {
     let label: String?
     /// 播放与下载共用解析时的请求上下文，避免防盗链校验结果不一致。
     var httpHeaders: [String: String]? = nil
-    /// 预探测确认「系统路由被拒 + 直连可取」：播放走 DirectHLSRelay 回环直连。
+    /// 预探测确认「系统路由被拒 + 直连可取」或「直连优先」：播放走 DirectHLSRelay 回环直连。
     var usesDirectHLSRelay: Bool? = nil
     /// 预探测展开 master 后的最终 media playlist URL（nil 表示用 url 本身）。
     var preflightResolvedURL: String? = nil
+    /// 提取阶段已完成真实媒体字节预检（跳过播放器侧二次重复网络预检）。
+    var preflightVerified: Bool? = nil
 }
 
 // MARK: - 观看进度

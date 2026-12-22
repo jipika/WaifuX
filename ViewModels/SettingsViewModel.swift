@@ -495,6 +495,14 @@ class SettingsViewModel: ObservableObject {
             syncProxySettings()
         }
     }
+    /// 动漫模块优先绕过系统代理直连（默认开启，直连失败自动回退代理；海外挂回国 VPN 用户可关闭）。
+    @Published var animeDirectFirstEnabled: Bool = true {
+        didSet {
+            guard !isBatchUpdating, !isReloadingImportedSettings else { return }
+            WaifuXPreferences.shared.set(animeDirectFirstEnabled, forKey: AnimeNetworkRouting.preferDirectDefaultsKey)
+            AnimeNetworkRouting.clearSessionRouteCache()
+        }
+    }
 
     @Published var cacheSize: String = "0 MB"
     @Published var cacheProgress: Double = 0.0
@@ -556,6 +564,7 @@ class SettingsViewModel: ObservableObject {
         WaifuXPreferences.shared.set(proxyEnabled, forKey: "proxy_enabled")
         WaifuXPreferences.shared.set(proxyHost, forKey: "proxy_host")
         WaifuXPreferences.shared.set(proxyPort, forKey: "proxy_port")
+        WaifuXPreferences.shared.set(animeDirectFirstEnabled, forKey: AnimeNetworkRouting.preferDirectDefaultsKey)
 
         // 单例级联副作用
         ArcBackgroundSettings.shared.grainTextureEnabled = grainTextureEnabled
@@ -754,6 +763,7 @@ class SettingsViewModel: ObservableObject {
             proxyEnabled = defaults.bool(forKey: "proxy_enabled")
             proxyHost = defaults.string(forKey: "proxy_host") ?? ""
             proxyPort = defaults.string(forKey: "proxy_port") ?? ""
+            animeDirectFirstEnabled = defaults.object(forKey: AnimeNetworkRouting.preferDirectDefaultsKey) as? Bool ?? true
 
             // 恢复 API Key 缓存
             Self._cachedAPIKey = defaults.string(forKey: apiKeyUserDefaultsKey)

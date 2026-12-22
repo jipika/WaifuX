@@ -908,6 +908,14 @@ private struct GeneralSettingsTab: View {
                             .foregroundStyle(colors.textPrimary.opacity(0.88))
                     }
                 }
+
+                MacSettingsRow(
+                    title: t("animeDirectFirst"),
+                    subtitle: t("animeDirectFirstDesc"),
+                    showDivider: false
+                ) {
+                    MacToggle(isOn: $viewModel.animeDirectFirstEnabled)
+                }
             }
 
             // 系统设置组

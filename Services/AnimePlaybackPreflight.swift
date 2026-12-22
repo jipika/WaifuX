@@ -1,10 +1,102 @@
 import Foundation
+import CFNetwork
 import OSLog
+import os
+
+/// 动漫模块智能网络路由策略：
+/// - 默认开启「优先直连（绕过系统代理），失败自动回退系统代理」，既解决国内动漫源/CDN 被海外代理出口
+///   403 或拖慢的问题，又兼容 `lzizy` 等直连超时站以及海外用户挂回国 VPN 的场景。
+/// - 绝不在任何 singleton `init()` 中读取 UserDefaults；所有偏好按需读取。
+enum AnimeNetworkRouting {
+    static let preferDirectDefaultsKey = "anime_direct_first_enabled"
+
+    private static let cacheTTL: TimeInterval = 15 * 60
+    private static let routeLock = OSAllocatedUnfairLock(initialState: [String: Date]())
+    private static let logger = Logger(subsystem: "com.waifux.app", category: "AnimeNetworkRouting")
+
+    /// 是否优先绕过系统代理直连（默认 true）。
+    static var preferDirect: Bool {
+        if let value = WaifuXPreferences.shared.object(forKey: preferDirectDefaultsKey) as? Bool {
+            return value
+        }
+        return true
+    }
+
+    /// 检测当前 macOS 系统代理（HTTP/HTTPS/SOCKS/PAC）是否开启。仅只读查询，不修改任何系统设置。
+    static func isSystemProxyConfigured() -> Bool {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return false
+        }
+        let keys: [String] = [
+            kCFNetworkProxiesHTTPEnable as String,
+            kCFNetworkProxiesHTTPSEnable as String,
+            kCFNetworkProxiesSOCKSEnable as String,
+            kCFNetworkProxiesProxyAutoConfigEnable as String
+        ]
+        return keys.contains { (settings[$0] as? NSNumber)?.intValue == 1 }
+    }
+
+    /// 本次请求是否应优先尝试直连绕过系统代理。
+    static func shouldTryDirectFirst(for url: URL?) -> Bool {
+        guard preferDirect, isSystemProxyConfigured() else { return false }
+        if let host = url?.host?.lowercased(), hostPrefersProxy(host) {
+            return false
+        }
+        return true
+    }
+
+    /// 返回请求路由尝试顺序：`true` = 绕过系统代理直连，`false` = 跟随系统代理。
+    static func attemptOrder(for url: URL?) -> [Bool] {
+        guard isSystemProxyConfigured() else { return [true] }
+        if !preferDirect { return [false, true] }
+        if let host = url?.host?.lowercased(), hostPrefersProxy(host) {
+            return [false, true]
+        }
+        return [true, false]
+    }
+
+    /// 记录某个 host 在本会话中「直连失败但系统代理可用」，后续 15 分钟内直接走系统代理避免重复等待。
+    static func markHostPrefersProxy(_ host: String?) {
+        guard let normalized = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else { return }
+        routeLock.withLock { cache in
+            cache[normalized] = Date()
+        }
+        logger.notice("route_cache_mark_proxy host=\(normalized, privacy: .public)")
+    }
+
+    /// 记录某个 host 直连可用，清除先前可能残留的偏好代理记录。
+    static func markHostDirectOK(_ host: String?) {
+        guard let normalized = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else { return }
+        routeLock.withLock { cache in
+            _ = cache.removeValue(forKey: normalized)
+        }
+    }
+
+    static func hostPrefersProxy(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        let now = Date()
+        return routeLock.withLock { cache in
+            guard let timestamp = cache[normalized] else { return false }
+            if now.timeIntervalSince(timestamp) > cacheTTL {
+                cache.removeValue(forKey: normalized)
+                return false
+            }
+            return true
+        }
+    }
+
+    static func clearSessionRouteCache() {
+        routeLock.withLock { $0.removeAll() }
+    }
+}
 
 /// 播放前预探测：在把 URL 交给 AVPlayer 之前，用轻量请求确认媒体真的可取。
 /// - m3u8：取播放列表正文（#EXTM3U），master 则跟最佳 variant，再对首个分片做小 Range GET。
 /// - mp4 等直链：Range GET 前 64KB，确认 2xx/206 且正文不是 HTML。
-/// - 系统路由被拒（403 等）而直连可取时，标记 needsDirectRelay，由播放侧走回环直连中继。
+/// - 根据 `AnimeNetworkRouting` 智能选择路由顺序（默认优先直连，失败自动回退系统代理）。
+///   若当前启用了系统代理且直连验证通过，则标记 `needsDirectRelay`，由播放侧走回环直连中继。
 /// 探测只做只读 GET，不改系统代理；所有请求带解析阶段的请求头（Referer/UA/Cookie）。
 enum AnimePlaybackPreflight {
     private static let logger = Logger(subsystem: "com.waifux.app", category: "AnimePreflight")
@@ -12,7 +104,9 @@ enum AnimePlaybackPreflight {
     struct Verdict {
         /// 可交给播放器（探测通过，或证据不足但值得试播）。
         var playable: Bool
-        /// 系统路由失败但直连验证通过：播放需走 DirectHLSRelay。
+        /// 是否真正读取并校验了媒体正文/分片（用于区分“实测验通”与“证据不足兜底放行”）。
+        var verified: Bool = false
+        /// 直连验证通过且系统当前启用了代理：播放需走 DirectHLSRelay 绕开代理。
         var needsDirectRelay: Bool = false
         /// 探测确认失败的原因（供日志/恢复链决策；playable=true 时为 nil）。
         var failure: String?
@@ -39,7 +133,7 @@ enum AnimePlaybackPreflight {
         guard let url = URL(string: source.url), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return .fail("invalid-url")
         }
-        if url.isFileURL { return .pass }
+        if url.isFileURL { return Verdict(playable: true, verified: true) }
         let headers = source.httpHeaders ?? [:]
         let isHLS = source.type.lowercased() == "m3u8" || url.pathExtension.lowercased() == "m3u8"
         let deadline = Date().addingTimeInterval(timeout)
@@ -53,35 +147,59 @@ enum AnimePlaybackPreflight {
     // MARK: - HLS
 
     private static func checkHLS(url: URL, headers: [String: String], deadline: Date) async -> Verdict {
-        // 1) 系统路由取播放列表。
-        let systemResult = await fetchPlaylist(url: url, headers: headers, direct: false, deadline: deadline)
-        switch systemResult {
-        case .success(let fetched):
-            return await validatePlaylist(fetched, headers: headers, direct: false, deadline: deadline)
-        case .failure(let error):
-            // 2) 系统路由被拒/失败：对照直连。只有「系统失败 + 直连成功」才判 relay。
-            guard Date() < deadline else { return .pass }
-            let directResult = await fetchPlaylist(url: url, headers: headers, direct: true, deadline: deadline)
-            if case .success(let fetched) = directResult {
-                let verdict = await validatePlaylist(fetched, headers: headers, direct: true, deadline: deadline)
+        let proxyConfigured = AnimeNetworkRouting.isSystemProxyConfigured()
+        let routes = AnimeNetworkRouting.attemptOrder(for: url)
+        var lastFailureReason: String?
+        var hardFailureCode: Int?
+
+        for (index, useDirect) in routes.enumerated() {
+            guard Date() < deadline else { break }
+            let remaining = deadline.timeIntervalSinceNow
+            let routeBudget = index + 1 < routes.count ? min(4.5, max(1.5, remaining * 0.55)) : remaining
+            let routeDeadline = Date().addingTimeInterval(routeBudget)
+
+            let fetchedResult = await fetchPlaylist(url: url, headers: headers, direct: useDirect, deadline: routeDeadline)
+            switch fetchedResult {
+            case .success(let fetched):
+                var verdict = await validatePlaylist(fetched, headers: headers, direct: useDirect, deadline: routeDeadline)
                 if verdict.playable {
-                    var relay = verdict
-                    relay.needsDirectRelay = true
-                    logger.notice("preflight_direct_relay host=\(url.host ?? "?", privacy: .public) systemError=\(String(describing: error), privacy: .public)")
-                    return relay
+                    if useDirect {
+                        AnimeNetworkRouting.markHostDirectOK(url.host)
+                        if proxyConfigured {
+                            verdict.needsDirectRelay = true
+                            logger.notice("preflight_direct_relay host=\(url.host ?? "?", privacy: .public) mode=direct-first")
+                        }
+                    } else if index > 0 && routes.first == true {
+                        AnimeNetworkRouting.markHostPrefersProxy(url.host)
+                        logger.notice("preflight_fallback_proxy host=\(url.host ?? "?", privacy: .public)")
+                    }
+                    return verdict
                 }
-                return verdict
+                // 当前路由在播放列表或首分片层被拒（如 403/非 HLS）：若有备用路由，继续试下一条路由。
+                lastFailureReason = verdict.failure
+                if let failure = verdict.failure, failure.hasSuffix("-404") || failure.hasSuffix("-410") {
+                    hardFailureCode = failure.hasSuffix("-404") ? 404 : 410
+                }
+            case .failure(let error):
+                if case FetchError.http(let code) = error {
+                    lastFailureReason = "playlist-http-\(code)"
+                    if code == 404 || code == 410 { hardFailureCode = code }
+                } else {
+                    lastFailureReason = nil
+                }
             }
-            // 两条路由都失败：HTTP 拒绝判死；网络级错误（超时/DNS）不判死，播放器兜底。
-            if case .failure(let directError) = directResult, case FetchError.http(let code) = directError,
-               code == 401 || code == 403 || code == 404 || code == 410 || code >= 500 {
-                return .fail("playlist-http-\(code)")
-            }
-            if case FetchError.http(let code) = error, code == 404 || code == 410 {
-                return .fail("playlist-http-\(code)")
-            }
-            return .pass
         }
+
+        if let code = hardFailureCode {
+            return .fail("playlist-http-\(code)")
+        }
+        if let reason = lastFailureReason,
+           reason == "playlist-not-hls" || reason == "variant-not-hls" || reason == "playlist-empty-master" || reason == "playlist-no-segments"
+            || reason.contains("-401") || reason.contains("-403") || reason.contains("-5") {
+            return .fail(reason)
+        }
+        // 两条路由均因超时/传输波动未出明确结论：不判死，交给播放器兜底，但不标 verified。
+        return .pass
     }
 
     private static func validatePlaylist(_ fetched: FetchResult, headers: [String: String],
@@ -96,7 +214,7 @@ enum AnimePlaybackPreflight {
             guard let variant = bestVariantURL(in: text, base: fetched.url) else {
                 return .fail("playlist-empty-master")
             }
-            guard Date() < deadline else { return passWith(fetched) }
+            guard Date() < deadline else { return passWith(fetched, verified: true) }
             let nested = await fetchPlaylist(url: variant, headers: headers, direct: direct, deadline: deadline)
             switch nested {
             case .success(let media):
@@ -105,9 +223,11 @@ enum AnimePlaybackPreflight {
                 if verdict.playable { verdict.resolvedURL = media.url; verdict.playlistBody = media.body }
                 return verdict
             case .failure(let error):
-                if case FetchError.http(let code) = error, code == 404 || code == 410 { return .fail("variant-http-\(code)") }
-                // variant 取不到但 master 有效：不判死。
-                return passWith(fetched)
+                if case FetchError.http(let code) = error, [401, 403, 404, 410].contains(code) || code >= 500 {
+                    return .fail("variant-http-\(code)")
+                }
+                // variant 网络波动但 master 有效：不判死。
+                return passWith(fetched, verified: false)
             }
         }
         var verdict = await checkFirstSegment(playlist: fetched, headers: headers, direct: direct, deadline: deadline)
@@ -115,8 +235,8 @@ enum AnimePlaybackPreflight {
         return verdict
     }
 
-    private static func passWith(_ fetched: FetchResult) -> Verdict {
-        var verdict = Verdict.pass
+    private static func passWith(_ fetched: FetchResult, verified: Bool) -> Verdict {
+        var verdict = Verdict(playable: true, verified: verified)
         verdict.resolvedURL = fetched.url
         verdict.playlistBody = fetched.body
         return verdict
@@ -130,7 +250,7 @@ enum AnimePlaybackPreflight {
             // 空列表/纯注释：判死。
             return .fail("playlist-no-segments")
         }
-        guard Date() < deadline else { return .pass }
+        guard Date() < deadline else { return Verdict(playable: true, verified: true) }
         let session = makeSession(direct: direct, timeout: min(4, max(1, deadline.timeIntervalSinceNow)))
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: segment, cachePolicy: .reloadIgnoringLocalCacheData)
@@ -138,49 +258,70 @@ enum AnimePlaybackPreflight {
         request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         do {
             let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { return .pass }
+            guard let http = response as? HTTPURLResponse else { return Verdict(playable: true, verified: false) }
             // 200/206 都算通过；403/401/404/410/5xx 判死；其余不判死。
             if (200...299).contains(http.statusCode) {
                 var count = 0
-                for try await _ in bytes { count += 1; if count >= 1024 { break } }
-                return .pass
+                for try await _ in bytes { count += 1; if count >= 512 { break } }
+                return Verdict(playable: true, verified: count > 0)
             }
             if [401, 403, 404, 410].contains(http.statusCode) || http.statusCode >= 500 {
                 return .fail("segment-http-\(http.statusCode)")
             }
-            return .pass
+            return Verdict(playable: true, verified: false)
         } catch {
-            return .pass
+            return Verdict(playable: true, verified: false)
         }
     }
 
     // MARK: - 直链（mp4 等）
 
     private static func checkDirect(url: URL, headers: [String: String], deadline: Date) async -> Verdict {
-        let system = await probeRange(url: url, headers: headers, direct: false, deadline: deadline)
-        switch system {
-        case .success(let result):
-            if looksLikeHTML(result.body) { return .fail("direct-html-body") }
-            return .pass
-        case .failure(let error):
-            guard Date() < deadline else { return .pass }
-            let direct = await probeRange(url: url, headers: headers, direct: true, deadline: deadline)
-            if case .success(let result) = direct {
-                if looksLikeHTML(result.body) { return .fail("direct-html-body") }
-                var verdict = Verdict.pass
-                verdict.needsDirectRelay = true
-                logger.notice("preflight_direct_relay host=\(url.host ?? "?", privacy: .public) systemError=\(String(describing: error), privacy: .public)")
+        let proxyConfigured = AnimeNetworkRouting.isSystemProxyConfigured()
+        let routes = AnimeNetworkRouting.attemptOrder(for: url)
+        var lastFailureReason: String?
+
+        for (index, useDirect) in routes.enumerated() {
+            guard Date() < deadline else { break }
+            let remaining = deadline.timeIntervalSinceNow
+            let routeBudget = index + 1 < routes.count ? min(4.5, max(1.5, remaining * 0.55)) : remaining
+            let routeDeadline = Date().addingTimeInterval(routeBudget)
+
+            let result = await probeRange(url: url, headers: headers, direct: useDirect, deadline: routeDeadline)
+            switch result {
+            case .success(let fetched):
+                if looksLikeHTML(fetched.body) {
+                    lastFailureReason = "direct-html-body"
+                    continue
+                }
+                var verdict = Verdict(playable: true, verified: !fetched.body.isEmpty)
+                verdict.resolvedURL = fetched.url
+                if useDirect {
+                    AnimeNetworkRouting.markHostDirectOK(url.host)
+                    if proxyConfigured {
+                        verdict.needsDirectRelay = true
+                        logger.notice("preflight_direct_relay host=\(url.host ?? "?", privacy: .public) mode=direct-mp4")
+                    }
+                } else if index > 0 && routes.first == true {
+                    AnimeNetworkRouting.markHostPrefersProxy(url.host)
+                    logger.notice("preflight_fallback_proxy host=\(url.host ?? "?", privacy: .public) mode=mp4")
+                }
                 return verdict
+            case .failure(let error):
+                if case FetchError.http(let code) = error {
+                    lastFailureReason = "direct-http-\(code)"
+                } else {
+                    lastFailureReason = nil
+                }
             }
-            if case .failure(let directError) = direct, case FetchError.http(let code) = directError,
-               code == 401 || code == 403 || code == 404 || code == 410 || code >= 500 {
-                return .fail("direct-http-\(code)")
-            }
-            if case FetchError.http(let code) = error, code == 404 || code == 410 {
-                return .fail("direct-http-\(code)")
-            }
-            return .pass
         }
+
+        if let reason = lastFailureReason,
+           reason == "direct-html-body" || reason.contains("-401") || reason.contains("-403")
+            || reason.contains("-404") || reason.contains("-410") || reason.contains("-5") {
+            return .fail(reason)
+        }
+        return .pass
     }
 
     private static func probeRange(url: URL, headers: [String: String], direct: Bool,
@@ -281,6 +422,7 @@ enum AnimePlaybackPreflight {
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout + 2
         return URLSession(configuration: config)
