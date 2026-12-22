@@ -72,10 +72,10 @@ struct IconStudioSettingsTab: View {
                 } label: {
                     Text(t("settings.iconStudio.addKey"))
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(IconStudioAccentForeground(tint: .accentColor))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(hex: "0A84FF")))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.accentColor))
                 }
                 .buttonStyle(.plain)
                 .disabled(newAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -83,7 +83,7 @@ struct IconStudioSettingsTab: View {
                 Link(destination: URL(string: "https://macosicons.com/zh/developers")!) {
                     Image(systemName: "arrow.up.right.square")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Color(hex: "0A84FF").opacity(0.85))
+                        .foregroundStyle(Color.accentColor.opacity(0.85))
                 }
                 .help(t("settings.iconStudio.getKeyHelp"))
             }
@@ -152,7 +152,7 @@ struct IconStudioSettingsTab: View {
                     notifyConfigurationChanged()
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color(hex: "0A84FF"))
+                .foregroundStyle(Color.accentColor)
                 .buttonStyle(.plain)
             }
 
@@ -237,7 +237,7 @@ struct IconStudioSettingsTab: View {
                     chooseScanFolder()
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color(hex: "0A84FF"))
+                .foregroundStyle(Color.accentColor)
                 .buttonStyle(.plain)
             }
 

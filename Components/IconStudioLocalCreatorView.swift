@@ -13,7 +13,7 @@ struct IconStudioLocalCreatorView: View {
 
     private let colorSwatches = ["1F2937", "0F172A", "311042", "3B0D1D", "0B3B3C", "F5F5F7"]
     private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
-    private var accentTint: Color { .blue }
+    private var accentTint: Color { .accentColor }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -225,7 +225,7 @@ struct IconStudioLocalCreatorView: View {
                         systemImage: "checkmark.circle"
                     )
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                     .lineLimit(1)
                     .padding(.horizontal, 16)
                     .frame(height: 36)
@@ -293,7 +293,7 @@ struct IconStudioLocalCreatorView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isActive ? Color.white : txt.secondary)
+                .foregroundStyle(isActive ? AnyShapeStyle(IconStudioAccentForeground(tint: accentTint)) : AnyShapeStyle(txt.secondary))
                 .lineLimit(1)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)

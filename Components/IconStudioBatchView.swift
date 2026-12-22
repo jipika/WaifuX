@@ -12,7 +12,7 @@ struct IconStudioBatchView: View {
     @Environment(\.arcIsLightMode) private var isLightMode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
-    private var accentTint: Color { .blue }
+    private var accentTint: Color { .accentColor }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -136,7 +136,7 @@ struct IconStudioBatchView: View {
                     } label: {
                         Text(t(mode.titleKey))
                             .font(.caption.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.white : txt.secondary)
+                            .foregroundStyle(isSelected ? AnyShapeStyle(IconStudioAccentForeground(tint: accentTint)) : AnyShapeStyle(txt.secondary))
                             .lineLimit(1)
                             .padding(.horizontal, 11)
                             .frame(height: 28)
@@ -207,7 +207,7 @@ struct IconStudioBatchView: View {
                     }
                 }
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(Color.white)
+                .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                 .padding(.horizontal, 14)
                 .frame(height: 34)
                 .iconStudioAccentSurface(tint: accentTint)
@@ -299,7 +299,7 @@ struct IconStudioBatchView: View {
                         }
                     }
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                     .padding(.horizontal, 15)
                     .frame(height: 34)
                     .iconStudioAccentSurface(tint: accentTint)

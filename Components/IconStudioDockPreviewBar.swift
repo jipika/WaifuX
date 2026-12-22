@@ -40,6 +40,127 @@ private struct StudioScreenProbe: NSViewRepresentable {
     }
 }
 
+private struct StudioLockScreenCover: Sendable {
+    let url: URL
+    let isPrecomposed: Bool
+}
+
+private enum StudioLockScreenCoverResolver {
+    private static let appGroupID = "group.com.waifux.app"
+    private static let prefsFileName = "waifux-wallpaper-prefs.json"
+    private static let displayInstancesFileName = "waifux-display-instances.json"
+
+    private struct PrefsFile: Decodable {
+        let currentVideoPath: String?
+        let currentImagePath: String?
+        let currentVideoPaths: [String: String]?
+        let currentImagePaths: [String: String]?
+        let precomposedImagePaths: Set<String>?
+    }
+
+    private struct DisplayInstance: Decodable {
+        let id: String
+        let displayID: UInt32
+        let thumbnailPath: String?
+    }
+
+    static func resolve(for screenID: String) -> StudioLockScreenCover? {
+        guard !BackgroundRuntimeRole.isIsolatedTest,
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
+            return nil
+        }
+        let fm = FileManager.default
+        let prefsURL = container.appendingPathComponent(prefsFileName)
+        let prefs = (try? Data(contentsOf: prefsURL)).flatMap { try? JSONDecoder().decode(PrefsFile.self, from: $0) }
+        let precomposed = prefs?.precomposedImagePaths ?? []
+        let thumbDir = container.appendingPathComponent(AppGroupCacheBudget.thumbnailDirectoryName, isDirectory: true)
+
+        if let displayID = UInt32(screenID) {
+            let key = "display-\(displayID)"
+
+            // 1. 优先读取推送到该屏锁屏的原尺寸静态图 / 场景 / 网页封面图。
+            if let imagePath = prefs?.currentImagePaths?[key], !imagePath.isEmpty,
+               fm.fileExists(atPath: imagePath) {
+                return StudioLockScreenCover(
+                    url: URL(fileURLWithPath: imagePath),
+                    isPrecomposed: precomposed.contains(imagePath)
+                )
+            }
+
+            // 2. 视频壁纸等走显示器锁屏实例目录里推送的封面图。
+            let instancesURL = container.appendingPathComponent(displayInstancesFileName)
+            if let data = try? Data(contentsOf: instancesURL),
+               let instances = try? JSONDecoder().decode([DisplayInstance].self, from: data),
+               let thumbPath = instances.first(where: { $0.displayID == displayID })?.thumbnailPath,
+               !thumbPath.isEmpty,
+               fm.fileExists(atPath: thumbPath) {
+                return StudioLockScreenCover(url: URL(fileURLWithPath: thumbPath), isPrecomposed: false)
+            }
+
+            // 3. 实例目录尚未落盘时，按该屏推送的视频 ID 找对应缩略图封面。
+            if let videoPath = prefs?.currentVideoPaths?[key], !videoPath.isEmpty {
+                let videoID = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
+                let thumbURL = thumbDir.appendingPathComponent("\(videoID).jpg")
+                if fm.fileExists(atPath: thumbURL.path) {
+                    return StudioLockScreenCover(url: thumbURL, isPrecomposed: false)
+                }
+            }
+        }
+
+        // 4. 仅在没有分屏记录时回退 legacy 全局锁屏推送源。
+        let hasPerDisplayEntries = !(prefs?.currentImagePaths?.isEmpty ?? true)
+            || !(prefs?.currentVideoPaths?.isEmpty ?? true)
+        if !hasPerDisplayEntries {
+            if let imagePath = prefs?.currentImagePath, !imagePath.isEmpty,
+               fm.fileExists(atPath: imagePath) {
+                return StudioLockScreenCover(
+                    url: URL(fileURLWithPath: imagePath),
+                    isPrecomposed: precomposed.contains(imagePath)
+                )
+            }
+            if let videoPath = prefs?.currentVideoPath, !videoPath.isEmpty {
+                let videoID = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
+                let thumbURL = thumbDir.appendingPathComponent("\(videoID).jpg")
+                if fm.fileExists(atPath: thumbURL.path) {
+                    return StudioLockScreenCover(url: thumbURL, isPrecomposed: false)
+                }
+            }
+        }
+
+        return nil
+    }
+}
+
+@MainActor
+private final class StudioLockScreenPrefsObserver: ObservableObject {
+    @Published private(set) var revision = 0
+
+    init() {
+        guard !BackgroundRuntimeRole.isIsolatedTest else { return }
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let target = Unmanaged<StudioLockScreenPrefsObserver>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor [weak target] in
+                    target?.revision &+= 1
+                }
+            },
+            "com.waifux.app.wallpaper.prefsChanged" as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    deinit {
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+    }
+}
+
 private struct StudioWallpaperRequest: Equatable, Sendable {
     let screenID: String
     let managed: URL?
@@ -56,17 +177,31 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
         let url: URL
         let modified: Date?
         let byteCount: Int?
+        let isPrecomposed: Bool
         let image: CGImage
     }
 
     @MainActor
     func load(on screen: NSScreen, reusing previous: Frame? = nil) async -> Frame? {
         guard !Task.isCancelled, screen.wallpaperScreenIdentifier == screenID else { return nil }
-        if let poster, let frame = await decode(poster, reusing: previous) { return frame }
+        // WaifuX 接管该屏且开启锁屏同步时，优先使用推送给锁屏的封面图，避免回退到方形 Workshop 缩略图。
+        if managed != nil,
+           WaifuXPreferences.shared.object(forKey: "dynamic_lock_screen_enabled") as? Bool ?? true {
+            let id = screenID
+            let cover = await Task.detached(priority: .utility) {
+                StudioLockScreenCoverResolver.resolve(for: id)
+            }.value
+            if let cover,
+               let frame = await decode(cover.url, isPrecomposed: cover.isPrecomposed, reusing: previous) {
+                return frame
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if let poster, let frame = await decode(poster, isPrecomposed: false, reusing: previous) { return frame }
         // 仅在 WaifuX 没有接管该屏时读取系统桌面。接管中的失效路径不能回退到旧壁纸。
         guard let url = managed ?? NSWorkspace.shared.desktopImageURL(for: screen), url.isFileURL else { return nil }
         if managed == nil || LocalImageThumbnailCache.isRasterImageFile(url) {
-            return await decode(url, reusing: previous)
+            return await decode(url, isPrecomposed: false, reusing: previous)
         }
         guard !Task.isCancelled else { return nil }
         let record = MediaLibraryService.shared.downloadRecord(forLocalFilePath: url.path)
@@ -79,12 +214,12 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
         )
         let result = await LibraryThumbnailDiskReader.shared.resolve(lookup, prioritizeVisible: true)
         for candidate in [result.thumbnailURL, result.localGIFURL].compactMap({ $0 }) {
-            if let frame = await decode(candidate, reusing: previous) { return frame }
+            if let frame = await decode(candidate, isPrecomposed: false, reusing: previous) { return frame }
         }
         return nil
     }
 
-    private func decode(_ url: URL, reusing previous: Frame?) async -> Frame? {
+    private func decode(_ url: URL, isPrecomposed: Bool, reusing previous: Frame?) async -> Frame? {
         guard url.isFileURL, !Task.isCancelled,
               !["mp4", "mov", "m4v", "mkv", "webm"].contains(url.pathExtension.lowercased()) else { return nil }
         let work = Task.detached(priority: .utility) { () -> Frame? in
@@ -94,8 +229,9 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
             guard !Task.isCancelled,
                   let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
                   info.isRegularFile == true else { return nil }
-            if let previous, previous.url == file, let date = info.contentModificationDate,
-               previous.modified == date, let size = info.fileSize, previous.byteCount == size {
+            if let previous, previous.url == file, previous.isPrecomposed == isPrecomposed,
+               let date = info.contentModificationDate, previous.modified == date,
+               let size = info.fileSize, previous.byteCount == size {
                 return previous
             }
             guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(file as CFURL, nil),
@@ -107,7 +243,8 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
                 kCGImageSourceThumbnailMaxPixelSize: pixelLimit
             ]
             guard !Task.isCancelled, let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-            return Frame(url: file, modified: info.contentModificationDate, byteCount: info.fileSize, image: image)
+            return Frame(url: file, modified: info.contentModificationDate, byteCount: info.fileSize,
+                         isPrecomposed: isPrecomposed, image: image)
         }
         return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
@@ -119,9 +256,11 @@ private struct StudioWallpaper: View {
         let frame: StudioWallpaperRequest.Frame
         let layout: CropLayout
         let pixels: CGSize
+        let screenPoints: CGSize
     }
 
     @ObservedObject private var wallpaper = CurrentWallpaperService.shared
+    @StateObject private var lockScreenObserver = StudioLockScreenPrefsObserver()
     @Environment(\.displayScale) private var scale
     @State private var screen: NSScreen?
     @State private var revision = 0
@@ -137,8 +276,10 @@ private struct StudioWallpaper: View {
            VideoWallpaperManager.shared.assignedVideoURL(for: screen)?.standardizedFileURL == managed.standardizedFileURL {
             poster = VideoWallpaperManager.shared.posterURL(for: screen)
         }
+        let pixelLimit = min(3840, max(Int(1440 * scale), Int(max(screen.frame.width, screen.frame.height) * screen.backingScaleFactor)))
         return StudioWallpaperRequest(screenID: id, managed: managed, poster: poster,
-                                      revision: revision, pixelLimit: min(2880, Int(1440 * scale)))
+                                      revision: revision &+ lockScreenObserver.revision,
+                                      pixelLimit: pixelLimit)
     }
 
     var body: some View {
@@ -147,7 +288,12 @@ private struct StudioWallpaper: View {
             .background(StudioScreenProbe(screen: $screen))
             .overlay {
                 if let loaded, let key, key.hasSameSource(as: loaded.request) {
-                    StudioDesktopStrip(image: loaded.frame.image, pixels: loaded.pixels, layout: loaded.layout)
+                    StudioDesktopStrip(
+                        image: loaded.frame.image,
+                        pixels: loaded.pixels,
+                        screenPoints: loaded.screenPoints,
+                        layout: loaded.layout
+                    )
                 }
             }
             .clipped()
@@ -169,11 +315,15 @@ private struct StudioWallpaper: View {
         guard !Task.isCancelled, key == request else { return }
         guard let frame else { loaded = nil; return }
 
-        let pixels = CGSize(width: screen.frame.width * screen.backingScaleFactor,
-                            height: screen.frame.height * screen.backingScaleFactor)
+        let screenPoints = screen.frame.size
+        let pixels = CGSize(width: screenPoints.width * screen.backingScaleFactor,
+                            height: screenPoints.height * screen.backingScaleFactor)
         let source = CGSize(width: frame.image.width, height: frame.image.height)
         let layout: CropLayout
-        if key.managed != nil {
+        if frame.isPrecomposed {
+            // 预合成锁屏帧已包含该屏的裁切与黑边，避免重复套用显示器裁剪设置。
+            layout = CropLayoutEngine.compute(wallpaperSize: source, screenSize: pixels, settings: .defaultSettings)
+        } else if key.managed != nil {
             // 裁剪由菜单栏 Helper 写入；返回工坊时即使位图没变，也要更新当前显示器的取景。
             let saved = await Task.detached(priority: .utility) {
                 UInt32(key.screenID).flatMap { DisplayCropSettingsStore.readSharedCropPrefs()[$0] }
@@ -185,14 +335,15 @@ private struct StudioWallpaper: View {
                 options: NSWorkspace.shared.desktopImageOptions(for: screen))
         }
         guard !Task.isCancelled, key == request else { return }
-        loaded = Snapshot(request: key, frame: frame, layout: layout, pixels: pixels)
+        loaded = Snapshot(request: key, frame: frame, layout: layout, pixels: pixels, screenPoints: screenPoints)
     }
 }
 
-/// 先按真实桌面排版，再从底部居中取景。只绘制横幅，不创建全屏位图。
+/// 先按真实桌面排版，再按 1:1 屏幕点比例居中截取实际底部 Dock 区域。只绘制横幅，不创建全屏位图。
 private struct StudioDesktopStrip: View {
     let image: CGImage
     let pixels: CGSize
+    let screenPoints: CGSize
     let layout: CropLayout
 
     static func systemLayout(source: CGSize, pixels: CGSize,
@@ -211,7 +362,11 @@ private struct StudioDesktopStrip: View {
         if let desktop = WallpaperPresentationLayerTree.geometry(for: layout, in: CGRect(origin: .zero, size: pixels)) {
             Canvas { context, size in
                 // 桌面图层以左下为原点，Canvas 以左上为原点。翻转矩形位置，图像本身保持正向。
-                let scale = max(size.width / pixels.width, size.height / pixels.height)
+                // 按真实桌面 1:1 点比例还原，再居中贴齐底部，呈现实际桌面底部 Dock 处的画面；横幅宽于屏幕时才放大铺满。
+                let realDesktopScale = (pixels.width > 0 && screenPoints.width > 0)
+                    ? (screenPoints.width / pixels.width)
+                    : 0
+                let scale = max(realDesktopScale, size.width / pixels.width, size.height / pixels.height)
                 let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: -scale,
                     tx: (size.width - pixels.width * scale) / 2, ty: size.height)
                 context.clip(to: Path(desktop.viewport.applying(transform)))
@@ -336,11 +491,11 @@ struct IconStudioDockPreviewBar: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(active ? Color.white : .primary)
+                .foregroundStyle(active ? AnyShapeStyle(IconStudioAccentForeground(tint: .accentColor)) : AnyShapeStyle(Color.primary))
                 .padding(.horizontal, 10).frame(height: 24)
                 .background {
                     if active {
-                        Capsule().fill(Color.blue)
+                        Capsule().fill(Color.accentColor)
                             .matchedGeometryEffect(id: "dockBatchPreviewPill", in: previewModeNamespace)
                     }
                 }

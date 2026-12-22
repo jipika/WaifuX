@@ -19,6 +19,17 @@ extension View {
     }
 }
 
+/// 跟随系统主色调（含亮黄等高亮度强调色），常规主色用白字、极亮主色切黑字以保证对比度。
+struct IconStudioAccentForeground: ShapeStyle {
+    let tint: Color
+
+    func resolve(in environment: EnvironmentValues) -> Color {
+        let rgb = tint.resolve(in: environment)
+        let luminance = 0.2126 * rgb.linearRed + 0.7152 * rgb.linearGreen + 0.0722 * rgb.linearBlue
+        return luminance > 0.55 ? .black : .white
+    }
+}
+
 /// 图标工坊共享的 Kingfisher 降采样处理器（Swift 6 主线程隔离，避免重复构造与全尺寸主线程解码）
 @MainActor
 enum IconStudioImageProcessors {
@@ -47,7 +58,7 @@ struct IconStudioView: View {
 
     @Environment(\.arcIsLightMode) private var isLightMode
     private var txt: ArcTextColors { ArcTextColors(isLightMode: isLightMode) }
-    private var accentTint: Color { .blue }
+    private var accentTint: Color { .accentColor }
     private var sidebarColor: Color { isLightMode ? Color(hex: "EDF4FC") : Color(hex: "242830") }
 
     private var atmosphereIcon: NSImage? {
@@ -187,7 +198,7 @@ struct IconStudioView: View {
                 } label: {
                     Image(systemName: viewModel.isMultiSelectMode ? "checkmark.circle.fill" : "checkmark.circle")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(viewModel.isMultiSelectMode ? Color.white : txt.secondary)
+                        .foregroundStyle(viewModel.isMultiSelectMode ? AnyShapeStyle(IconStudioAccentForeground(tint: accentTint)) : AnyShapeStyle(txt.secondary))
                         .frame(width: 32, height: 32)
                         .contentShape(Circle())
                         .background(viewModel.isMultiSelectMode ? accentTint : Color.clear, in: Circle())
@@ -380,7 +391,7 @@ struct IconStudioView: View {
             } label: {
                 Text(String(format: t("iconStudio.action.batchSelected"), viewModel.multiSelectedAppIDs.count))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .iconStudioAccentSurface(tint: accentTint)
@@ -509,7 +520,6 @@ struct IconStudioView: View {
                 Button {
                     viewModel.enterBatchMode()
                 } label: {
-                    let tint = atmosphere.referenceImage == nil ? Color.accentColor : atmosphere.tint.primary
                     Label(
                         viewModel.isMultiSelectMode && !viewModel.multiSelectedAppIDs.isEmpty
                             ? String(format: t("iconStudio.action.batchModeCount"), viewModel.multiSelectedAppIDs.count)
@@ -517,11 +527,10 @@ struct IconStudioView: View {
                         systemImage: "square.grid.2x2"
                     )
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(StudioBatchButtonText(tint: tint))
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .iconStudioAccentSurface(tint: tint)
-                    .overlay(Capsule().strokeBorder(txt.border, lineWidth: 0.75).allowsHitTesting(false))
+                    .iconStudioAccentSurface(tint: accentTint)
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1119,7 +1128,7 @@ struct IconStudioView: View {
                 } label: {
                     Label(t("iconStudio.action.forceRefresh"), systemImage: "arrow.clockwise")
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                         .padding(.horizontal, 14)
                         .frame(height: 34)
                         .iconStudioAccentSurface(tint: accentTint)
@@ -1329,17 +1338,6 @@ private struct IconStudioAtmosphereBackground: View {
             .drawingGroup(opaque: true)
             .transaction { $0.animation = nil }
         }
-    }
-}
-
-// 亮黄、白色或深色图标都保留原主色，按实际外观选取对比度更高的文字。
-private struct StudioBatchButtonText: ShapeStyle {
-    let tint: Color
-
-    func resolve(in environment: EnvironmentValues) -> Color {
-        let rgb = tint.resolve(in: environment)
-        let luminance = 0.2126 * rgb.linearRed + 0.7152 * rgb.linearGreen + 0.0722 * rgb.linearBlue
-        return luminance > 0.179 ? .black : .white
     }
 }
 
@@ -1658,7 +1656,7 @@ private struct IconWallTileShell<ActionContent: View>: View {
                         Text(isApplying ? t("iconStudio.action.applying") : t("iconStudio.action.apply"))
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .iconStudioAccentSurface(tint: accentTint)
@@ -1706,7 +1704,7 @@ private struct IconWallTileShell<ActionContent: View>: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, accentTint)
+                    .foregroundStyle(IconStudioAccentForeground(tint: accentTint), accentTint)
                     .background(Color(nsColor: .windowBackgroundColor), in: Circle())
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                     .padding(4)
