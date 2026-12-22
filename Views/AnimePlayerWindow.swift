@@ -704,6 +704,8 @@ private struct DanmakuControlGroup: View {
             .popover(isPresented: $showDanmakuSettings, arrowEdge: .top) {
                 AnimeDanmakuSettingsPanel(viewModel: viewModel)
                     .frame(width: 340, height: 520)
+                    .preferredColorScheme(.dark)
+                    .environment(\.colorScheme, .dark)
             }
         }
     }
@@ -1109,8 +1111,8 @@ private struct PlayerCustomTitleBar: View {
         HStack(spacing: 12) {
             // 左侧：自定义红绿灯按钮
             CustomWindowControls(
-                onClose: { NSApp.keyWindow?.performClose(nil) },
-                onMinimize: { NSApp.keyWindow?.performMiniaturize(nil) },
+                onClose: { AnimeWindowManager.shared.performClose(for: animeId) },
+                onMinimize: { AnimeWindowManager.shared.performMiniaturize(for: animeId) },
                 onMaximize: { NotificationCenter.default.post(name: .togglePlayerFullScreen, object: animeId) }
             )
 
@@ -2671,6 +2673,7 @@ struct LiquidGlassCaptchaSheet: View {
     let onCancel: () -> Void
     let onVerified: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.themeColors) private var themeColors
     @State private var isCancelHovered = false
     @State private var isVerifyHovered = false
 
@@ -2719,11 +2722,11 @@ struct LiquidGlassCaptchaSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(t("player.securityVerification"))
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(themeColors.textPrimary)
 
                     Text(session.rule.name)
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(themeColors.textSecondary)
                 }
             }
 
@@ -2736,9 +2739,9 @@ struct LiquidGlassCaptchaSheet: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(themeColors.textSecondary)
                     .frame(width: 32, height: 32)
-                    .background(Color.white.opacity(isCancelHovered ? 0.1 : 0.05))
+                    .background(isCancelHovered ? themeColors.controlFillHover : themeColors.controlFill)
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
@@ -2760,7 +2763,7 @@ struct LiquidGlassCaptchaSheet: View {
 
             Text(t("player.completeVerificationInstructions"))
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(themeColors.textSecondary)
 
             Spacer()
         }
@@ -2780,11 +2783,11 @@ struct LiquidGlassCaptchaSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "globe")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(themeColors.textTertiary)
 
                     Text(session.startURL.host ?? t("player.verificationPage"))
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(themeColors.textSecondary)
                 }
 
                 Spacer()
@@ -2806,7 +2809,7 @@ struct LiquidGlassCaptchaSheet: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(hex: "1A1A20"))
+            .background(themeColors.elevatedSurface)
 
             // WebView
             CaptchaVerificationWebView(
@@ -2815,11 +2818,11 @@ struct LiquidGlassCaptchaSheet: View {
             )
             .frame(minHeight: 480)
         }
-        .background(Color(hex: "121216"))
+        .background(themeColors.surface)
         .cornerRadius(12)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                .stroke(themeColors.borderSubtle, lineWidth: 1)
         )
         .padding(.horizontal, 20)
     }
@@ -2834,13 +2837,13 @@ struct LiquidGlassCaptchaSheet: View {
             } label: {
                 Text(t("cancel"))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(themeColors.textSecondary)
                     .frame(width: 100, height: 36)
-                    .background(Color.white.opacity(isCancelHovered ? 0.1 : 0.05))
+                    .background(isCancelHovered ? themeColors.controlFillHover : themeColors.controlFill)
                     .cornerRadius(8)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                            .stroke(themeColors.borderDefault, lineWidth: 1)
                     )
             }
             .buttonStyle(.plain)

@@ -15,6 +15,7 @@ final class RendererComponentUpdater: ObservableObject {
     @Published private(set) var didInstall = false
     private var operation: Task<Void, Never>?
     private var windowController: NSWindowController?
+    private var windowObservers: [NSObjectProtocol] = []
     private var presentWhenFinished = false
     private let installer = RendererComponentInstaller()
 
@@ -104,21 +105,21 @@ final class RendererComponentUpdater: ObservableObject {
     private func showWindow() {
         if windowController == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 440),
-                                  styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+                                  styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = t("渲染组件更新")
             window.isReleasedWhenClosed = false
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
             window.isOpaque = false
             window.backgroundColor = .clear
-            window.appearance = NSAppearance(named: .darkAqua)
             window.hasShadow = true
             window.isMovableByWindowBackground = true
+            window.appearance = NSAppearance(named: .darkAqua)
             window.tabbingMode = .disallowed
-            // Settings is also floating; this utility window must remain reachable above it.
-            window.level = .floating
+            window.level = .normal
+            WindowSpaceCoordinator.register(window, role: .utilitySecondary)
             let bounds = NSRect(x: 0, y: 0, width: 520, height: 440)
-            let hostingView = NSHostingView(rootView: RendererComponentUpdateView(updater: self).ignoresSafeArea())
+            let hostingView = NSHostingView(rootView: RendererComponentUpdateView(updater: self).applyTheme().ignoresSafeArea())
             // #130/#132：固定 520×440 面板，frame 手动铺满，不参与窗口约束反推。
             hostingView.sizingOptions = []
             hostingView.frame = bounds
@@ -146,9 +147,39 @@ final class RendererComponentUpdater: ObservableObject {
             window.contentView = backdrop
             window.center()
             windowController = NSWindowController(window: window)
+            let closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak window] _ in
+                MainActor.assumeIsolated {
+                    if let closedWindow = window {
+                        AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+                    }
+                }
+            }
+            let miniaturizeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didMiniaturizeNotification,
+                object: window,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+                }
+            }
+            let deminiaturizeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didDeminiaturizeNotification,
+                object: window,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+                }
+            }
+            windowObservers = [closeObserver, miniaturizeObserver, deminiaturizeObserver]
         }
         guard let window = windowController?.window else { return }
-        WindowSpaceCoordinator.show(window)
+        WindowSpaceCoordinator.show(window, role: .utilitySecondary)
         window.standardWindowButton(.closeButton)?.isHidden = true
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true

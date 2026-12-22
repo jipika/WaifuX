@@ -458,7 +458,11 @@ final class StatusBarController: NSObject {
 
         if showQuickSwitcher {
             if quickSwitcherController.dismissForStatusItemClick() { return }
-            let targetScreen = sender.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+            let mouseLocation = NSEvent.mouseLocation
+            let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
+                ?? sender.window?.screen
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
             // 打开前的参数准备（按屏查当前壁纸 / 解析设计目标）也可能是慢点，
             // 单独打点才能区分「点击到弹窗出现」到底耗在哪一段。
             let urlStart = Date()

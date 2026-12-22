@@ -26,6 +26,7 @@ class AnimePlayerWindowController: NSWindowController {
         
         // 窗口设置
         window.title = anime.title
+        window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(Color(hex: "0A0A0C"))
         
         // 隐藏原生标题栏，使用自定义标题栏
@@ -39,7 +40,7 @@ class AnimePlayerWindowController: NSWindowController {
         window.minSize = NSSize(width: 900, height: 500)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
-        WindowSpaceCoordinator.prepare(window)
+        WindowSpaceCoordinator.register(window, role: .standardSecondary)
         if let visibleFrame = WindowSpaceCoordinator.visibleFrame() {
             let origin = NSPoint(
                 x: visibleFrame.midX - window.frame.width / 2,
@@ -69,6 +70,8 @@ class AnimePlayerWindowController: NSWindowController {
         
         // 设置内容视图（传入 player）
         let contentView = AnimePlayerWindow(viewModel: viewModel, player: player)
+            .environment(\.colorScheme, .dark)
+            .environment(\.themeColors, ThemeColors(isDarkMode: true))
         let playerHosting = EdgeToEdgeHostingView(rootView: contentView)
         // #130/#132：播放器窗尺寸由 NSWindow 管理（minSize 900×500），用普通容器
         // 承载宿主，尺寸单向传递，避免内嵌视频/平台视图反推窗口约束形成布局循环。
@@ -179,11 +182,14 @@ class AnimePlayerWindowController: NSWindowController {
     
     func showWindow() {
         guard let window else { return }
-        WindowSpaceCoordinator.show(window)
+        WindowSpaceCoordinator.show(window, role: .standardSecondary)
     }
     
     func closeWindow() {
         releaseResourcesForClose()
+        if let window {
+            WindowSpaceCoordinator.unregister(window)
+        }
         window?.close()
     }
 
@@ -202,8 +208,20 @@ class AnimePlayerWindowController: NSWindowController {
 // MARK: - NSWindowDelegate
 extension AnimePlayerWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
+        let closedWindow = (notification.object as? NSWindow) ?? window
         releaseResourcesForClose()
         AnimeWindowManager.shared.windowWillClose(animeId: animeId)
+        if let closedWindow {
+            AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
     }
     
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -255,9 +273,8 @@ class AnimeWindowManager: ObservableObject {
     }
     
     func presentDownloadVerification(rule: AnimeRule, episode: AnimeDetail.AnimeEpisodeItem) {
-        if let existing = downloadVerificationWindows[rule.id] {
-            existing.showWindow(nil)
-            existing.window?.makeKeyAndOrderFront(nil)
+        if let existing = downloadVerificationWindows[rule.id], let window = existing.window {
+            WindowSpaceCoordinator.show(window, role: .utilitySecondary)
             return
         }
         guard let url = URL(string: episode.url), ["http", "https"].contains(url.scheme ?? "") else { return }
@@ -266,8 +283,19 @@ class AnimeWindowManager: ObservableObject {
             self?.downloadVerificationWindows.removeValue(forKey: rule.id)
         }
         downloadVerificationWindows[rule.id] = controller
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        if let window = controller.window {
+            WindowSpaceCoordinator.show(window, role: .utilitySecondary)
+        }
+    }
+
+    /// 精确关闭指定动漫的播放窗口（供自绘红绿灯调用，不依赖 keyWindow）。
+    func performClose(for animeId: String) {
+        windowControllers[animeId]?.window?.performClose(nil)
+    }
+
+    /// 精确最小化指定动漫的播放窗口（供自绘红绿灯调用，不依赖 keyWindow）。
+    func performMiniaturize(for animeId: String) {
+        windowControllers[animeId]?.window?.performMiniaturize(nil)
     }
 
     /// 关闭指定动漫的窗口
@@ -283,7 +311,10 @@ class AnimeWindowManager: ObservableObject {
         controllers.forEach { $0.closeWindow() }
         let verificationControllers = Array(downloadVerificationWindows.values)
         downloadVerificationWindows.removeAll()
-        verificationControllers.forEach { $0.close() }
+        verificationControllers.forEach {
+            if let win = $0.window { WindowSpaceCoordinator.unregister(win) }
+            $0.close()
+        }
     }
 }
 
@@ -296,9 +327,11 @@ private final class AnimeDownloadVerificationWindowController: NSWindowControlle
     init(session: CaptchaVerificationSession, onClosed: @escaping () -> Void) {
         self.onClosed = onClosed
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 740),
-                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = t("player.securityVerification") + " · " + session.rule.name
         window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        WindowSpaceCoordinator.register(window, role: .utilitySecondary)
         super.init(window: window)
         window.delegate = self
         window.center()
@@ -325,9 +358,21 @@ private final class AnimeDownloadVerificationWindowController: NSWindowControlle
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func windowWillClose(_ notification: Notification) {
+        let closedWindow = (notification.object as? NSWindow) ?? window
         verificationTask?.cancel()
         verificationTask = nil
         window?.contentView = nil
         onClosed()
+        if let closedWindow {
+            AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
     }
 }

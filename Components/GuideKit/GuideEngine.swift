@@ -266,6 +266,7 @@ final class GuideEngine: ObservableObject {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = false
+        window.isExcludedFromWindowsMenu = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let hostingView = NSHostingView(rootView: GuideOverlayView(engine: self))
         // #130/#132：全屏遮罩尺寸由屏幕决定，禁止 SwiftUI 内容反推窗口尺寸。

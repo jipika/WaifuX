@@ -693,19 +693,68 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     /// AppKit 会额外 release 一次，而 Swift ARC 仍持有强引用 → 悬垂指针，
     /// 下一次访问（如轮询 `window.isVisible`）直接 EXC_BAD_ACCESS（2026-12-08 实测崩溃）。
     /// 因此所有窗口必须交由 ARC 管理生命周期，关闭只 orderOut，由关闭回调驱动状态收敛。
+    private func registerUserFacingWindow(_ window: NSWindow) {
+        #if !WAIFUX_HELPER
+        WindowSpaceCoordinator.register(window, role: .utilitySecondary)
+        #else
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        #endif
+    }
+
+    private func showUserFacingWindow(_ window: NSWindow) {
+        #if !WAIFUX_HELPER
+        WindowSpaceCoordinator.show(window, role: .utilitySecondary)
+        #else
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        #endif
+    }
+
+    private func unregisterUserFacingWindow(_ window: NSWindow) {
+        #if !WAIFUX_HELPER
+        WindowSpaceCoordinator.unregister(window)
+        #endif
+    }
+
+    private func notifyUserFacingWindowClosed(_ window: NSWindow) {
+        #if !WAIFUX_HELPER
+        AppDelegate.shared?.handleAuxiliaryWindowDidClose(window)
+        #endif
+    }
+
+    private func notifyUserFacingWindowChanged() {
+        #if !WAIFUX_HELPER
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+        #endif
+    }
+
     private func makeWindow(width: CGFloat, height: CGFloat, x: CGFloat, y: CGFloat,
                             resizable: Bool = false,
+                            isUserFacing: Bool = false,
                             onClose: (@MainActor @Sendable () -> Void)? = nil) -> NSWindow {
         var style: NSWindow.StyleMask = [.titled, .closable]
         if resizable { style.insert(.resizable) }
+        if isUserFacing { style.insert(.miniaturizable) }
         let window = NSWindow(contentRect: NSRect(x: x, y: y, width: width, height: height),
                               styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        if isUserFacing {
+            window.tabbingMode = .disallowed
+            registerUserFacingWindow(window)
+        } else {
+            window.isExcludedFromWindowsMenu = true
+        }
         if let onClose {
             let token = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { _ in
-                MainActor.assumeIsolated { onClose() }
+            ) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    onClose()
+                    if isUserFacing, let closedWindow = window {
+                        self?.notifyUserFacingWindowClosed(closedWindow)
+                    }
+                }
             }
             windowCloseObservers[ObjectIdentifier(window)] = token
         }
@@ -811,7 +860,7 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         guard loginWindow == nil else { return siteLoggedIn }
         let view = makeWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
         let box = LoginBox()
-        let window = makeWindow(width: 1024, height: 768, x: 200, y: 200, resizable: true) {
+        let window = makeWindow(width: 1024, height: 768, x: 200, y: 200, resizable: true, isUserFacing: true) {
             box.closed = true
         }
         window.contentView = view
@@ -819,18 +868,19 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         window.center()
         loginWindow = window
         loginWebView = view
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showUserFacingWindow(window)
         defer {
             view.navigationDelegate = nil
             view.uiDelegate = nil
             view.stopLoading()
             window.orderOut(nil)
+            unregisterUserFacingWindow(window)
             removeCloseObserver(for: window)
             loginWindow = nil
             loginWebView = nil
             authWindow?.close()
             authPopupClosed()
+            notifyUserFacingWindowChanged()
         }
         view.load(URLRequest(url: URL(string: VSThemesParser.siteOrigin + "/en/login.html")!))
         // 站点硬门：未勾「个人数据处理同意」时 OAuth 点击被 preventDefault（点了没反应）。
@@ -895,7 +945,7 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         }
         let view = makeWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 780))
         let box = LoginBox()
-        let window = makeWindow(width: 1080, height: 780, x: 180, y: 180, resizable: true) {
+        let window = makeWindow(width: 1080, height: 780, x: 180, y: 180, resizable: true, isUserFacing: true) {
             box.closed = true
         }
         window.contentView = view
@@ -903,8 +953,7 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         window.center()
         loginWindow = window
         loginWebView = view
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showUserFacingWindow(window)
         defer {
             teardownPersistentBGWebView()
             teardownPersistentMobileWebView()
@@ -912,11 +961,13 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             view.uiDelegate = nil
             view.stopLoading()
             window.orderOut(nil)
+            unregisterUserFacingWindow(window)
             removeCloseObserver(for: window)
             loginWindow = nil
             loginWebView = nil
             authWindow?.close()
             authPopupClosed()
+            notifyUserFacingWindowChanged()
         }
         view.load(URLRequest(url: targetURL))
         for _ in 0..<300 {
@@ -1086,20 +1137,22 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private func presentManualVerification(url: URL) async throws {
         let view = makeWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
         let box = LoginBox()
-        let window = makeWindow(width: 1024, height: 768, x: 160, y: 160) { box.closed = true }
+        let window = makeWindow(width: 1024, height: 768, x: 160, y: 160, isUserFacing: true) { box.closed = true }
         window.contentView = view
         window.title = LocalizationService.shared.t("VSThemes 网站验证")
         manualWindow = window
         manualWebView = view
-        window.makeKeyAndOrderFront(nil)
+        showUserFacingWindow(window)
         view.load(URLRequest(url: url))
         defer {
             manualWebView = nil
             manualWindow = nil
             window.orderOut(nil)
+            unregisterUserFacingWindow(window)
             removeCloseObserver(for: window)
             view.navigationDelegate = nil
             view.uiDelegate = nil
+            notifyUserFacingWindowChanged()
         }
         try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
             manualReply = reply
@@ -1341,7 +1394,7 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private func presentManualDownloadWindow(url: URL, referer: URL) async throws -> URLRequest {
         let view = makeWebView(frame: NSRect(x: 0, y: 0, width: 1024, height: 768))
         let box = LoginBox()
-        let window = makeWindow(width: 1024, height: 768, x: 180, y: 160, resizable: true) { [weak self] in
+        let window = makeWindow(width: 1024, height: 768, x: 180, y: 160, resizable: true, isUserFacing: true) { [weak self] in
             box.closed = true
             if let reply = self?.signedURLReply {
                 self?.signedURLReply = nil
@@ -1353,8 +1406,7 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         window.center()
         manualDownloadWindow = window
         manualDownloadWebView = view
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showUserFacingWindow(window)
         defer {
             captureTimeout?.cancel(); captureTimeout = nil
             releaseChild()
@@ -1362,10 +1414,12 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             view.uiDelegate = nil
             view.stopLoading()
             window.orderOut(nil)
+            unregisterUserFacingWindow(window)
             removeCloseObserver(for: window)
             manualDownloadWindow = nil
             manualDownloadWebView = nil
             signedURLReply = nil
+            notifyUserFacingWindowChanged()
         }
         armCaptureTimeout(seconds: 120)
         var req = URLRequest(url: url)
@@ -1438,15 +1492,14 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         let child = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 720), configuration: configuration)
         child.navigationDelegate = self
         child.uiDelegate = self
-        let window = makeWindow(width: 520, height: 720, x: 260, y: 160, resizable: true) { [weak self] in
+        let window = makeWindow(width: 520, height: 720, x: 260, y: 160, resizable: true, isUserFacing: true) { [weak self] in
             self?.authPopupClosed()
         }
         window.contentView = child
         window.title = LocalizationService.shared.t("vsthemes.login.title")
-        window.level = .floating
+        window.level = .normal
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showUserFacingWindow(window)
         authChild = child
         authWindow = window
         return child
@@ -1458,9 +1511,11 @@ final class VSThemesWebFetcher: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         authChild?.uiDelegate = nil
         authChild = nil
         if let authWindow {
+            unregisterUserFacingWindow(authWindow)
             removeCloseObserver(for: authWindow)
         }
         authWindow = nil
+        notifyUserFacingWindowChanged()
     }
 
     private var authChild: WKWebView?

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import AppIntents
 import ServiceManagement
 import Kingfisher
@@ -22,20 +23,185 @@ private extension View {
     }
 }
 
-/// Coordinates ordinary app windows with the macOS Space that is currently active.
+/// Coordinates ordinary user-facing app windows with macOS Spaces, activation policy,
+/// Window menu participation, and multi-window lifecycle tracking.
 ///
-/// `.moveToActiveSpace` is intentionally limited to user-facing windows. Desktop
-/// wallpaper and overlay windows must keep their existing all-Spaces behavior.
+/// `.moveToActiveSpace` and user-window registration are intentionally limited to
+/// user-facing windows. Desktop wallpaper, HUD, guide overlay, and background scrape
+/// windows must stay unregistered and excluded from the Window menu.
 @MainActor
 enum WindowSpaceCoordinator {
+    enum UserWindowRole {
+        /// 主窗口（图书馆 / 探索）
+        case main
+        /// 标准独立二级窗口（番剧播放页、桌搭工坊、媒体预览）— 总是保持 `.regular`
+        case standardSecondary
+        /// 设置窗口 — 有主体/常规窗口时保持 `.regular`；独立打开时保持 `.accessory`（不拉起 Dock）
+        case settings
+        /// 临时交互窗口（组件更新、人机验证、下载验证、站点登录/授权）— 已有 `.regular` 会话时保持 `.regular`
+        case utilitySecondary
+    }
+
+    private final class Entry {
+        weak var window: NSWindow?
+        var role: UserWindowRole
+        var lastActivatedAt: TimeInterval
+
+        init(window: NSWindow, role: UserWindowRole, lastActivatedAt: TimeInterval) {
+            self.window = window
+            self.role = role
+            self.lastActivatedAt = lastActivatedAt
+        }
+    }
+
+    private static var entries: [ObjectIdentifier: Entry] = [:]
+    private static var keyObserverInstalled = false
+
+    private static func installKeyObserverIfNeeded() {
+        guard !keyObserverInstalled else { return }
+        keyObserverInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard let win = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                if let entry = entries[ObjectIdentifier(win)] {
+                    entry.lastActivatedAt = ProcessInfo.processInfo.systemUptime
+                }
+            }
+        }
+    }
+
+    private static func pruneDeadEntries() {
+        entries = entries.filter { $0.value.window != nil }
+    }
+
     static var referenceWindow: NSWindow? {
-        if let keyWindow = NSApp.keyWindow, keyWindow.isVisible {
+        if let keyWindow = NSApp.keyWindow,
+           keyWindow.isVisible,
+           !keyWindow.isExcludedFromWindowsMenu,
+           keyWindow.alphaValue > 0.01 {
             return keyWindow
         }
-        if let mainWindow = NSApp.mainWindow, mainWindow.isVisible {
+        if let mainWindow = NSApp.mainWindow,
+           mainWindow.isVisible,
+           !mainWindow.isExcludedFromWindowsMenu,
+           mainWindow.alphaValue > 0.01 {
             return mainWindow
         }
-        return nil
+        return frontmostVisibleUserWindow()
+    }
+
+    static func register(_ window: NSWindow, role: UserWindowRole) {
+        installKeyObserverIfNeeded()
+        pruneDeadEntries()
+        window.isExcludedFromWindowsMenu = false
+        prepare(window)
+        let id = ObjectIdentifier(window)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let existing = entries[id] {
+            existing.role = role
+            existing.lastActivatedAt = now
+        } else {
+            entries[id] = Entry(window: window, role: role, lastActivatedAt: now)
+        }
+    }
+
+    static func unregister(_ window: NSWindow) {
+        entries.removeValue(forKey: ObjectIdentifier(window))
+        pruneDeadEntries()
+    }
+
+    static func isRegisteredUserWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        pruneDeadEntries()
+        return entries[ObjectIdentifier(window)]?.window != nil
+    }
+
+    static func aliveUserWindows(excluding excluded: NSWindow? = nil) -> [NSWindow] {
+        pruneDeadEntries()
+        return entries.values.compactMap { entry in
+            guard let window = entry.window,
+                  window !== excluded,
+                  window.isVisible || window.isMiniaturized else { return nil }
+            return window
+        }
+    }
+
+    static func visibleUserWindows(excluding excluded: NSWindow? = nil) -> [NSWindow] {
+        pruneDeadEntries()
+        return entries.values.compactMap { entry in
+            guard let window = entry.window,
+                  window !== excluded,
+                  window.isVisible && !window.isMiniaturized else { return nil }
+            return window
+        }
+    }
+
+    static func miniaturizedUserWindows(excluding excluded: NSWindow? = nil) -> [NSWindow] {
+        pruneDeadEntries()
+        return entries.values.compactMap { entry in
+            guard let window = entry.window,
+                  window !== excluded,
+                  window.isMiniaturized else { return nil }
+            return window
+        }
+    }
+
+    static func hasAliveUserWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        !aliveUserWindows(excluding: excluded).isEmpty
+    }
+
+    static func hasRegularSessionWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        pruneDeadEntries()
+        return entries.values.contains { entry in
+            guard let window = entry.window,
+                  window !== excluded,
+                  window.isVisible || window.isMiniaturized else { return false }
+            return entry.role == .main || entry.role == .standardSecondary
+        }
+    }
+
+    static func hasVisibleRegularSessionWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        pruneDeadEntries()
+        return entries.values.contains { entry in
+            guard let window = entry.window,
+                  window !== excluded,
+                  window.isVisible && !window.isMiniaturized else { return false }
+            return entry.role == .main || entry.role == .standardSecondary
+        }
+    }
+
+    /// 返回当前最靠前的可见用户窗口（优先遵循 AppKit 真实窗口叠放顺序）。
+    static func frontmostVisibleUserWindow(excluding excluded: NSWindow? = nil) -> NSWindow? {
+        let visible = visibleUserWindows(excluding: excluded)
+        guard !visible.isEmpty else { return nil }
+        let visibleIDs = Set(visible.map(ObjectIdentifier.init))
+        if let orderedTop = NSApp.orderedWindows.first(where: { visibleIDs.contains(ObjectIdentifier($0)) }) {
+            return orderedTop
+        }
+        return entries.values
+            .filter { entry in
+                guard let win = entry.window else { return false }
+                return visibleIDs.contains(ObjectIdentifier(win))
+            }
+            .max(by: { $0.lastActivatedAt < $1.lastActivatedAt })?
+            .window
+            ?? visible.first
+    }
+
+    /// 返回最近活跃的已最小化用户窗口，供无可见窗口时 Reopen 还原。
+    static func mostRecentMiniaturizedUserWindow(excluding excluded: NSWindow? = nil) -> NSWindow? {
+        pruneDeadEntries()
+        return entries.values
+            .filter { entry in
+                guard let win = entry.window, win !== excluded else { return false }
+                return win.isMiniaturized
+            }
+            .max(by: { $0.lastActivatedAt < $1.lastActivatedAt })?
+            .window
     }
 
     static func prepare(_ window: NSWindow) {
@@ -44,10 +210,42 @@ enum WindowSpaceCoordinator {
 
     static func show(
         _ window: NSWindow,
+        role: UserWindowRole? = nil,
         following referenceWindow: NSWindow? = nil,
         activate: Bool = true,
         activateAllWindows: Bool = true
     ) {
+        if let role {
+            register(window, role: role)
+        } else {
+            prepare(window)
+        }
+
+        // 按窗口角色同步激活策略：主窗与标准二级窗口始终使用 `.regular`；
+        // 设置窗在主体/常规窗口未打开时保持 `.accessory`（不拉起 Dock），已有常规窗口时保持 `.regular`。
+        let effectiveRole = role ?? entries[ObjectIdentifier(window)]?.role
+        if let effectiveRole {
+            switch effectiveRole {
+            case .main, .standardSecondary:
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            case .settings:
+                if hasRegularSessionWindow(excluding: window) {
+                    if NSApp.activationPolicy() != .regular {
+                        NSApp.setActivationPolicy(.regular)
+                    }
+                } else if NSApp.activationPolicy() != .accessory {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            case .utilitySecondary:
+                if hasRegularSessionWindow(excluding: window),
+                   NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+        }
+
         // Ordering the reference window first brings its Space active when the
         // caller opened the action from a global menu or the status bar.
         if let referenceWindow,
@@ -56,11 +254,20 @@ enum WindowSpaceCoordinator {
             referenceWindow.makeKeyAndOrderFront(nil)
         }
 
-        prepare(window)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+
         window.makeKeyAndOrderFront(nil)
+        if let entry = entries[ObjectIdentifier(window)] {
+            entry.lastActivatedAt = ProcessInfo.processInfo.systemUptime
+        }
         MainWindowVisibility.shared.refresh()
         if activate {
             if activateAllWindows {
+                if NSApp.isHidden {
+                    NSApp.unhide(nil)
+                }
                 NSApp.activate(ignoringOtherApps: true)
             } else {
                 // Only bring this key/main window forward; leave any background
@@ -341,12 +548,12 @@ struct WaifuXApp {
         // 各服务应该使用自定义的 URLSession 配置
 
         let app = NSApplication.shared
-        // 非主窗口请求（如菜单栏打开设置/调度器/检查更新）在 app.run() 前即进入
+        // 独立无 Dock 请求（如菜单栏打开设置/调度器/检查更新）在 app.run() 前即进入
         // accessory 模式，避免冷启动时 Dock 图标闪现并诱发意外 reopen。
         if let initialRequest = WaifuXUIActions.Request.from(
             arguments: CommandLine.arguments,
             environment: ProcessInfo.processInfo.environment
-        ), !initialRequest.action.requiresMainWindow {
+        ), initialRequest.action.prefersAccessoryWhenStandalone {
             app.setActivationPolicy(.accessory)
         }
         let delegate = AppDelegate()
@@ -508,6 +715,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     private var lastNonMainUIRequestUptime: TimeInterval = 0
     /// 窗口隐藏后延迟释放视图树的任务，用于回收 IOSurface / CoreAnimation 等系统图形缓存
     private var delayedReleaseTask: Task<Void, Never>?
+    /// 主题桥接与窗口外观监听订阅
+    private var themeCancellables = Set<AnyCancellable>()
+    private var isBridgingTheme = false
     /// Sparkle 自动更新控制器（检测 + 内置弹窗 + 自动安装）
     private var updaterController: SPUStandardUpdaterController!
     /// 更新检查期间暂时隐藏设置窗口，避免遮挡 Sparkle 的状态或结果窗口。
@@ -603,7 +813,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         launchedWithURLEvent = urlLaunch.isURLEvent
         if let request = urlLaunch.request {
             _ = uiRequestRouter.receive(request)
-            if !request.action.requiresMainWindow {
+            if request.action.prefersAccessoryWhenStandalone {
                 updateActivationPolicy(showDockIcon: false)
             }
         }
@@ -613,6 +823,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         // 154 在用户机上留下 launchd 找不到 App 路径的坏记录（exit 78）。
         installHelperQuitHandlers()
         WaifuXPreferences.shared.loadLegacyPreferences()
+        installThemeBridge()
         NotificationCenter.default.addObserver(self, selector: #selector(reloadImportedUICaches(_:)),
                                                name: .cloudSyncSettingsImported, object: nil)
         BackgroundAgentClient.shared.start()
@@ -731,7 +942,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
                     return
                 }
             }
-            if !actions.isEmpty && actions.allSatisfy({ !$0.requiresMainWindow }) {
+            if !actions.isEmpty && actions.allSatisfy(\.prefersAccessoryWhenStandalone) {
                 self.updateActivationPolicy(showDockIcon: false)
             }
             for action in actions {
@@ -803,12 +1014,115 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         showSettingsWindowPresenting(settingsWindow)
     }
 
+    // MARK: - 双色主题双向桥接（ThemeManager ↔ ArcBackgroundSettings + AppKit 窗口底色）
+
+    private static func themeMode(from arcMode: ArcThemeMode) -> ThemeMode {
+        switch arcMode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return .system
+        }
+    }
+
+    private static func arcThemeMode(from mode: ThemeMode) -> ArcThemeMode {
+        switch mode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return .system
+        }
+    }
+
+    private func installThemeBridge() {
+        ArcBackgroundSettings.shared.onUserThemeModeChange = { [weak self] arcMode in
+            guard let self, !self.isBridgingTheme else { return }
+            self.isBridgingTheme = true
+            defer { self.isBridgingTheme = false }
+            let target = Self.themeMode(from: arcMode)
+            if ThemeManager.shared.themeMode != target {
+                ThemeManager.shared.themeMode = target
+            }
+            self.refreshWindowBackgroundColors()
+        }
+
+        ThemeManager.shared.onUserThemeModeChange = { [weak self] mode in
+            guard let self, !self.isBridgingTheme else { return }
+            self.isBridgingTheme = true
+            defer { self.isBridgingTheme = false }
+            let target = Self.arcThemeMode(from: mode)
+            ArcBackgroundSettings.shared.applyExternalThemeMode(target, persist: true)
+            self.refreshWindowBackgroundColors()
+        }
+
+        ThemeManager.shared.$themeMode
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                guard let self else { return }
+                let target = Self.arcThemeMode(from: mode)
+                if ArcBackgroundSettings.shared.themeMode != target {
+                    ArcBackgroundSettings.shared.applyExternalThemeMode(target, persist: false)
+                }
+                self.refreshWindowBackgroundColors()
+            }
+            .store(in: &themeCancellables)
+
+        NotificationCenter.default.publisher(for: .appThemeDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshWindowBackgroundColors()
+            }
+            .store(in: &themeCancellables)
+
+        DistributedNotificationCenter.default
+            .publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshWindowBackgroundColors()
+            }
+            .store(in: &themeCancellables)
+
+        NotificationCenter.default.publisher(for: .cloudSyncSettingsImported)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.reconcileThemePreferencesReadOnly()
+            }
+            .store(in: &themeCancellables)
+    }
+
+    private func reconcileThemePreferencesReadOnly() {
+        let defaults = WaifuXPreferences.shared
+        let hasCanonical = defaults.string(forKey: ThemeManager.preferencesKey).flatMap(ThemeMode.init(rawValue:)) != nil
+        let hasLegacy = defaults.string(forKey: ThemeManager.legacyPreferencesKey).flatMap(ThemeMode.init(rawValue:)) != nil
+        if !hasCanonical && !hasLegacy,
+           let rawArc = defaults.string(forKey: "arc_theme_mode"),
+           let arcMode = ArcThemeMode(rawValue: rawArc) {
+            ThemeManager.shared.restoreModeWithoutPersisting(Self.themeMode(from: arcMode))
+            ArcBackgroundSettings.shared.applyExternalThemeMode(arcMode, persist: false)
+        } else {
+            let alignedArc = Self.arcThemeMode(from: ThemeManager.shared.themeMode)
+            ArcBackgroundSettings.shared.applyExternalThemeMode(alignedArc, persist: false)
+        }
+        refreshWindowBackgroundColors()
+    }
+
+    private func refreshWindowBackgroundColors() {
+        let isDark = ThemeManager.shared.isDarkMode
+        let mainBG = NSColor(isDark ? Color(hex: "0D0D0D") : Color(hex: "F4F5F7"))
+        let settingsBG = NSColor(isDark ? Color(hex: "1C1C1E") : Color(hex: "F4F5F7"))
+        if let window {
+            window.backgroundColor = mainBG
+            window.contentView?.subviews.first?.layer?.backgroundColor = mainBG.cgColor
+        }
+        settingsWindowController?.window?.backgroundColor = settingsBG
+    }
+
     // MARK: - 延迟恢复轻量设置数据；库/番剧/下载与探索页数据在主窗口打开时按需恢复
     private func restoreAllDataAsync() {
         LocalizationService.shared.restoreSavedSettings()
         ThemeManager.shared.restoreSavedSettings()
         CloudSyncConfiguration.shared.reloadFromPreferences()
         ArcBackgroundSettings.shared.reloadFromPreferences()
+        reconcileThemePreferencesReadOnly()
         LiquidGlassClockSettings.shared.reloadFromPreferences()
         GlobalShortcutSettingsStore.shared.reloadFromPreferences()
         LibraryFolderStore.shared.restoreSavedData()
@@ -873,7 +1187,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             guard let request = WaifuXUIActions.Request(url: url) else { continue }
-            if !request.action.requiresMainWindow, window?.isVisible != true {
+            if request.action.prefersAccessoryWhenStandalone,
+               !WindowSpaceCoordinator.hasRegularSessionWindow() {
                 updateActivationPolicy(showDockIcon: false)
             }
             if let action = uiRequestRouter.receive(request) {
@@ -884,7 +1199,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     }
 
     @MainActor func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // 冷启动动作尚未派发、或刚刚收到非主窗口请求（如菜单栏打开设置）时，
+        // 冷启动动作尚未派发、或刚刚收到非主窗口请求（如菜单栏打开设置/桌搭工坊）时，
         // 忽略系统顺带发来的 reopen，避免把主窗口连带拉起。
         guard uiRequestRouter.isReady else { return false }
         let mainVisible = window?.isVisible == true
@@ -899,7 +1214,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             }
             return false
         }
-        // 当用户点击 Dock 图标或主动重开应用时显示主窗口
+
+        if NSApp.isHidden {
+            NSApp.unhide(nil)
+        }
+
+        // 有任意可见用户窗口时遵循 macOS 规范按自然叠放顺序前置，绝不强行弹出主窗口盖住二级窗口。
+        if let frontmost = WindowSpaceCoordinator.frontmostVisibleUserWindow() {
+            NSApp.activate(ignoringOtherApps: true)
+            if !WindowSpaceCoordinator.isRegisteredUserWindow(NSApp.keyWindow) {
+                frontmost.makeKeyAndOrderFront(nil)
+            }
+            return false
+        }
+
+        // 无可见窗口但有最小化用户窗口时，还原最近活跃的最小化窗口。
+        if let minimized = WindowSpaceCoordinator.mostRecentMiniaturizedUserWindow() {
+            WindowSpaceCoordinator.show(minimized)
+            return false
+        }
+
+        // 真的没有任何存活用户窗口时才显示主窗口。
         showMainWindow()
         return false // The requested window was handled; skip AppKit's default ordering.
     }
@@ -920,8 +1255,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // 仅关闭桌搭工坊（主窗/设置窗已隐藏）不应退出整个 UI。
-        if DeskStudioWindowController.shared.shouldSuppressLastWindowTermination() {
+        // 只要还有任一用户窗口存活（含最小化），或设置窗因 Sparkle 更新检查暂隐，就绝不退出 UI。
+        if WindowSpaceCoordinator.hasAliveUserWindow() || shouldRestoreSettingsWindowAfterUpdateCheck {
             return false
         }
         if !helperExitInProgress { prepareForInterfaceExit() }
@@ -1105,14 +1440,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             window?.titlebarAppearsTransparent = true
             window?.titleVisibility = .hidden
             window?.isOpaque = true
-            window?.backgroundColor = NSColor(Color(hex: "0D0D0D"))
+            window?.backgroundColor = NSColor(ThemeManager.shared.isDarkMode ? Color(hex: "0D0D0D") : Color(hex: "F4F5F7"))
             window?.isReleasedWhenClosed = false
             if #available(macOS 15.0, *) {
                 window?.titlebarSeparatorStyle = .none
             }
             window?.collectionBehavior = .fullScreenPrimary
             if let window {
-                WindowSpaceCoordinator.prepare(window)
+                WindowSpaceCoordinator.register(window, role: .main)
             }
 
             // 隐藏系统红绿灯（使用自定义 CustomWindowControls）
@@ -1137,6 +1472,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
         // 确保窗口显示在最前面
         if let window = window {
+            WindowSpaceCoordinator.register(window, role: .main)
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
@@ -1145,25 +1481,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             if #available(macOS 14.0, *) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                     guard let self, let window = self.window else { return }
-                    WindowSpaceCoordinator.show(window)
+                    WindowSpaceCoordinator.show(window, role: .main)
                 }
             } else {
-                WindowSpaceCoordinator.show(window)
+                WindowSpaceCoordinator.show(window, role: .main)
             }
         }
         AppResponsivenessMonitor.noteWindowVisible(true)
         AppResponsivenessMonitor.noteScenePhase("showMainWindow")
     }
 
-    func hideMainWindow() {
+    func performCloseMainWindow() {
+        window?.performClose(nil)
+    }
+
+    func performMiniaturizeMainWindow() {
+        window?.performMiniaturize(nil)
+    }
+
+    func toggleMainWindowFullScreen() {
+        window?.toggleFullScreen(nil)
+    }
+
+    func performZoomMainWindow() {
+        window?.performZoom(nil)
+    }
+
+    func hideMainWindow(closeSecondaryWindows: Bool = false) {
         DynamicWallpaperAutoPauseManager.shared.suppressForegroundPauseForMainWindowHide()
         window?.orderOut(nil)
         MainWindowVisibility.shared.refresh()
         AppResponsivenessMonitor.noteWindowVisible(false)
         AppResponsivenessMonitor.noteScenePhase("hideMainWindow")
-        enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
+        enterBackgroundModeIfNoForegroundInterface(hideDockIcon: !WindowSpaceCoordinator.hasAliveUserWindow())
 
-        // 主窗口隐藏后尽快卸载前台视图树，后台只保留状态栏、动态壁纸、调度器和下载任务。
+        // 主窗口隐藏后尽快卸载前台视图树；若仍有其他二级窗口在用，绝不误杀播放页/预览窗。
         delayedReleaseTask?.cancel()
         delayedReleaseTask = Task { @MainActor in
             // 先让窗口服务器完成 orderOut，避免拆 contentView 时和窗口隐藏动画抢布局。
@@ -1174,7 +1526,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
             guard let window = self.window, !window.isVisible else { return }
-            self.releaseForegroundResourcesForHiddenWindow(window)
+            self.releaseForegroundResourcesForHiddenWindow(window, closeSecondaryWindows: closeSecondaryWindows)
 
             self.delayedReleaseTask = nil
         }
@@ -1218,18 +1570,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
 
         enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
 
-        releaseForegroundResourcesForHiddenWindow(window)
+        releaseForegroundResourcesForHiddenWindow(window, closeSecondaryWindows: true)
     }
 
-    private func releaseForegroundResourcesForHiddenWindow(_ window: NSWindow) {
+    private func releaseForegroundResourcesForHiddenWindow(_ window: NSWindow, closeSecondaryWindows: Bool) {
         AppResponsivenessMonitor.noteScenePhase("releaseForegroundResources")
         // 窗口隐藏时锁定所有加密文件夹
         FolderLockService.shared.lockAllFolders()
 
         NotificationCenter.default.post(name: .appShouldReleaseForegroundMemory, object: nil)
         DisplaySelectorManager.shared.cancelForMemoryRelease()
-        AnimeWindowManager.shared.closeAllWindowsForMemoryRelease()
-        AnimeVideoExtractor.shared.cancel()
+        if closeSecondaryWindows {
+            AnimeWindowManager.shared.closeAllWindowsForMemoryRelease()
+            AnimeVideoExtractor.shared.cancel()
+        }
 
         // 释放视图树是回收系统图形缓存（IOSurface、CALayer backing store）的关键。
         // 只清前台浏览/预览缓存；动态壁纸渲染、调度器、下载任务和状态栏继续运行。
@@ -1239,7 +1593,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
             window.contentView = nil
         }
 
-        PreviewWindowManager.shared.closePreview()
+        if closeSecondaryWindows {
+            PreviewWindowManager.shared.closePreview()
+        }
         ImageCache.default.clearMemoryCache()
         LibraryCoverImageCache.imageCache.clearMemoryCache()
         VideoThumbnailCache.shared.clearMemoryCache()
@@ -1297,7 +1653,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         hostingView.frame = container.bounds
         hostingView.autoresizingMask = [.width, .height]
         hostingView.wantsLayer = true
-        hostingView.layer?.backgroundColor = NSColor(Color(hex: "0D0D0D")).cgColor
+        hostingView.layer?.backgroundColor = NSColor(ThemeManager.shared.isDarkMode ? Color(hex: "0D0D0D") : Color(hex: "F4F5F7")).cgColor
         hostingView.layer?.isOpaque = true
         container.addSubview(hostingView)
         window.contentView = container
@@ -1385,11 +1741,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         }
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Hide WaifuX", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthersItem = NSMenuItem(
+            title: "Hide Others",
+            action: #selector(NSApplication.hideOtherApplications(_:)),
+            keyEquivalent: "h"
+        )
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit WaifuX", action: #selector(quitApplicationFromMainMenu(_:)), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem)
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
+
+        // File 菜单（macOS 规范：⌘W 关闭当前窗口归属 File 菜单）
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
 
         // Edit 菜单（使 TextField 支持 Cmd+C / Cmd+V / Cmd+A 等）
         let editMenuItem = NSMenuItem()
@@ -1404,11 +1776,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // Window 菜单
+        // Window 菜单（绑定 NSApp.windowsMenu，由 AppKit 自动维护窗口列表与 Dock 右键菜单）
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(NSMenuItem.separator())
+        let mainWindowItem = NSMenuItem(
+            title: t("statusbar.showWindow"),
+            action: #selector(showMainWindowFromMenu(_:)),
+            keyEquivalent: "0"
+        )
+        mainWindowItem.target = self
+        windowMenu.addItem(mainWindowItem)
+        windowMenu.addItem(NSMenuItem.separator())
+        windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
@@ -1422,6 +1804,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         for item in mainMenu.items { item.submenu?.delegate = guardDelegate }
 
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
+    }
+
+    @objc private func showMainWindowFromMenu(_ sender: Any?) {
+        showMainWindow()
     }
 
     @objc private func quitApplicationFromMainMenu(_ sender: Any?) {
@@ -1862,27 +2249,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     /// Drop the app's foreground identity once its user-facing windows are gone.
     /// Background wallpaper/render/download services keep running under accessory mode.
     var hasVisibleMainWindowForAuxiliaryWindows: Bool {
-        window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        WindowSpaceCoordinator.hasVisibleRegularSessionWindow()
     }
 
-    /// 工坊等辅助窗显隐后重算 Dock/激活策略。
+    /// 辅助窗口最小化/还原等状态变化后重算 Dock 与动画可见性。
     func refreshBackgroundModeAfterAuxiliaryWindowChange() {
         DispatchQueue.main.async { [weak self] in
-            self?.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
+            guard let self else { return }
+            MainWindowVisibility.shared.refresh()
+            let hasMiniaturized = !WindowSpaceCoordinator.miniaturizedUserWindows().isEmpty
+            self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: !hasMiniaturized)
+        }
+    }
+
+    /// 任意用户窗口关闭后的统一生命周期收尾：还有存活窗口则保持 UI，全部关闭后退出 UI 进程。
+    func handleAuxiliaryWindowDidClose(_ closedWindow: NSWindow) {
+        WindowSpaceCoordinator.unregister(closedWindow)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            MainWindowVisibility.shared.refresh()
+            if WindowSpaceCoordinator.hasAliveUserWindow(excluding: closedWindow) {
+                let hasMiniaturized = !WindowSpaceCoordinator.miniaturizedUserWindows(excluding: closedWindow).isEmpty
+                self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: !hasMiniaturized)
+                return
+            }
+            if self.shouldRestoreSettingsWindowAfterUpdateCheck {
+                return
+            }
+            self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: true)
+            if !self.helperExitInProgress {
+                self.exitInterface()
+            }
         }
     }
 
     private func enterBackgroundModeIfNoForegroundInterface(hideDockIcon: Bool) {
-        let mainWindowVisible = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
-        let settingsWindowVisible = settingsWindowController?.window.map {
-            $0.isVisible && !$0.isMiniaturized
-        } ?? false
-        let deskStudioVisible = DeskStudioWindowController.shared.windowForTesting.map {
-            $0.isVisible && !$0.isMiniaturized
-        } ?? false
-        guard !mainWindowVisible, !settingsWindowVisible, !deskStudioVisible else { return }
+        guard WindowSpaceCoordinator.visibleUserWindows().isEmpty else { return }
 
-        if hideDockIcon {
+        if hideDockIcon && WindowSpaceCoordinator.miniaturizedUserWindows().isEmpty {
             updateActivationPolicy(showDockIcon: false)
         }
         if NSApp.isActive {
@@ -1893,13 +2297,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
     // MARK: - 设置窗口
 
     private func showSettingsWindowPresenting(_ settingsWindow: NSWindow) {
-        let hasVisibleMainWindow = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
-        if !hasVisibleMainWindow, window?.isMiniaturized != true {
+        WindowSpaceCoordinator.register(settingsWindow, role: .settings)
+        let hasRegularSession = WindowSpaceCoordinator.hasRegularSessionWindow(excluding: settingsWindow)
+        let hasVisibleRegularWindow = WindowSpaceCoordinator.hasVisibleRegularSessionWindow(excluding: settingsWindow)
+        if !hasRegularSession {
             updateActivationPolicy(showDockIcon: false)
         }
-        // 主窗口已在后台开着时只把设置窗提到最前，不连带翻出压在其他应用后面的主窗口；
-        // 没有可见主窗口时允许强制激活，确保从状态栏右键菜单打开也能立刻获得键盘焦点。
-        WindowSpaceCoordinator.show(settingsWindow, activateAllWindows: !hasVisibleMainWindow)
+        // 主窗口或其他常规窗口已在后台开着时只把设置窗提到最前，不连带翻出压在其他应用后面的窗口；
+        // 独立打开设置（主体软件未打开）时保持 `.accessory` 不拉起 Dock，允许强制激活以获得键盘焦点。
+        WindowSpaceCoordinator.show(settingsWindow, role: .settings, activateAllWindows: !hasVisibleRegularWindow)
     }
 
     /// 打开「桌搭工坊」独立窗口（App 菜单 ⌘⇧D / 状态栏入口共用）。
@@ -1937,20 +2343,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, @preconcur
         settingsWindow.titlebarAppearsTransparent = true
         settingsWindow.titleVisibility = .hidden
         settingsWindow.isMovableByWindowBackground = false
-        settingsWindow.backgroundColor = NSColor(Color(hex: "1C1C1E"))
+        settingsWindow.backgroundColor = NSColor(ThemeManager.shared.isDarkMode ? Color(hex: "1C1C1E") : Color(hex: "F4F5F7"))
         settingsWindow.setContentSize(NSSize(width: 680, height: 520))
         settingsWindow.minSize = NSSize(width: 680, height: 520)
         settingsWindow.maxSize = NSSize(width: 680, height: 520)
         settingsWindow.isReleasedWhenClosed = false
         settingsWindow.level = .normal
-        WindowSpaceCoordinator.prepare(settingsWindow)
+        WindowSpaceCoordinator.register(settingsWindow, role: .settings)
         settingsWindow.center()
         settingsWindow.tabbingMode = .disallowed
         // 设置窗口复用 AppDelegate 作为 delegate，windowShouldClose 据此区分处理
         settingsWindow.delegate = self
 
         let settingsHosting = EdgeToEdgeHostingView(
-            rootView: SettingsView(viewModel: settingsViewModel!).defaultAppStorage(WaifuXPreferences.shared)
+            rootView: SettingsView(viewModel: settingsViewModel!)
+                .defaultAppStorage(WaifuXPreferences.shared)
+                .applyTheme()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
         )
@@ -2183,16 +2591,16 @@ extension AppDelegate {
         if sender === settingsWindowController?.window {
             return handleSettingsWindowClose(sender)
         }
-        // 桌搭工坊：关闭只结束工坊视图，不进入退出链路
+        // 桌搭工坊：关闭交由自身 delegate 清理并触发统一收尾
         if DeskStudioWindowController.shared.owns(sender) {
             return true
         }
         FolderLockService.shared.lockAllFolders()
         if sender === window,
-           let settingsWindow = settingsWindowController?.window,
-           settingsWindow.isVisible || settingsWindow.isMiniaturized {
-            // Closing the library must not tear down an independent settings UI.
-            hideMainWindow()
+           WindowSpaceCoordinator.hasAliveUserWindow(excluding: sender) {
+            // 关闭主窗口时若仍有其他二级窗口存活（播放页、设置、桌搭工坊、预览等），
+            // 只隐藏并释放主窗口自身视图树，绝不误杀仍在使用的二级窗口。
+            hideMainWindow(closeSecondaryWindows: false)
             return false
         }
         exitInterface()
@@ -2211,13 +2619,12 @@ extension AppDelegate {
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        guard let restoredWindow = notification.object as? NSWindow,
-              restoredWindow === window else {
-            return
-        }
+        guard let restoredWindow = notification.object as? NSWindow else { return }
         MainWindowVisibility.shared.refresh()
-        AppResponsivenessMonitor.noteWindowVisible(true)
-        AppResponsivenessMonitor.noteScenePhase("mainWindowDeminiaturized")
+        if restoredWindow === window {
+            AppResponsivenessMonitor.noteWindowVisible(true)
+            AppResponsivenessMonitor.noteScenePhase("mainWindowDeminiaturized")
+        }
     }
 
     /// #130/#132/#133 诊断：记录主窗口尺寸变化与当前屏幕的关系。
@@ -2231,23 +2638,14 @@ extension AppDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let closed = notification.object as? NSWindow, DeskStudioWindowController.shared.owns(closed) {
-            // 工坊窗口关闭：重新评估前台窗口；若已无 UI 则回到后台，但不要因仅关闭工坊而误退出主界面。
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: self.window?.isMiniaturized != true)
-            }
+        guard let closed = notification.object as? NSWindow else { return }
+        if closed === settingsWindowController?.window {
+            settingsWindowController = nil
+        } else if DeskStudioWindowController.shared.owns(closed) {
+            handleAuxiliaryWindowDidClose(closed)
             return
         }
-        // Wait until AppKit has removed the closed window from visibility/key-window state.
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.enterBackgroundModeIfNoForegroundInterface(hideDockIcon: self.window?.isMiniaturized != true)
-            if self.settingsWindowController == nil,
-               self.window?.isVisible != true, self.window?.isMiniaturized != true {
-                self.exitInterface()
-            }
-        }
+        handleAuxiliaryWindowDidClose(closed)
     }
 
     /// 处理设置窗口关闭：若有待应用的模块开关改动，弹三选项确认。

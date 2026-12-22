@@ -253,6 +253,7 @@ final class ImmersionModeManager: ObservableObject {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
+        window.isExcludedFromWindowsMenu = true
         window.isMovable = false
         window.animationBehavior = .none
         window.setFrame(screen.frame, display: false)

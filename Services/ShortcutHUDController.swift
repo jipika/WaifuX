@@ -202,6 +202,7 @@ final class ShortcutHUDController {
         created.isMovable = false
         created.hidesOnDeactivate = false
         created.isReleasedWhenClosed = false
+        created.isExcludedFromWindowsMenu = true
         created.level = preferredWindowLevel
         created.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .transient]
         created.animationBehavior = .none

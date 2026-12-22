@@ -8,33 +8,39 @@ final class PreviewWindowManager: ObservableObject {
     static let shared = PreviewWindowManager()
 
     private var windowController: NSWindowController?
-    private var closeObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
     @Published private(set) var isPresented = false
 
     private init() {}
 
     func closePreview() {
         guard isPresented else { return }
-        removeCloseObserver()
+        removeWindowObservers()
         if let window = windowController?.window {
             // 主动断开 hosting view，确保 SwiftUI 视图树立即销毁
             // (PreviewPlayer @StateObject 走 deinit → AVPlayer 停播)
             window.contentView = nil
+            WindowSpaceCoordinator.unregister(window)
         }
         windowController?.close()
         windowController = nil
         isPresented = false
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
     }
 
-    private func removeCloseObserver() {
-        if let observer = closeObserver {
+    private func removeWindowObservers() {
+        for observer in windowObservers {
             NotificationCenter.default.removeObserver(observer)
-            closeObserver = nil
         }
+        windowObservers.removeAll()
     }
 
     func openPreview(url: URL, aspectRatio: Double? = nil, isWeb: Bool = false, posterURL: URL? = nil) {
-        removeCloseObserver()
+        removeWindowObservers()
+        if let oldWindow = windowController?.window {
+            oldWindow.contentView = nil
+            WindowSpaceCoordinator.unregister(oldWindow)
+        }
         windowController?.close()
         windowController = nil
 
@@ -76,8 +82,9 @@ final class PreviewWindowManager: ObservableObject {
         window.titlebarAppearsTransparent = true
         window.backgroundColor = .black
         window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 400, height: 400)
-        WindowSpaceCoordinator.prepare(window)
+        WindowSpaceCoordinator.register(window, role: .standardSecondary)
 
         let hostingView = NSHostingView(
             rootView: WallpaperPreviewSheet(url: url, isWeb: isWeb, posterURL: posterURL)
@@ -91,18 +98,19 @@ final class PreviewWindowManager: ObservableObject {
 
         windowController = NSWindowController(window: window)
         windowController?.showWindow(nil)
-        WindowSpaceCoordinator.show(window)
+        WindowSpaceCoordinator.show(window, role: .standardSecondary)
         isPresented = true
 
-        // 监听窗口关闭（用户点击关闭按钮时同步状态）
-        closeObserver = NotificationCenter.default.addObserver(
+        // 监听窗口关闭与最小化/还原（同步状态并接入统一生命周期）
+        let closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
             object: window,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self, weak window] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.removeCloseObserver()
+                let closedWindow = window ?? self.windowController?.window
+                self.removeWindowObservers()
                 // 主动断开 hosting view，触发 SwiftUI .onDisappear /
                 // PreviewPlayer.deinit，避免 AVPlayer 在窗口隐藏后继续播放音频
                 if let win = self.windowController?.window {
@@ -110,7 +118,29 @@ final class PreviewWindowManager: ObservableObject {
                 }
                 self.windowController = nil
                 self.isPresented = false
+                if let closedWindow {
+                    AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+                }
             }
         }
+        let miniaturizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMiniaturizeNotification,
+            object: window,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+            }
+        }
+        let deminiaturizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didDeminiaturizeNotification,
+            object: window,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+            }
+        }
+        windowObservers = [closeObserver, miniaturizeObserver, deminiaturizeObserver]
     }
 }

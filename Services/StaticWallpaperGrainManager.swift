@@ -135,6 +135,7 @@ final class StaticWallpaperGrainManager {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.isReleasedWhenClosed = false
+        window.isExcludedFromWindowsMenu = true
         window.ignoresMouseEvents = true
         window.isMovable = false
 

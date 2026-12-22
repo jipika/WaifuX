@@ -32,7 +32,7 @@ final class KonachanVerificationPresenter {
     private init() {}
 
     var isPresenting: Bool {
-        windowController?.window?.isVisible == true
+        windowController?.window.map { $0.isVisible || $0.isMiniaturized } ?? false
     }
 
     /// 打开或聚焦验证弹窗。
@@ -42,9 +42,9 @@ final class KonachanVerificationPresenter {
     func present(trigger: Trigger = .manual, onVerified: (() -> Void)? = nil) {
         if let controller = windowController,
            let window = controller.window,
-           window.isVisible {
+           window.isVisible || window.isMiniaturized {
             controller.addCompletion(onVerified)
-            WindowSpaceCoordinator.show(window)
+            WindowSpaceCoordinator.show(window, role: .utilitySecondary)
             return
         }
 
@@ -61,7 +61,7 @@ final class KonachanVerificationPresenter {
         )
         windowController = controller
         if let window = controller.window {
-            WindowSpaceCoordinator.show(window)
+            WindowSpaceCoordinator.show(window, role: .utilitySecondary)
         }
     }
 }
@@ -90,6 +90,7 @@ final class KonachanVerificationWindowController: NSWindowController, NSWindowDe
         window.minSize = NSSize(width: 760, height: 540)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
+        WindowSpaceCoordinator.register(window, role: .utilitySecondary)
         window.center()
 
         super.init(window: window)
@@ -133,6 +134,18 @@ final class KonachanVerificationWindowController: NSWindowController, NSWindowDe
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closedWindow = (notification.object as? NSWindow) ?? window
         onClose()
+        if let closedWindow {
+            AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        AppDelegate.shared?.refreshBackgroundModeAfterAuxiliaryWindowChange()
     }
 }

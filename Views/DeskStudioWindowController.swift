@@ -10,7 +10,6 @@ final class DeskStudioWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var viewModel: DeskStudioViewModel?
     private(set) var hostingView: NSView?
-    private var lastCloseTime: CFTimeInterval = 0
 
     var windowForTesting: NSWindow? { window }
 
@@ -35,6 +34,7 @@ final class DeskStudioWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         window.title = t("desk.window.title")
+        window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
@@ -51,10 +51,12 @@ final class DeskStudioWindowController: NSObject, NSWindowDelegate {
         window.standardWindowButton(.miniaturizeButton)?.isHidden = true
         window.standardWindowButton(.zoomButton)?.isHidden = true
         window.delegate = self
-        WindowSpaceCoordinator.prepare(window)
+        WindowSpaceCoordinator.register(window, role: .standardSecondary)
 
         let hosting = EdgeToEdgeHostingView(
             rootView: root
+                .environment(\.colorScheme, .dark)
+                .environment(\.themeColors, ThemeColors(isDarkMode: true))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
         )
@@ -83,16 +85,32 @@ final class DeskStudioWindowController: NSObject, NSWindowDelegate {
     }
 
     private func present(_ window: NSWindow) {
-        let hasVisibleMainWindow = (NSApp.delegate as? AppDelegate)?.hasVisibleMainWindowForAuxiliaryWindows ?? false
-        if !hasVisibleMainWindow {
-            NSApp.setActivationPolicy(.accessory)
-        }
-        WindowSpaceCoordinator.show(window, activateAllWindows: !hasVisibleMainWindow)
+        let hasVisibleRegular = WindowSpaceCoordinator.hasVisibleRegularSessionWindow(excluding: window)
+        WindowSpaceCoordinator.show(
+            window,
+            role: .standardSecondary,
+            activateAllWindows: !hasVisibleRegular
+        )
     }
 
     /// 关闭工坊（从内部按钮触发）。
     func close() {
-        window?.close()
+        window?.performClose(nil)
+    }
+
+    /// 精确关闭工坊窗口（供自绘红绿灯调用）。
+    func performClose() {
+        window?.performClose(nil)
+    }
+
+    /// 精确最小化工坊窗口（供自绘红绿灯调用）。
+    func performMiniaturize() {
+        window?.performMiniaturize(nil)
+    }
+
+    /// 精确切换工坊全屏（供自绘红绿灯调用）。
+    func toggleFullScreen() {
+        window?.toggleFullScreen(nil)
     }
 
     /// 判断窗口是否属于工坊（供 AppDelegate 窗口生命周期分流）。
@@ -103,17 +121,15 @@ final class DeskStudioWindowController: NSObject, NSWindowDelegate {
 
     // MARK: NSWindowDelegate
 
-    /// 关闭工坊是否刚发生：AppKit 询问「最后一个窗口关闭是否终止」时据此避免误退出 UI。
-    func shouldSuppressLastWindowTermination() -> Bool {
-        CACurrentMediaTime() - lastCloseTime < 0.8
-    }
-
     func windowWillClose(_ notification: Notification) {
-        lastCloseTime = CACurrentMediaTime()
+        let closedWindow = (notification.object as? NSWindow) ?? window
         viewModel?.stop()
         viewModel = nil
         hostingView = nil
         window = nil
+        if let closedWindow {
+            AppDelegate.shared?.handleAuxiliaryWindowDidClose(closedWindow)
+        }
     }
 
     func windowDidMiniaturize(_ notification: Notification) {

@@ -7,13 +7,26 @@ enum WaifuXUIActions {
         case main, library, wallpaperDetail, settings, deskStudio, scheduler, updates, releaseMemory
 
         /// Whether this action presents the main library/explore window.
-        /// Non-main actions (such as settings or scheduler) stay lightweight and
-        /// avoid promoting the app to a regular Dock-bearing main session.
+        /// Non-main actions (such as settings, desk studio, or scheduler) must not
+        /// pop up or flash the main window when launched.
         var requiresMainWindow: Bool {
             switch self {
             case .main, .library, .wallpaperDetail:
                 return true
             case .settings, .deskStudio, .scheduler, .updates, .releaseMemory:
+                return false
+            }
+        }
+
+        /// Whether this action stays in accessory (no-Dock) mode when opened
+        /// standalone without the main window or any other regular window.
+        /// Settings/scheduler/updates keep independent no-Dock presentation;
+        /// full workspaces like Desk Studio use `.regular` so Dock / ⌘Tab / Window menu work.
+        var prefersAccessoryWhenStandalone: Bool {
+            switch self {
+            case .settings, .scheduler, .updates, .releaseMemory:
+                return true
+            case .main, .library, .wallpaperDetail, .deskStudio:
                 return false
             }
         }

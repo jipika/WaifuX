@@ -28,11 +28,13 @@ final class MenuBarQuickSwitcherController: NSObject {
         )
         super.init()
 
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .popUpMenu
-        panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
         panel.animationBehavior = .none
         panel.hidesOnDeactivate = false
 
@@ -44,14 +46,9 @@ final class MenuBarQuickSwitcherController: NSObject {
     private func mountContentIfNeeded() {
         guard panel.contentViewController == nil else { return }
 
-        let hostingController = NSHostingController(
+        let hostingController = MenuBarQuickSwitcherHostingController(
             rootView: MenuBarQuickSwitcherView(viewModel: viewModel)
         )
-        // 面板尺寸固定为 contentSize（positionPanel 每次 setFrame），不让 SwiftUI
-        // 内容反推窗口尺寸，避免与主窗口同类的约束更新循环（#130/#132）。
-        hostingController.sizingOptions = []
-        hostingController.view.wantsLayer = true
-        hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentViewController = hostingController
     }
 
@@ -252,15 +249,19 @@ final class MenuBarQuickSwitcherController: NSObject {
             return
         }
 
+        let targetScreen = screen ?? anchorWindow.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleFrame = targetScreen?.visibleFrame ?? .zero
         let anchorRect = anchorView.convert(anchorView.bounds, to: nil)
         let screenRect = anchorWindow.convertToScreen(anchorRect)
-        let visibleFrame = (screen ?? anchorWindow.screen ?? NSScreen.main)?.visibleFrame
-            ?? NSScreen.screens.first?.visibleFrame
-            ?? .zero
+        let anchorOnTargetScreen = targetScreen.map {
+            $0.frame.insetBy(dx: -4, dy: -4).contains(NSPoint(x: screenRect.midX, y: screenRect.midY))
+        } ?? true
+        let anchorX = anchorOnTargetScreen ? screenRect.midX : NSEvent.mouseLocation.x
+        let topY = anchorOnTargetScreen ? screenRect.minY : visibleFrame.maxY
 
         var origin = NSPoint(
-            x: screenRect.midX - (contentSize.width / 2),
-            y: screenRect.minY - contentSize.height - 10
+            x: anchorX - (contentSize.width / 2),
+            y: topY - contentSize.height - 10
         )
         origin.x = min(
             max(origin.x, visibleFrame.minX + 12),
@@ -269,7 +270,15 @@ final class MenuBarQuickSwitcherController: NSObject {
         origin.y = max(visibleFrame.minY + 12, origin.y)
 
         panel.setFrame(NSRect(origin: origin, size: contentSize), display: false)
-        presentationAnchorX = min(max((screenRect.midX - origin.x) / contentSize.width, 0), 1)
+        presentationAnchorX = min(max((anchorX - origin.x) / contentSize.width, 0), 1)
+    }
+
+    private func isPanelOwnedAuxiliaryWindow(_ window: NSWindow) -> Bool {
+        if window.parent === panel || window.sheetParent === panel { return true }
+        if panel.childWindows?.contains(where: { $0 === window }) == true { return true }
+        let className = NSStringFromClass(type(of: window))
+        return window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
+            && (className.contains("Menu") || className.contains("Popup") || className.contains("ToolTip"))
     }
 
     private func isStatusItemMouseDown(_ event: NSEvent) -> Bool {
@@ -301,7 +310,13 @@ final class MenuBarQuickSwitcherController: NSObject {
                 // mouseDown would turn that same click into a mid-exit reopen.
                 return event
             }
-            if event.window !== self.panel { self.dismiss() }
+            if let eventWindow = event.window {
+                if eventWindow !== self.panel && !self.isPanelOwnedAuxiliaryWindow(eventWindow) {
+                    self.dismiss()
+                }
+            } else {
+                self.dismiss()
+            }
             return event
         }
 
@@ -337,6 +352,32 @@ final class MenuBarQuickSwitcherController: NSObject {
 private final class MenuBarQuickSwitcherPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+}
+
+private final class MenuBarQuickSwitcherHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class MenuBarQuickSwitcherHostingController<Content: View>: NSViewController {
+    private let rootView: Content
+
+    init(rootView: Content) {
+        self.rootView = rootView
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func loadView() {
+        let hostingView = MenuBarQuickSwitcherHostingView(rootView: rootView)
+        // 面板尺寸固定为 contentSize（positionPanel 每次 setFrame），不让 SwiftUI
+        // 内容反推窗口尺寸，避免与主窗口同类的约束更新循环（#130/#132）。
+        hostingView.sizingOptions = []
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        self.view = hostingView
+    }
 }
 
 private enum MenuBarQuickFolderSelectionStore {
@@ -1029,7 +1070,16 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
 
     /// 通过菜单栏所在屏幕设置壁纸；全局显示器同步开启时仍覆盖全部屏幕。
     func applySelectedItem() {
-        guard let selectedItem, !isBlockingApply else { return }
+        guard let selectedItem, !isBlockingApply else {
+            AppLogger.error(.wallpaper, "菜单栏快速设置壁纸被忽略", metadata: [
+                "hasSelection": self.selectedItem != nil ? "1" : "0",
+                "isBlocking": isBlockingApply ? "1" : "0",
+                "stage": String(describing: applyProgress.stage),
+                "batch": batchItems.count,
+                "indexReady": MenuBarQuickWallpaperRepository.shared.isReady ? "1" : "0",
+            ])
+            return
+        }
 
         errorMessage = nil
         let globallySynced = WallpaperSchedulerService.shared.isGlobalDisplaySyncEnabled
@@ -1180,6 +1230,11 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
             // never dismiss this panel or clear a newer request's progress/error.
             guard applyProgress.requestID == requestID else { return }
             if error is CancellationError || Task.isCancelled {
+                AppLogger.error(.wallpaper, "菜单栏快速设置壁纸已取消", metadata: [
+                    "item": selectedItem.id,
+                    "taskCancelled": Task.isCancelled ? "1" : "0",
+                    "error": String(describing: error),
+                ])
                 _ = applyProgress.finish(requestID)
                 applyTask = nil
                 return
@@ -1353,7 +1408,9 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
             return current
         }
         if let selected = selectedItem {
-            selectedItem = batchItems.first { $0.id == selected.id }
+            selectedItem = batchItems.first { $0.id == selected.id } ?? batchItems.first
+        } else if !batchItems.isEmpty {
+            selectedItem = batchItems.first
         }
         coverVersions = coverVersions.filter { id, _ in batchItems.contains { $0.id == id } }
     }
@@ -1486,6 +1543,7 @@ final class MenuBarQuickWallpaperRepository {
     private var rootPreparationTask: Task<Void, Never>?
     private var activePreviewReads = 0
     private var posterIndexNeedsInvalidation = false
+    private var lastIndexInputSignature: Int?
     private(set) var isReady = false
     private(set) var lastAllItemsCacheHit = true
     private(set) var lastBuildDurationMS = 0
@@ -1510,7 +1568,7 @@ final class MenuBarQuickWallpaperRepository {
             if self.context != prepared {
                 self.context = prepared
                 self.resolved.removeAll()
-                self.rebuildIndex()
+                self.rebuildIndex(force: true)
             }
             self.rootPreparationTask = nil
         }
@@ -1536,7 +1594,7 @@ final class MenuBarQuickWallpaperRepository {
                 guard let self else { return }
                 self.context = VideoThumbnailCache.libraryLookupContext()
                 self.resolved.removeAll()
-                self.rebuildIndex()
+                self.rebuildIndex(force: true)
             }.store(in: &subscriptions)
         NotificationCenter.default.publisher(for: .sceneOfflineBakeThumbnailDidUpdate)
             .receive(on: DispatchQueue.main).sink { [weak self] notification in
@@ -1545,9 +1603,56 @@ final class MenuBarQuickWallpaperRepository {
             }.store(in: &subscriptions)
     }
 
-    private func rebuildIndex() {
+    private func computeIndexInputSignature() -> Int {
+        var hasher = Hasher()
+        if let context {
+            hasher.combine(context.root.path)
+            hasher.combine(context.covers.path)
+            hasher.combine(context.videoCache.path)
+        }
+        for folder in wallpaperFolders {
+            hasher.combine(folder.id)
+            hasher.combine(folder.parentFolderID)
+            hasher.combine(folder.isLocked)
+        }
+        hasher.combine(wallpaperFolders.count)
+        for folder in mediaFolders {
+            hasher.combine(folder.id)
+            hasher.combine(folder.parentFolderID)
+            hasher.combine(folder.isLocked)
+        }
+        hasher.combine(mediaFolders.count)
+        var activeWallpaperCount = 0
+        for record in wallpaperRecords where record.isActive {
+            activeWallpaperCount += 1
+            hasher.combine(record.id)
+            hasher.combine(record.localFilePath)
+            hasher.combine(record.folderID)
+            hasher.combine(record.downloadedAt)
+            hasher.combine(record.wallpaper.title)
+        }
+        hasher.combine(activeWallpaperCount)
+        var activeMediaCount = 0
+        for record in mediaRecords where record.isActive {
+            activeMediaCount += 1
+            hasher.combine(record.id)
+            hasher.combine(record.localFilePath)
+            hasher.combine(record.sceneBakeArtifact?.videoPath)
+            hasher.combine(record.folderID)
+            hasher.combine(record.downloadedAt)
+            hasher.combine(record.item.title)
+        }
+        hasher.combine(activeMediaCount)
+        return hasher.finalize()
+    }
+
+    private func rebuildIndex(force: Bool = false) {
+        let inputSignature = computeIndexInputSignature()
+        if !force, isReady, indexingTask == nil, lastIndexInputSignature == inputSignature {
+            return
+        }
+        lastIndexInputSignature = inputSignature
         generation &+= 1
-        isReady = false
         let version = generation
         indexingTask?.cancel()
         let start = ProcessInfo.processInfo.systemUptime

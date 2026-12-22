@@ -6,6 +6,7 @@ import AppKit
 struct DeskStudioView: View {
     @ObservedObject var viewModel: DeskStudioViewModel
     @ObservedObject private var localization = LocalizationService.shared
+    @Environment(\.themeColors) private var colors
 
     @Namespace private var glassNamespace
     @State private var showComposeSheet = false
@@ -45,13 +46,16 @@ struct DeskStudioView: View {
             .frame(width: proxy.size.width, height: proxy.size.height)
             .sheet(isPresented: $showComposeSheet) {
                 DeskCompositionSheet(viewModel: viewModel, selectedTarget: $composeTarget)
+                    .preferredColorScheme(.dark)
+                    .environment(\.themeColors, ThemeColors(isDarkMode: true))
             }
             .sheet(isPresented: $showExportSheet) {
                 DeskExportSheet(viewModel: viewModel)
+                    .preferredColorScheme(.dark)
+                    .environment(\.themeColors, ThemeColors(isDarkMode: true))
             }
         }
         .ignoresSafeArea()
-        .preferredColorScheme(.dark)
         .onAppear { viewModel.start() }
     }
 
@@ -59,10 +63,12 @@ struct DeskStudioView: View {
 
     private var background: some View {
         ZStack {
-            Color(red: 0.065, green: 0.068, blue: 0.086)
-            // 圆角场景画框下的环境暗角，衬托玻璃层
+            colors.isDarkMode ? Color(red: 0.065, green: 0.068, blue: 0.086) : Color(hex: "F1F3F7")
+            // 圆角场景画框下的环境氛围渐变，衬托玻璃层
             RadialGradient(
-                colors: [Color(red: 0.16, green: 0.19, blue: 0.29).opacity(0.55), Color(red: 0.05, green: 0.055, blue: 0.075).opacity(0.0)],
+                colors: colors.isDarkMode
+                    ? [Color(red: 0.16, green: 0.19, blue: 0.29).opacity(0.55), Color(red: 0.05, green: 0.055, blue: 0.075).opacity(0.0)]
+                    : [Color.white.opacity(0.75), Color(hex: "E4E8F0").opacity(0.0)],
                 center: .center,
                 startRadius: 120,
                 endRadius: 760
@@ -336,9 +342,9 @@ struct DeskStudioView: View {
             // 左：品牌 + 自绘红绿灯（可拖拽区域）
             HStack(spacing: 0) {
                 CustomWindowControls(
-                    onClose: { DeskStudioWindowController.shared.close() },
-                    onMinimize: { NSApp.keyWindow?.miniaturize(nil) },
-                    onMaximize: { NSApp.keyWindow?.toggleFullScreen(nil) }
+                    onClose: { DeskStudioWindowController.shared.performClose() },
+                    onMinimize: { DeskStudioWindowController.shared.performMiniaturize() },
+                    onMaximize: { DeskStudioWindowController.shared.toggleFullScreen() }
                 )
                 .frame(height: 34)
                 Text("WaifuX")
@@ -425,6 +431,8 @@ struct DeskStudioView: View {
                     ) { showVisibilityMenu.toggle() }
                     .popover(isPresented: $showVisibilityMenu, arrowEdge: .bottom) {
                         visibilityMenu
+                            .preferredColorScheme(.dark)
+                            .environment(\.themeColors, ThemeColors(isDarkMode: true))
                     }
 
                     DeskGlassIconButton(
@@ -489,6 +497,8 @@ struct DeskStudioView: View {
                 .buttonStyle(.plain)
                 .popover(isPresented: $showSourceMenu, arrowEdge: .bottom) {
                     sourceMenu
+                        .preferredColorScheme(.dark)
+                        .environment(\.themeColors, ThemeColors(isDarkMode: true))
                 }
 
                 HStack(spacing: 5) {
@@ -585,11 +595,11 @@ struct DeskStudioView: View {
                 Spacer(minLength: 8)
                 if isOn { Image(systemName: "checkmark").font(.system(size: 10.5, weight: .bold)) }
             }
-            .foregroundStyle(Color.white.opacity(isOn ? 1 : 0.85))
+            .foregroundStyle(colors.textPrimary.opacity(isOn ? 1 : 0.85))
             .padding(.horizontal, 8)
             .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isOn ? Color.white.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(isOn ? colors.controlFillHover : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -599,7 +609,7 @@ struct DeskStudioView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(t("desk.visibility.title"))
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.68))
+                .foregroundStyle(colors.textSecondary)
                 .padding(.horizontal, 8)
                 .padding(.top, 2)
 
@@ -624,7 +634,7 @@ struct DeskStudioView: View {
             } else {
                 Text(t("desk.calibrate.customProps"))
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.white.opacity(0.58))
+                    .foregroundStyle(colors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 2)
@@ -644,10 +654,10 @@ struct DeskStudioView: View {
                     } label: {
                         Text(t("desk.visibility.clearForMat"))
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
                             .frame(maxWidth: .infinity)
                             .frame(height: 28)
-                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(colors.controlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
@@ -656,10 +666,10 @@ struct DeskStudioView: View {
                     } label: {
                         Text(t("desk.visibility.showAll"))
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.92))
+                            .foregroundStyle(colors.textPrimary.opacity(0.92))
                             .frame(maxWidth: .infinity)
                             .frame(height: 28)
-                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(colors.controlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
@@ -667,7 +677,7 @@ struct DeskStudioView: View {
         }
         .padding(10)
         .frame(width: 224)
-        .background(Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.98))
+        .background(colors.elevatedSurface.opacity(0.98))
     }
 
     private func visibilityToggleRow(symbol: String, title: String, isVisible: Bool, action: @escaping () -> Void) -> some View {
@@ -681,13 +691,13 @@ struct DeskStudioView: View {
                 Spacer(minLength: 8)
                 Image(systemName: isVisible ? "eye" : "eye.slash")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(isVisible ? Color(red: 0.72, green: 0.88, blue: 1.0) : Color.white.opacity(0.42))
+                    .foregroundStyle(isVisible ? (colors.isDarkMode ? Color(red: 0.72, green: 0.88, blue: 1.0) : Color.accentColor) : colors.textTertiary)
             }
-            .foregroundStyle(Color.white.opacity(isVisible ? 0.96 : 0.56))
+            .foregroundStyle(colors.textPrimary.opacity(isVisible ? 0.96 : 0.56))
             .padding(.horizontal, 8)
             .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isVisible ? Color.white.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(isVisible ? colors.controlFill : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -849,6 +859,8 @@ struct DeskStudioView: View {
                 }
                 .padding(8)
                 .background(Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.98))
+                .preferredColorScheme(.dark)
+                .environment(\.themeColors, ThemeColors(isDarkMode: true))
             }
         case .keycap:
             Button {
@@ -885,20 +897,20 @@ struct DeskStudioView: View {
                                         .font(.system(size: 13, weight: .semibold))
                                     Text(t(style.subtitleKey))
                                         .font(.system(size: 11))
-                                        .foregroundStyle(Color.white.opacity(0.62))
+                                        .foregroundStyle(colors.textSecondary)
                                 }
                                 Spacer(minLength: 12)
                                 if style == viewModel.keycapStyle {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(Color(red: 0.72, green: 0.88, blue: 1.0))
+                                        .foregroundStyle(colors.isDarkMode ? Color(red: 0.72, green: 0.88, blue: 1.0) : Color.accentColor)
                                 }
                             }
-                            .foregroundStyle(Color.white.opacity(0.95))
+                            .foregroundStyle(colors.textPrimary.opacity(0.95))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .frame(minWidth: 236, alignment: .leading)
-                            .background(style == viewModel.keycapStyle ? Color.white.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(style == viewModel.keycapStyle ? colors.controlFillHover : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -906,6 +918,8 @@ struct DeskStudioView: View {
                 }
                 .padding(8)
                 .background(Color(red: 0.11, green: 0.12, blue: 0.16).opacity(0.98))
+                .preferredColorScheme(.dark)
+                .environment(\.themeColors, ThemeColors(isDarkMode: true))
             }
         case .figurine:
             specBlock(title: t("desk.spec.figurine"), subtitle: t("desk.spec.figurine.sub"))
@@ -986,6 +1000,7 @@ struct DeskStudioView: View {
 struct DeskCompositionSheet: View {
     @ObservedObject var viewModel: DeskStudioViewModel
     @Binding var selectedTarget: DeskStudioCompositionTarget
+    @Environment(\.themeColors) private var colors
     @ObservedObject private var localization = LocalizationService.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -1221,8 +1236,7 @@ struct DeskCompositionSheet: View {
         }
         .padding(22)
         .frame(width: 540)
-        .background(Color(red: 0.085, green: 0.09, blue: 0.12))
-        .preferredColorScheme(.dark)
+        .background(colors.isDarkMode ? Color(red: 0.085, green: 0.09, blue: 0.12) : Color(hex: "F4F5F7"))
     }
 
     private var specSummary: String {
@@ -1247,6 +1261,7 @@ struct DeskCompositionSheet: View {
 struct DeskExportSheet: View {
     @ObservedObject var viewModel: DeskStudioViewModel
     @ObservedObject private var localization = LocalizationService.shared
+    @Environment(\.themeColors) private var colors
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1254,16 +1269,16 @@ struct DeskExportSheet: View {
             HStack {
                 Text(t("desk.export.title"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(colors.textPrimary)
                 Spacer()
                 Button {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.85))
+                        .foregroundStyle(colors.textPrimary.opacity(0.88))
                         .frame(width: 28, height: 28)
-                        .background(Color.white.opacity(0.10), in: Circle())
+                        .background(colors.controlFill, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
@@ -1298,15 +1313,14 @@ struct DeskExportSheet: View {
                     ProgressView().controlSize(.small)
                     Text(t("desk.export.saving"))
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.75))
+                        .foregroundStyle(colors.textSecondary)
                 }
                 .padding(.top, 2)
             }
         }
         .padding(22)
         .frame(width: 420)
-        .background(Color(red: 0.085, green: 0.09, blue: 0.12))
-        .preferredColorScheme(.dark)
+        .background(colors.isDarkMode ? Color(red: 0.085, green: 0.09, blue: 0.12) : Color(hex: "F4F5F7"))
     }
 
     private func exportRow(symbol: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
@@ -1314,27 +1328,27 @@ struct DeskExportSheet: View {
             HStack(spacing: 12) {
                 Image(systemName: symbol)
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color(red: 0.72, green: 0.88, blue: 1.0))
+                    .foregroundStyle(colors.isDarkMode ? Color(red: 0.72, green: 0.88, blue: 1.0) : Color(hex: "0A84FF"))
                     .frame(width: 32, height: 32)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(colors.controlFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
+                        .foregroundStyle(colors.textPrimary.opacity(0.95))
                     Text(detail)
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.66))
+                        .foregroundStyle(colors.textSecondary)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.5))
+                    .foregroundStyle(colors.textTertiary)
             }
             .padding(10)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .background(colors.controlFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7)
+                    .strokeBorder(colors.borderSubtle, lineWidth: 0.7)
             }
             .contentShape(Rectangle())
         }

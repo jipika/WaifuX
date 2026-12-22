@@ -416,6 +416,7 @@ final class ImmersionControlBarController {
         created.isMovable = false
         created.hidesOnDeactivate = false
         created.isReleasedWhenClosed = false
+        created.isExcludedFromWindowsMenu = true
         created.level = ImmersionModeManager.controlBarWindowLevel
         created.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .transient]
         created.animationBehavior = .none
@@ -462,11 +463,14 @@ final class ImmersionControlBarController {
             container.addSubview(shadowHost)
 
             let surface: NSView
+            let darkAppearance = NSAppearance(named: .darkAqua)
+            created.appearance = darkAppearance
             if #available(macOS 26.0, *) {
                 let glassView = NSGlassEffectView(frame: initialCapRect)
                 glassView.style = .clear
                 glassView.tintColor = nil
                 glassView.cornerRadius = initialCapsuleSize.height * 0.5
+                glassView.appearance = darkAppearance
                 hostingController.view.frame = glassView.bounds
                 glassView.contentView = hostingController.view
                 surface = glassView
@@ -475,6 +479,7 @@ final class ImmersionControlBarController {
                 effectView.material = .hudWindow
                 effectView.blendingMode = .behindWindow
                 effectView.state = .active
+                effectView.appearance = darkAppearance
                 effectView.wantsLayer = true
                 effectView.layer?.cornerRadius = initialCapsuleSize.height * 0.5
                 effectView.layer?.cornerCurve = .continuous
