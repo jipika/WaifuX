@@ -22,6 +22,14 @@ private final class ExploreGridScrollView: NSScrollView {
     var onEscapeKey: (() -> Void)?
     private var lastReportedSize: CGSize = .zero
 
+    override func magnify(with event: NSEvent) {
+        guard let coordinator = gridCoordinator, coordinator.parent.library != nil else {
+            super.magnify(with: event)
+            return
+        }
+        coordinator.magnifyLibrary(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53, let onEscapeKey {
             onEscapeKey()
@@ -58,6 +66,7 @@ private final class ExploreGridScrollView: NSScrollView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil { gridCoordinator?.cancelLibraryZoom() }
         lastReportedSize = .zero
         DispatchQueue.main.async { [weak self] in
             self?.gridCoordinator?.viewportDidResize()
@@ -101,15 +110,20 @@ private final class ExploreGridScrollView: NSScrollView {
 @MainActor
 final class ExploreGridCollectionView: NSCollectionView {
     var defersClickUntilMouseUp = false
-    var onDeferredClick: ((IndexPath) -> Void)?
+    weak var libraryCoordinator: ExploreGridCoordinator?
+    var onDeferredClick: ((IndexPath, String?, NSEvent.ModifierFlags) -> Void)?
+    private var pressModifiers: NSEvent.ModifierFlags = []
+    private var pressedID: String?
     private(set) var activationPointInWindow: CGPoint?
     private var activationTimestamp: TimeInterval = 0
 
-    private var isPressActive = false
+    private(set) var isPressActive = false
     private var pressStartedDrag = false
     private var pendingClickIndexPath: IndexPath?
+    private weak var pressedLibraryItem: ExploreGridItem?
 
     override func mouseDown(with event: NSEvent) {
+        libraryCoordinator?.cancelLibraryZoom()
         activationPointInWindow = event.locationInWindow
         activationTimestamp = ProcessInfo.processInfo.systemUptime
         guard defersClickUntilMouseUp else {
@@ -117,8 +131,18 @@ final class ExploreGridCollectionView: NSCollectionView {
             return
         }
         isPressActive = true
-        pressStartedDrag = false
         pendingClickIndexPath = nil
+        pressModifiers = event.modifierFlags.intersection([.command, .shift])
+        pressedID = nil
+        if let path = indexPathForItem(at: convert(event.locationInWindow, from: nil)),
+           let cell = item(at: path) as? ExploreGridItem, cell.isLibraryCard {
+            pressedID = cell.representedLibraryID
+            // AppKit 对组合键可能只发取消选择，仍以按下时的真实卡片为准。
+            if !pressModifiers.isEmpty { pendingClickIndexPath = path }
+            pressedLibraryItem = cell
+            cell.setLibraryPressed(true)
+        }
+        pressStartedDrag = false
         super.mouseDown(with: event)
         // super 可能在内部跑完整段鼠标跟踪（含松开）才返回；按键已抬起就直接结算。
         if NSEvent.pressedMouseButtons & 1 == 0 {
@@ -157,11 +181,14 @@ final class ExploreGridCollectionView: NSCollectionView {
     /// 选中回调入口：按压进行中只暂存，返回 true；否则返回 false 由调用方立即执行。
     func deferClickIfPressing(_ indexPath: IndexPath) -> Bool {
         guard defersClickUntilMouseUp, isPressActive else { return false }
+        if pressedID != nil, !pressModifiers.isEmpty { return true }
         pendingClickIndexPath = indexPath
         return true
     }
 
     func dragSessionDidBegin() {
+        pressedLibraryItem?.setLibraryPressed(false)
+        pressedLibraryItem = nil
         activationPointInWindow = nil
         pressStartedDrag = true
         pendingClickIndexPath = nil
@@ -177,13 +204,15 @@ final class ExploreGridCollectionView: NSCollectionView {
 
     private func finishPress() {
         guard isPressActive else { return }
+        pressedLibraryItem?.setLibraryPressed(false)
+        pressedLibraryItem = nil
         defer { activationPointInWindow = nil }
         isPressActive = false
         let indexPath = pressStartedDrag ? nil : pendingClickIndexPath
         pendingClickIndexPath = nil
         pressStartedDrag = false
         if let indexPath {
-            onDeferredClick?(indexPath)
+            onDeferredClick?(indexPath, pressedID, pressModifiers)
         }
     }
 }
@@ -207,6 +236,37 @@ final class ExploreGridCoordinator: NSObject {
     var lastExternalScrollDownToken: Int = 0
     private var scrollDebounceWorkItem: DispatchWorkItem?
     private var restoreHoverWorkItem: DispatchWorkItem?
+    private var pendingLibraryPage: LibraryGridPage?
+    private final class LibraryZoom {
+        struct Card {
+            weak var item: ExploreGridItem?
+            let slot: CGRect
+            let initial: CGRect
+        }
+        var motion: LibraryPinch
+        let cards: [String: Card]
+        let anchor: String
+        let fraction: CGFloat
+        let viewport: CGRect
+        let reduced: Bool
+        var target: Int?
+        var scale: CGFloat = 1
+
+        init(motion: LibraryPinch, cards: [String: Card], anchor: String, viewport: CGRect, reduced: Bool) {
+            self.motion = motion
+            self.cards = cards
+            self.anchor = anchor
+            let rect = cards[anchor]?.initial ?? viewport
+            fraction = min(1, max(0, (motion.pivot.y - rect.minY) / max(1, rect.height)))
+            self.viewport = viewport
+            self.reduced = reduced
+        }
+    }
+    private var libraryZoom: LibraryZoom?
+    private var zoomFallback: DispatchWorkItem?
+    private var zoomSettlingUntil: CFTimeInterval = 0
+    private var libraryFocus: String?
+    private var selectionAnchor: String?
     private var lastLaidOutWidth: CGFloat = 0
     private var isLayoutingDocument = false
     /// 防止 layoutDocument() 执行期间 clipViewBoundsDidChange 再次触发新的 layoutDocument()
@@ -259,6 +319,7 @@ final class ExploreGridCoordinator: NSObject {
         self.layout = ExploreGridCollectionViewLayout()
         self.layout.hoverExpansionAllowance = parent.hoverExpansionAllowance
         self.layout.preferredColumnCount = parent.gridColumnCount
+        self.layout.usesLibraryRows = parent.library != nil
         self.layout.fixedCardSize = parent.fixedCardSize
         if let insets = parent.contentInsets {
             self.layout.contentInsets = insets
@@ -310,9 +371,24 @@ final class ExploreGridCoordinator: NSObject {
         collectionView.dataSource = self
         collectionView.delegate = self
         layout.delegate = self
+        (collectionView as? ExploreGridCollectionView)?.libraryCoordinator = self
+        NotificationCenter.default.addObserver(self, selector: #selector(libraryWindowLostKey(_:)),
+            name: NSWindow.didResignKeyNotification, object: nil)
         if let gridView = collectionView as? ExploreGridCollectionView {
-            gridView.onDeferredClick = { [weak self] indexPath in
-                self?.performSelect(at: indexPath)
+            gridView.onDeferredClick = { [weak self] indexPath, pressedID, modifiers in
+                guard let self else { return }
+                if let library = self.parent.library {
+                    guard let pressedID, library.index.positions[pressedID] == indexPath.item,
+                          self.acceptsLibraryInput else { return }
+                    if !modifiers.isEmpty {
+                        self.setLibraryFocus(pressedID, modifiers: modifiers)
+                        return
+                    }
+                    self.selectionAnchor = pressedID
+                    self.libraryFocus = nil
+                    self.syncLibraryFocus(reset: false)
+                }
+                self.performSelect(at: indexPath)
             }
         }
         syncClickDeferralIfNeeded()
@@ -364,6 +440,10 @@ final class ExploreGridCoordinator: NSObject {
     func scrollingWillBeginOrContinue() {
         scrollDebounceWorkItem?.cancel()
         restoreHoverWorkItem?.cancel()
+        if parent.library != nil {
+            cancelLibraryZoom()
+            pendingLibraryPage = nil
+        }
         setHoverInteractionEnabledForVisibleItems(false)
     }
 
@@ -506,6 +586,7 @@ final class ExploreGridCoordinator: NSObject {
 
     private func handleScrollUpdate() {
         let visibleIndexPaths = Set(collectionView.indexPathsForVisibleItems())
+        if parent.library != nil { captureLibraryAnchor(visible: visibleIndexPaths) }
         let offset = scrollView.contentView.bounds.origin.y
         let shouldReachBottom = isNearBottom()
         let indices = visibleIndexPaths.map(\.item)
@@ -533,7 +614,11 @@ final class ExploreGridCoordinator: NSObject {
 
         // 避免在 AppKit 布局/滚动通知同步栈内触发 SwiftUI 状态发布。
         let parent = parent
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            if let library = parent.library {
+                guard self?.parent.isVisible == true, library.session.coordinator === self,
+                      self?.parent.library?.page == library.page else { return }
+            }
             if visibleRangeChanged {
                 parent.onVisibleItemsChange?(visibleIndexPaths)
             }
@@ -553,8 +638,12 @@ final class ExploreGridCoordinator: NSObject {
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingFineScrollOffsetReport = nil
+            self.captureLibraryAnchor()
             let current = self.scrollView.contentView.bounds.origin.y
             guard self.shouldReportFineScrollOffset(current) else { return }
+            if let library = self.parent.library {
+                guard self.parent.isVisible, library.session.coordinator === self else { return }
+            }
             self.lastFineReportedScrollOffset = current
             // 同步粗粒度缓存，避免随后 coarse 路径重复跳变
             if self.shouldReportCoarseScrollOffset(current) {
@@ -602,6 +691,7 @@ final class ExploreGridCoordinator: NSObject {
         // 会导致 _postWindowNeedsLayout 崩溃。
         pendingReload?.cancel()
         pendingBatchUpdate?.cancel()
+        pendingBatchUpdate = nil
         pendingReorderAnimation?.cancel()
         pendingReorderAnimation = nil
         let workItem = DispatchWorkItem { [weak self] in
@@ -623,12 +713,27 @@ final class ExploreGridCoordinator: NSObject {
             self.recordDisplayedItemFingerprint(count: currentCount)
             self.layoutDocument()
             self.applyPendingRestoreScrollOffsetIfNeeded()
+            self.restoreLibraryIfReady()
         }
         pendingReload = workItem
         DispatchQueue.main.async(execute: workItem)
     }
 
+    func refreshLibrarySelection(previous: Set<String>, current: LibraryGridPresentation) {
+        guard pendingReorderAnimation == nil, canSafelyMutateVisibleItems,
+              !previous.isEmpty || !current.selection.isEmpty else { return }
+        // 只比较可见卡的成员关系；全选时同样不对大集合做差集。
+        for path in collectionView.indexPathsForVisibleItems() where current.index.ids.indices.contains(path.item) {
+            let id = current.index.ids[path.item]
+            guard previous.contains(id) != current.selection.contains(id),
+                  let item = collectionView.item(at: path) as? ExploreGridItem,
+                  item.representedLibraryID == id else { continue }
+            parent.configureCell(item, path.item)
+        }
+    }
+
     func refreshVisibleItems() {
+        if parent.library != nil, pendingReload != nil || pendingBatchUpdate != nil { return }
         pendingReload?.cancel()
         pendingBatchUpdate?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
@@ -674,7 +779,7 @@ final class ExploreGridCoordinator: NSObject {
     /// 有拖拽源的网格才推迟点击到鼠标松开（见 `ExploreGridCollectionView`）。
     func syncClickDeferralIfNeeded() {
         (collectionView as? ExploreGridCollectionView)?.defersClickUntilMouseUp =
-            parent.pasteboardWriterForItem != nil
+            parent.pasteboardWriterForItem != nil || parent.library != nil
     }
 
     func syncReorderDropRegistrationIfNeeded() {
@@ -683,6 +788,244 @@ final class ExploreGridCoordinator: NSObject {
               parent.onPerformReorderDrop != nil else { return }
         collectionView.registerForDraggedTypes([.string])
         isRegisteredForReorderDrops = true
+    }
+
+    // MARK: - 库内输入。焦点独立于 AppKit selection，方向键不打开详情。
+
+    var libraryInteractionInProgress: Bool {
+        if (collectionView as? ExploreGridCollectionView)?.isPressActive == true { return true }
+        var ancestor: NSView? = scrollView
+        while let view = ancestor {
+            if let transition = view as? LibraryFolderTransitionView, transition.isTransitioning { return true }
+            ancestor = view.superview
+        }
+        return false
+    }
+
+    private var acceptsLibraryInput: Bool {
+        guard let state = parent.library, parent.isVisible, state.session.coordinator === self,
+              state.session.isActive, let window = scrollView.window, window === state.session.hostView?.window,
+              !libraryInteractionInProgress, state.acceptsInput() else { return false }
+        return true
+    }
+
+    @objc private func libraryWindowLostKey(_ note: Notification) {
+        if note.object as? NSWindow === scrollView.window { cancelLibraryZoom() }
+    }
+
+    func syncLibraryZoom(from previous: ExploreGridContainer, geometryChanged: Bool) {
+        layout.usesLibraryRows = parent.library != nil
+        guard libraryZoom != nil || CACurrentMediaTime() < zoomSettlingUntil else { return }
+        guard !geometryChanged, let state = parent.library, let before = previous.library,
+              state.page == before.page, parent.reloadToken == previous.reloadToken,
+              state.index === before.index || state.index.ids == before.index.ids,
+              parent.isVisible, state.acceptsInput(), state.allowsPinch(),
+              parent.gridColumnCount == previous.gridColumnCount || libraryZoom?.target == parent.gridColumnCount
+        else { cancelLibraryZoom(); return }
+    }
+
+    func cancelLibraryZoom() {
+        guard libraryZoom != nil || CACurrentMediaTime() < zoomSettlingUntil else { return }
+        zoomFallback?.cancel()
+        zoomFallback = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let zoom = libraryZoom { for card in zoom.cards.values { card.item?.clearLibraryZoom() } }
+        for case let item as ExploreGridItem in collectionView.visibleItems() { item.clearLibraryZoom() }
+        CATransaction.commit()
+        libraryZoom = nil
+        zoomSettlingUntil = 0
+        if parent.isVisible { setHoverInteractionEnabledForVisibleItems(true) }
+    }
+
+    private func beginLibraryZoom(at point: CGPoint, state: LibraryGridPresentation) -> LibraryZoom? {
+        let viewport = scrollView.contentView.bounds
+        guard acceptsLibraryInput, state.allowsPinch(), canSafelyMutateVisibleItems,
+              pendingReorderAnimation == nil, pendingLibraryPage == nil,
+              let columns = parent.gridColumnCount, viewport.contains(point) else { return nil }
+        var cards: [String: LibraryZoom.Card] = [:]
+        var closest: String?
+        var distance = CGFloat.greatestFiniteMagnitude
+        for path in collectionView.indexPathsForVisibleItems() where state.index.ids.indices.contains(path.item) {
+            let id = state.index.ids[path.item]
+            guard let item = collectionView.item(at: path) as? ExploreGridItem,
+                  item.representedLibraryID == id, let slot = layout.layoutAttributesForItem(at: path)?.frame,
+                  !slot.isEmpty else { continue }
+            let rect = item.libraryVisibleFrame(in: slot)
+            cards[id] = .init(item: item, slot: slot, initial: rect)
+            let d = hypot(max(0, rect.minX - point.x, point.x - rect.maxX),
+                          max(0, rect.minY - point.y, point.y - rect.maxY))
+            if d < distance { closest = id; distance = d }
+        }
+        guard let closest else { return nil }
+        scrollDebounceWorkItem?.cancel()
+        restoreHoverWorkItem?.cancel()
+        setHoverInteractionEnabledForVisibleItems(false)
+        return LibraryZoom(motion: LibraryPinch(columns: columns, limits: state.densityLimits(parent.layoutWidth), pivot: point),
+            cards: cards, anchor: closest, viewport: viewport, reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    func magnifyLibrary(with event: NSEvent) {
+        guard let state = parent.library, let window = scrollView.window, event.window === window,
+              window.isKeyWindow, window.attachedSheet == nil, !(window.firstResponder is NSText),
+              parent.isVisible, state.session.isActive, state.session.coordinator === self,
+              !libraryInteractionInProgress else { cancelLibraryZoom(); return }
+        if event.phase == .began, libraryZoom != nil { cancelLibraryZoom() }
+        if libraryZoom == nil, event.phase != .ended, event.phase != .cancelled {
+            libraryZoom = beginLibraryZoom(at: collectionView.convert(event.locationInWindow, from: nil), state: state)
+        }
+        guard let zoom = libraryZoom, zoom.target == nil else { return }
+        zoomFallback?.cancel()
+        if event.phase == .cancelled { settleLibraryZoom(zoom); return }
+        if event.magnification != 0 || event.phase == .began {
+            zoom.motion.sample(event.magnification, at: event.timestamp)
+        }
+        if !zoom.reduced {
+            zoom.scale = zoom.motion.scale
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for (id, card) in zoom.cards where card.item?.representedLibraryID == id {
+                let rect = zoom.motion.magnified(card.initial, scale: zoom.scale)
+                card.item?.showLibraryZoom(from: rect, slot: card.slot, settling: false)
+            }
+            CATransaction.commit()
+        }
+        if event.phase == .ended {
+            finishLibraryPinch(zoom, time: event.timestamp)
+        } else if event.phase.isEmpty {
+            // 部分输入设备没有 began/ended，以短暂静止结束同一手势。
+            let time = event.timestamp
+            let fallback = DispatchWorkItem { [weak self, weak zoom] in
+                guard let self, let zoom, self.libraryZoom === zoom else { return }
+                self.finishLibraryPinch(zoom, time: time)
+            }
+            zoomFallback = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: fallback)
+        }
+    }
+
+    private func finishLibraryPinch(_ zoom: LibraryZoom, time: TimeInterval) {
+        let target = zoom.motion.destination(at: time)
+        guard target != zoom.motion.columns, acceptsLibraryInput, let state = parent.library,
+              state.allowsPinch() else { settleLibraryZoom(zoom); return }
+        zoom.target = target
+        guard state.changeDensity(target - zoom.motion.columns) else { settleLibraryZoom(zoom); return }
+        // SwiftUI 合并或丢弃更新时，不能把临时姿态留在复用池里。
+        let fallback = DispatchWorkItem { [weak self, weak zoom] in
+            guard let self, let zoom, self.libraryZoom === zoom else { return }
+            self.settleLibraryZoom(zoom)
+        }
+        zoomFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: fallback)
+    }
+
+    private func settleLibraryZoom(_ zoom: LibraryZoom) {
+        guard libraryZoom === zoom else { return }
+        zoomFallback?.cancel()
+        zoomFallback = nil
+        libraryZoom = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for (id, card) in zoom.cards where card.item?.representedLibraryID == id { card.item?.clearLibraryZoom() }
+        let offset = scrollView.contentView.bounds.minY - zoom.viewport.minY
+        if !zoom.reduced || zoom.target != nil {
+            for path in collectionView.indexPathsForVisibleItems() {
+                guard let item = collectionView.item(at: path) as? ExploreGridItem,
+                      let id = item.representedLibraryID, parent.library?.index.positions[id] == path.item,
+                      let slot = layout.layoutAttributesForItem(at: path)?.frame else { continue }
+                let from = zoom.cards[id].map { zoom.motion.magnified($0.initial, scale: zoom.scale).offsetBy(dx: 0, dy: offset) }
+                let speed = zoom.target == nil ? 0 : min(3, abs(zoom.motion.velocity))
+                item.showLibraryZoom(from: zoom.reduced ? nil : from, slot: slot, settling: true, velocity: speed)
+            }
+        }
+        zoomSettlingUntil = CACurrentMediaTime() + (zoom.reduced ? 0.15 : 0.34)
+        scheduleHoverRestore()
+    }
+
+    func syncLibraryFocus(reset: Bool) {
+        guard let library = parent.library else { return }
+        if reset || libraryFocus.map({ library.index.positions[$0] == nil }) == true { libraryFocus = nil }
+        if reset || selectionAnchor.map({ library.index.positions[$0] == nil }) == true { selectionAnchor = nil }
+        for case let item as ExploreGridItem in collectionView.visibleItems() {
+            item.hasLibraryFocus = libraryFocus != nil && item.representedLibraryID == libraryFocus
+        }
+    }
+
+    func dismissLibraryFocus() -> Bool {
+        let hadFocus = libraryFocus != nil
+        syncLibraryFocus(reset: true)
+        return hadFocus
+    }
+
+    private func setLibraryFocus(_ id: String, modifiers: NSEvent.ModifierFlags) {
+        guard let state = parent.library else { return }
+        let previous = libraryFocus
+        libraryFocus = id
+        syncLibraryFocus(reset: false)
+        if modifiers.contains(.shift) {
+            selectionAnchor = selectionAnchor ?? previous ?? id
+            state.select(state.index.range(from: selectionAnchor, to: id), false, modifiers.contains(.command))
+        } else {
+            selectionAnchor = id
+            if modifiers.contains(.command) { state.select([id], true, false) }
+        }
+    }
+
+    func moveLibraryFocus(delta: Int, extending: Bool) -> Bool {
+        guard acceptsLibraryInput, let state = parent.library, canSafelyMutateVisibleItems,
+              let first = collectionView.indexPathsForVisibleItems().map(\.item).min(),
+              let position = state.index.destination(from: libraryFocus, firstVisible: first, delta: delta) else { return false }
+        let path = IndexPath(item: position, section: 0)
+        setLibraryFocus(state.index.ids[position], modifiers: extending ? [.shift] : [])
+        if let frame = layout.layoutAttributesForItem(at: path)?.frame { collectionView.scrollToVisible(frame) }
+        return true
+    }
+
+    private func focusedLibraryPath() -> IndexPath? {
+        guard acceptsLibraryInput, let state = parent.library, let id = libraryFocus,
+              let position = state.index.positions[id] else { return nil }
+        let path = IndexPath(item: position, section: 0)
+        guard (collectionView.item(at: path) as? ExploreGridItem)?.representedLibraryID == id else { return nil }
+        return path
+    }
+
+    func openLibraryFocus() -> Bool {
+        guard let path = focusedLibraryPath() else { return false }
+        performSelect(at: path)
+        return true
+    }
+
+    private func hoveredLibraryPath() -> IndexPath? {
+        guard acceptsLibraryInput, let state = parent.library,
+              let window = scrollView.window, window.isKeyWindow else { return nil }
+        let locationInWindow = window.mouseLocationOutsideOfEventStream
+        let clipPoint = scrollView.contentView.convert(locationInWindow, from: nil)
+        guard scrollView.contentView.bounds.contains(clipPoint) else { return nil }
+        let point = collectionView.convert(locationInWindow, from: nil)
+        guard let path = collectionView.indexPathForItem(at: point),
+              state.index.ids.indices.contains(path.item),
+              let item = collectionView.item(at: path) as? ExploreGridItem,
+              item.representedLibraryID == state.index.ids[path.item] else { return nil }
+        return path
+    }
+
+    func libraryPreview() -> CardTransitionSource? {
+        if let path = hoveredLibraryPath() {
+            let source = selectionSource(at: path)
+            if source != nil, libraryFocus != nil {
+                syncLibraryFocus(reset: true)
+            }
+            return source
+        }
+        guard let path = focusedLibraryPath() else { return nil }
+        return selectionSource(at: path)
+    }
+
+    private func configureLibraryIdentity(_ item: ExploreGridItem, at path: IndexPath) {
+        guard let library = parent.library, library.index.ids.indices.contains(path.item) else { return }
+        item.representedLibraryID = library.index.ids[path.item]
+        item.hasLibraryFocus = item.representedLibraryID == libraryFocus
     }
 
     // MARK: - 封面共享转场源（可选）
@@ -738,6 +1081,7 @@ final class ExploreGridCoordinator: NSObject {
 
     private func currentParentItemIDs() -> [String]? {
         guard let identify = parent.itemIdentifier else { return nil }
+        if let library = parent.library { return library.index.ids }
         let count = parent.itemCount()
         var ids: [String] = []
         ids.reserveCapacity(count)
@@ -955,6 +1299,62 @@ final class ExploreGridCoordinator: NSObject {
         DispatchQueue.main.async(execute: workItem)
     }
 
+    /// 只记录稳定 ID 和行内偏移；不持有图片或复用中的 cell。
+    func captureLibraryAnchor(visible: Set<IndexPath>? = nil) {
+        guard let library = parent.library, parent.isVisible, library.session.coordinator === self,
+              pendingLibraryPage == nil, pendingReload == nil, pendingReorderAnimation == nil,
+              scrollView.window != nil, scrollView.contentView.bounds.height > 1 else { return }
+        let rect = scrollView.contentView.bounds
+        guard let path = (visible ?? Set(collectionView.indexPathsForVisibleItems())).min(by: { $0.item < $1.item }),
+              library.index.ids.indices.contains(path.item),
+              (collectionView.item(at: path) as? ExploreGridItem)?.representedLibraryID == library.index.ids[path.item],
+              let first = layout.layoutAttributesForItem(at: path), first.frame.intersects(rect) else { return }
+        let idx = path.item
+        let offset = max(0, rect.minY)
+        if library.session.anchors.count > 96 {
+            library.session.anchors = library.session.anchors.filter { $0.key.query.isEmpty }
+        }
+        library.session.anchors[library.page] = LibraryGridAnchor(id: library.index.ids[idx],
+            distance: offset - first.frame.minY, offset: offset)
+    }
+
+    func scheduleLibraryRestore() {
+        pendingLibraryPage = parent.library?.page
+        DispatchQueue.main.async { [weak self] in self?.restoreLibraryIfReady() }
+    }
+
+    private func restoreLibraryIfReady() {
+        guard let page = pendingLibraryPage, let library = parent.library,
+              page == library.page, parent.isVisible, library.session.coordinator === self,
+              pendingReload == nil, lastItemCount == library.index.ids.count,
+              scrollView.contentView.bounds.height > 1 else { return }
+        if let zoom = libraryZoom, let target = zoom.target, target == parent.gridColumnCount,
+           let position = library.index.positions[zoom.anchor], acceptsLibraryInput {
+            // 直接恢复卡内相对位置，不能先展示旧首行再跳到指针下的一行。
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            layoutDocument()
+            if let frame = layout.layoutAttributesForItem(at: IndexPath(item: position, section: 0))?.frame {
+                let y = frame.minY + zoom.fraction * frame.height - (zoom.motion.pivot.y - zoom.viewport.minY)
+                pendingLibraryPage = nil
+                applyRestoredScrollOffset(y)
+                collectionView.needsLayout = true
+                collectionView.layoutSubtreeIfNeeded()
+                settleLibraryZoom(zoom)
+                captureLibraryAnchor()
+                return
+            }
+        }
+        cancelLibraryZoom()
+        layoutDocument()
+        let y = library.session.anchors[page]?.target(in: library.index) { idx in
+            layout.layoutAttributesForItem(at: IndexPath(item: idx, section: 0))?.frame.minY
+        } ?? 0
+        pendingLibraryPage = nil
+        applyRestoredScrollOffset(y)
+    }
+
     func scrollToTop() {
         lastReportedVisibleItemRange = nil
         lastReportedScrollOffset = 0
@@ -1060,6 +1460,7 @@ final class ExploreGridCoordinator: NSObject {
 
             item.hoverExpansionAllowance = parent.hoverExpansionAllowance
             item.setHoverInteractionEnabled(isHoverInteractionEnabled)
+            configureLibraryIdentity(item, at: indexPath)
             parent.configureCell(item, indexPath.item)
         }
 
@@ -1087,6 +1488,7 @@ final class ExploreGridCoordinator: NSObject {
         cancelPendingVisibilityRefreshes()
 
         guard isVisible else {
+            cancelLibraryZoom()
             scrollDebounceWorkItem?.cancel()
             restoreHoverWorkItem?.cancel()
             setHoverInteractionEnabledForVisibleItems(false)
@@ -1095,9 +1497,21 @@ final class ExploreGridCoordinator: NSObject {
 
         setHoverInteractionEnabledForVisibleItems(true)
         scheduleNonDestructiveVisibilityRestore()
+        if pendingLibraryPage != nil { scheduleLibraryRestore() }
     }
 
     func viewportDidResize() {
+        if let zoom = libraryZoom {
+            if let target = zoom.target, target == parent.gridColumnCount, zoom.viewport.size == scrollView.contentView.bounds.size {
+                // 只有列数变化。由随后 scheduleLibraryRestore 的同一轮完成内容尺寸、锚点与转场。
+                if layout.preferredColumnCount != target {
+                    layout.preferredColumnCount = target
+                    layout.invalidateLayout()
+                }
+                return
+            }
+            cancelLibraryZoom()
+        }
         lastLaidOutWidth = 0
         layout.hoverExpansionAllowance = parent.hoverExpansionAllowance
         layout.preferredColumnCount = parent.gridColumnCount
@@ -1107,6 +1521,7 @@ final class ExploreGridCoordinator: NSObject {
         syncHoverAllowanceForVisibleItems()
         layout.invalidateLayout()
         scheduleViewUpdateLayout()
+        if pendingLibraryPage != nil { scheduleLibraryRestore() }
     }
 
     func configureScrollingMode(_ allowsScrolling: Bool) {
@@ -1300,14 +1715,33 @@ final class ExploreGridCoordinator: NSObject {
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.restoreHoverWorkItem = nil
+            if self.parent.library != nil {
+                self.restoreHoverForCurrentMouseLocation()
+                return
+            }
             self.setHoverInteractionEnabledForVisibleItems(true)
             self.restoreHoverForCurrentMouseLocation()
         }
         restoreHoverWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: workItem)
+        let delay = parent.library == nil ? 0.18 : max(0.065, zoomSettlingUntil - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func restoreHoverForCurrentMouseLocation() {
+        if let library = parent.library {
+            guard libraryZoom == nil, parent.isVisible, library.session.coordinator === self,
+                  let window = scrollView.window else { return }
+            setHoverInteractionEnabledForVisibleItems(true)
+            // 轻量悬停先反馈，媒体卡自己的 idle 闸门负责延后 GIF 和预热。
+            let point = collectionView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            guard window.isKeyWindow, scrollView.contentView.bounds.contains(point),
+                  let path = collectionView.indexPathForItem(at: point),
+                  library.index.ids.indices.contains(path.item),
+                  let item = collectionView.item(at: path) as? ExploreGridItem,
+                  item.representedLibraryID == library.index.ids[path.item] else { return }
+            _ = item.updateHoverStateFromCurrentMouseLocation(animated: true)
+            return
+        }
         let visibleItems = collectionView.visibleItems().compactMap { $0 as? ExploreGridItem }
         for item in visibleItems {
             item.clearHover(animated: false)
@@ -1413,6 +1847,8 @@ extension ExploreGridCoordinator: NSCollectionViewDataSource {
             for: indexPath
         ) as! ExploreGridItem
 
+        item.isLibraryCard = parent.library != nil
+        configureLibraryIdentity(item, at: indexPath)
         item.hoverExpansionAllowance = parent.hoverExpansionAllowance
         item.setHoverInteractionEnabled(isHoverInteractionEnabled)
         parent.configureCell(item, indexPath.item)
@@ -1448,6 +1884,11 @@ extension ExploreGridCoordinator: NSCollectionViewDelegate {
         guard indexPath.section == 0,
               indexPath.item >= 0,
               indexPath.item < parent.itemCount() else { return }
+        if let library = parent.library {
+            guard acceptsLibraryInput, library.index.ids.indices.contains(indexPath.item),
+                  let item = collectionView.item(at: indexPath) as? ExploreGridItem,
+                  item.representedLibraryID == library.index.ids[indexPath.item] else { return }
+        }
         if let onSelectionSource = parent.onSelectionSource {
             onSelectionSource(indexPath.item, selectionSource(at: indexPath))
         }

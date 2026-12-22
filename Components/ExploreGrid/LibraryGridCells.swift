@@ -79,12 +79,35 @@ enum LibraryCoverImageCache {
         blurredSnapshotCache.setObject(image, forKey: key as NSString)
     }
 
-    /// 共享 CIContext：每次新建要 10ms 以上，共享后单张 48px 模糊只剩 1–3ms。
-    private nonisolated(unsafe) static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
+    @MainActor private static var pendingBlurs: [String: Task<CGImage?, Never>] = [:]
+
+    @MainActor static func backdrop(for image: NSImage, key: String) async -> NSImage? {
+        if let cached = blurredSnapshot(forKey: key) { return cached }
+        let task: Task<CGImage?, Never>
+        if let pending = pendingBlurs[key] {
+            task = pending
+        } else {
+            guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+            task = Task(priority: .utility) { await LibraryBackdropRenderer.shared.makeBlurredSnapshot(from: source) }
+            pendingBlurs[key] = task
+        }
+        let result = await task.value
+        if pendingBlurs[key] == task { pendingBlurs[key] = nil }
+        if let cached = blurredSnapshot(forKey: key) { return cached }
+        guard let result else { return nil }
+        let blurred = NSImage(cgImage: result, size: NSSize(width: result.width, height: result.height))
+        storeBlurredSnapshot(blurred, forKey: key)
+        return blurred
+    }
+}
+
+/// 一次只处理一张，避免滚停时一批滤镜抢占主线程；只让不可变 CGImage 跨隔离域。
+private actor LibraryBackdropRenderer {
+    static let shared = LibraryBackdropRenderer()
+    private lazy var context = CIContext(options: [.useSoftwareRenderer: false])
 
     /// 把图缩到 48px 长边再模糊，成本与原始尺寸无关。
-    nonisolated static func makeBlurredSnapshot(from image: NSImage) -> NSImage? {
-        guard let cgSource = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    func makeBlurredSnapshot(from cgSource: CGImage) -> CGImage? {
         let input = CIImage(cgImage: cgSource)
         let longest = max(input.extent.width, input.extent.height)
         guard longest > 0 else { return nil }
@@ -92,33 +115,44 @@ enum LibraryCoverImageCache {
         let scale = 48 / longest
         let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let blur = CIFilter(name: "CIGaussianBlur") else { return nil }
-        blur.setValue(small, forKey: kCIInputImageKey)
+        blur.setValue(small.clampedToExtent(), forKey: kCIInputImageKey)
         blur.setValue(6, forKey: kCIInputRadiusKey)
         guard let output = blur.outputImage?.cropped(to: small.extent) else { return nil }
 
-        let context = Self.blurContext
-        guard let cgImage = context.createCGImage(output, from: small.extent) else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        return context.createCGImage(output, from: small.extent)
     }
 }
 
-/// 我的库卡片统一布局度量（与 LibraryCardMetrics 对齐）
+@MainActor
+private func revealNewLibraryCover(_ view: NSImageView, wasEmpty: Bool, cacheType: CacheType) {
+    guard wasEmpty, cacheType == .none, !LibraryScrollHoverGate.shared.isScrolling,
+          !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, view.window != nil else { return }
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 0.55
+    fade.toValue = 1
+    fade.duration = 0.12
+    view.layer?.add(fade, forKey: "library.cover.reveal")
+}
+
+/// 我的库卡片统一布局度量
 enum LibraryGridCellMetrics {
-    /// 封面区固定高度（thumb）
-    static let thumbHeight: CGFloat = 180
     /// 底部信息栏高度（壁纸/媒体/文件夹通用）
-    static let infoBarHeight: CGFloat = 44
+    static let infoBarHeight: CGFloat = 36
     /// 卡片外圆角
-    static let cornerRadius: CGFloat = 22
-    /// 卡片底色
+    static let cornerRadius: CGFloat = 9
+    /// 卡片底色（固定深色底栏，保持原版视觉）
     static let cardBackground = NSColor(hexString: "1A1D24")
+    static func cardBackground(isLightMode: Bool) -> NSColor {
+        let _ = isLightMode
+        return cardBackground
+    }
     /// 动漫底部信息栏
     static let animeInfoBarHeight: CGFloat = 52
 
     /// 壁纸/媒体/文件夹卡的整卡宽高比（含信息栏）
     static func cardAspectRatio(columnWidth: CGFloat) -> CGFloat {
         guard columnWidth > 0 else { return 1.2 }
-        return columnWidth / (thumbHeight + infoBarHeight)
+        return columnWidth / max(148, (columnWidth * 0.575).rounded())
     }
 
     /// 动漫卡整卡宽高比（10:14 封面 + 52pt 信息栏）
@@ -230,6 +264,8 @@ struct LibraryMediaCellModel {
 
 struct LibraryFolderCellModel {
     let folder: LibraryFolder
+    let isEditing: Bool
+    let isSelected: Bool
     let previewURLs: [URL]
     let itemCount: Int
     let isUnlocked: Bool
@@ -391,12 +427,21 @@ final class LibraryEditCheckboxView: NSView {
     }
 
     func configure(isSelected: Bool, accent: NSColor) {
+        let animate = isSelected && iconView.image != nil && !isHidden && window != nil && iconView.contentTintColor != accent
         let symbolName = isSelected ? "checkmark.circle.fill" : "circle"
         iconView.image = NSImage(
             systemSymbolName: symbolName,
             accessibilityDescription: nil
         )?.withSymbolConfiguration(.init(pointSize: 22, weight: .semibold))
         iconView.contentTintColor = isSelected ? accent : NSColor.white.withAlphaComponent(0.8)
+        if animate, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+            pulse.values = [0.86, 1.07, 1.0]
+            pulse.duration = 0.16
+            layer?.add(pulse, forKey: "library.checked")
+        } else {
+            layer?.removeAnimation(forKey: "library.checked")
+        }
         circleBackground.layer?.backgroundColor = (
             isSelected ? NSColor.white : NSColor.black.withAlphaComponent(0.4)
         ).cgColor
@@ -425,7 +470,7 @@ private func libraryCardTransitionCoverIsUnfiltered(_ cell: ExploreGridItem) -> 
 
 // MARK: - 壁纸卡 Cell
 
-/// 还原 WallpaperEditCard 视觉：180pt 封面 + 44pt 信息栏（作者 + heart/eye/file 统计）
+/// 静图铺满卡片，悬停、键盘焦点和选择时展示原作者与统计。
 final class LibraryWallpaperGridCell: ExploreGridItem {
     static let newReuseIdentifier = NSUserInterfaceItemIdentifier("LibraryWallpaperGridCell")
     override class var gridReuseIdentifier: NSUserInterfaceItemIdentifier { newReuseIdentifier }
@@ -444,6 +489,9 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
     /// 本地静图 SSD 列表缩略图（生成后替换远程封面）
     private var localThumbEnsureTask: Task<Void, Never>?
     private var localThumbIdleToken: UUID?
+    private var coverProbeTask: Task<Void, Never>?
+    private var backdropTask: Task<Void, Never>?
+    private var metadataVisible = false
     /// `.equatable()` 旧卡片不会在数据未变时重新挂载 KFImage；AppKit cell
     /// 需要自己记住当前源，避免详情返回/状态刷新时重复 setImage 造成闪屏。
     private var coverSourceKey: String?
@@ -484,7 +532,10 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
     }()
     private let currentBadge = LibraryCurrentWallpaperBadgeView()
 
-    override var hoverScaleFactor: CGFloat { 1.01 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
+    override var extraCoverZoomViews: [NSView] { [coverBackdropView] }
     override var shouldAnimateBorderOnHover: Bool { true }
     override var allowsHoverInteraction: Bool { currentModel?.isEditing != true }
 
@@ -499,20 +550,39 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         return super.cardTransitionSnapshot(for: itemID)
     }
 
-    override func setupContentLayout() {
+    override func applyTheme(isLightMode: Bool) {
         containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        setNormalBorder(
+            width: 1,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.08)
+        )
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+        if let model = currentModel {
+            let secondaryTint = NSColor.white.withAlphaComponent(0.5)
+            let statTextColor = NSColor.white.withAlphaComponent(0.7)
+            heartStat.configure(icon: "heart.fill", value: compactNumber(model.wallpaper.favorites), tint: NSColor(hexString: "FF5A7D"), textColor: statTextColor)
+            eyeStat.configure(icon: "eye.fill", value: compactNumber(model.wallpaper.views), tint: secondaryTint, textColor: statTextColor)
+            fileStat.configure(icon: "doc.fill", value: model.wallpaper.fileSizeLabel, tint: secondaryTint, textColor: statTextColor)
+        }
+    }
+
+    override func setupContentLayout() {
+        containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground(isLightMode: ArcBackgroundSettings.shared.isLightMode).cgColor
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
         setCardCornerRadius(Layout.cornerRadius)
         setNormalBorder(width: 1, color: NSColor.white.withAlphaComponent(0.08))
 
         contentView.addSubview(bottomBar)
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
         bottomBar.addSubview(titleLabel)
         bottomBar.addSubview(heartStat)
         bottomBar.addSubview(eyeStat)
         bottomBar.addSubview(fileStat)
 
-        // 竖图卡片的模糊填充底必须在 coverImageView 之下（封面 fit 后两侧露底）。
-        containerView.addSubview(coverBackdropView, positioned: .below, relativeTo: coverImageView)
+        // 竖图卡片的模糊填充底必须在 coverImageView 之下（封面 fit 后两侧露底），
+        // 同在 coverClipView 内随封面同步缩放。
+        coverClipView.addSubview(coverBackdropView, positioned: .below, relativeTo: coverImageView)
 
         contentView.addSubview(categoryBadge)
         contentView.addSubview(purityBadge)
@@ -526,9 +596,18 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         super.prepareForReuse()
         currentModel = nil
         titleLabel.stringValue = ""
+        coverProbeTask?.cancel()
+        coverProbeTask = nil
         coverImageView.kf.cancelDownloadTask()
         coverRetryTask?.cancel()
         coverRetryTask = nil
+        backdropTask?.cancel()
+        backdropTask = nil
+        coverBackdropView.image = nil
+        coverBackdropView.isHidden = true
+        setCoverContentsGravity(.resizeAspectFill)
+        coverImageView.layer?.removeAnimation(forKey: "library.cover.reveal")
+        updateMetadataVisibility()
         coverSourceKey = nil
         coverLoadGeneration &+= 1
         coverRetryCount = 0
@@ -543,12 +622,20 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         [categoryBadge, purityBadge, resolutionBadge].forEach { $0.configure(text: nil) }
         checkboxView.isHidden = true
         selectionMask.isHidden = true
+        currentBadge.layer?.removeAnimation(forKey: "library.badgeLift")
         currentBadge.isHidden = true
     }
 
     override func configure(with item: Any, isFavorite: Bool) {
         guard let model = item as? LibraryWallpaperCellModel else { return }
-        if currentModel?.wallpaper.id != model.wallpaper.id {
+        let sameSource = currentModel?.wallpaper.id == model.wallpaper.id && currentModel?.localFileURL == model.localFileURL
+            && currentModel?.wallpaper.thumbURL == model.wallpaper.thumbURL
+            && currentModel?.wallpaper.smallThumbURL == model.wallpaper.smallThumbURL
+        if !sameSource {
+            coverProbeTask?.cancel()
+            coverProbeTask = nil
+            backdropTask?.cancel()
+            backdropTask = nil
             localThumbEnsureTask?.cancel()
             localThumbEnsureTask = nil
             if let token = localThumbIdleToken {
@@ -574,9 +661,16 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         categoryBadge.configure(text: model.wallpaper.categoryDisplayName)
         purityBadge.configure(text: model.wallpaper.purityDisplayName)
         resolutionBadge.configure(text: model.wallpaper.resolution)
-        heartStat.configure(icon: "heart.fill", value: compactNumber(model.wallpaper.favorites), tint: NSColor(hexString: "FF5A7D"))
-        eyeStat.configure(icon: "eye.fill", value: compactNumber(model.wallpaper.views), tint: NSColor.white.withAlphaComponent(0.5))
-        fileStat.configure(icon: "doc.fill", value: model.wallpaper.fileSizeLabel, tint: NSColor.white.withAlphaComponent(0.5))
+        let statTextColor = NSColor.white.withAlphaComponent(0.7)
+        heartStat.configure(icon: "heart.fill", value: compactNumber(model.wallpaper.favorites), tint: NSColor(hexString: "FF5A7D"), textColor: statTextColor)
+        let secondaryTint = NSColor.white.withAlphaComponent(0.5)
+        eyeStat.configure(icon: "eye.fill", value: compactNumber(model.wallpaper.views), tint: secondaryTint, textColor: statTextColor)
+        fileStat.configure(icon: "doc.fill", value: model.wallpaper.fileSizeLabel, tint: secondaryTint, textColor: statTextColor)
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
+        view.setAccessibilityLabel([titleLabel.stringValue, model.wallpaper.categoryDisplayName,
+            model.wallpaper.purityDisplayName, model.wallpaper.resolution, model.wallpaper.fileSizeLabel,
+            "♥ \(model.wallpaper.favorites)", "◉ \(model.wallpaper.views)"].joined(separator: ", "))
+        updateMetadataVisibility()
 
         checkboxView.configure(isSelected: model.isSelected, accent: model.accent)
         checkboxView.isHidden = !model.isEditing
@@ -589,7 +683,9 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         }
 
         applyPortraitCoverLayout(for: model)
-        loadCoverImages(model: model)
+        if !sameSource || (coverSourceKey == nil && coverProbeTask == nil) {
+            loadCoverImages(model: model)
+        }
 
         if containerView.bounds.width > 0, containerView.bounds.height > 0 {
             layoutContentFrames()
@@ -600,15 +696,56 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         }
     }
 
+    override func hoverStateDidChange(_ hovering: Bool) { updateMetadataVisibility(animated: true) }
+    override func libraryFocusDidChange() { updateMetadataVisibility(animated: true) }
+
+    private func updateMetadataVisibility(animated: Bool = false) {
+        let editing = currentModel?.isEditing == true
+        let show = currentModel != nil && (isHovered || hasLibraryFocus || editing)
+        let animate = animated && view.window != nil && !editing && metadataVisible != show
+        let duration = show ? 0.145 : 0.105
+        metadataVisible = show
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for v: NSView in [bottomBar, categoryBadge, purityBadge, resolutionBadge] {
+            let target: CGFloat = show && (v === bottomBar || !editing) ? 1 : 0
+            let opacity = v.layer?.presentation()?.opacity ?? Float(v.alphaValue)
+            v.layer?.removeAnimation(forKey: "library.metadata")
+            v.alphaValue = target
+            if animate {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = opacity
+                fade.toValue = target
+                fade.duration = duration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                v.layer?.add(fade, forKey: "library.metadata")
+            }
+        }
+        let oldY = currentBadge.layer?.presentation()?.position.y ?? currentBadge.layer?.position.y
+        currentBadge.layer?.removeAnimation(forKey: "library.badgeLift")
+        currentBadge.frame.origin.y = Layout.overlayPadding + (show ? Layout.infoBarHeight : 0)
+        if animate, !currentBadge.isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let layer = currentBadge.layer, let oldY {
+            let slide = CABasicAnimation(keyPath: "position.y")
+            slide.fromValue = oldY
+            slide.toValue = layer.position.y
+            slide.duration = duration
+            slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(slide, forKey: "library.badgeLift")
+        }
+    }
+
     override func layoutContentFrames() {
         let bounds = containerView.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
         contentView.frame = bounds
-        let imageHeight = max(0, bounds.height - Layout.infoBarHeight)
-        coverImageView.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.cornerRadius = 0
-        coverImageView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        let imageHeight = bounds.height
+        layoutCoverFrame(bounds)
+        // 暗/亮占位色由 containerView 提供，不能用不透明的前景遮掉竖图底层。
+        coverClipView.layer?.backgroundColor = nil
+        coverImageView.layer?.backgroundColor = nil
 
         bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.infoBarHeight)
         titleLabel.frame = CGRect(
@@ -632,18 +769,14 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
             nextMaxX = stat.frame.minX - 5
         }
 
+        titleLabel.frame.size.width = max(0, nextMaxX - Layout.horizontalPadding)
         layoutTopBadges(in: bounds, imageHeight: imageHeight)
         layoutSelectionOverlay(in: bounds, imageHeight: imageHeight)
         syncGIFOverlayFrame()
-
-        // 竖图模糊底与封面同框：封面 fit 后两侧露底，由这一层铺满
-        coverBackdropView.frame = coverImageView.frame
-        coverBackdropView.layer?.cornerRadius = coverImageView.layer?.cornerRadius ?? 0
-        coverBackdropView.layer?.maskedCorners = coverImageView.layer?.maskedCorners ?? []
     }
 
     private func layoutTopBadges(in bounds: CGRect, imageHeight: CGFloat) {
-        let topEdge = Layout.infoBarHeight + imageHeight
+        let topEdge = imageHeight
         var nextX = Layout.overlayPadding
         for badge in [categoryBadge, purityBadge] where !badge.isHidden {
             let size = badge.preferredSize
@@ -660,7 +793,7 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
             let size = resolutionBadge.preferredSize
             resolutionBadge.frame = CGRect(
                 x: bounds.width - Layout.overlayPadding - size.width,
-                y: topEdge - Layout.overlayPadding - size.height,
+                y: topEdge - Layout.overlayPadding - size.height - (nextX > bounds.width - Layout.overlayPadding - size.width ? 24 : 0),
                 width: size.width,
                 height: size.height
             ).integral
@@ -668,13 +801,13 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
     }
 
     private func layoutSelectionOverlay(in bounds: CGRect, imageHeight: CGFloat) {
-        checkboxView.frame = CGRect(x: Layout.overlayPadding, y: Layout.infoBarHeight + imageHeight - Layout.overlayPadding - 22, width: 22, height: 22)
-        selectionMask.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
+        checkboxView.frame = CGRect(x: Layout.overlayPadding, y: imageHeight - Layout.overlayPadding - 22, width: 22, height: 22)
+        selectionMask.frame = bounds
         if !currentBadge.isHidden {
             let size = currentBadge.preferredSize
             currentBadge.frame = CGRect(
                 x: Layout.overlayPadding,
-                y: Layout.infoBarHeight + Layout.overlayPadding,
+                y: (metadataVisible ? Layout.infoBarHeight : 0) + Layout.overlayPadding,
                 width: size.width,
                 height: size.height
             ).integral
@@ -762,6 +895,8 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
     /// 由同一张图的模糊副本铺满，观感对齐壁纸详情页；横图这一层隐藏。
     private let coverBackdropView: ExploreGridCoverImageView = {
         let view = ExploreGridCoverImageView()
+        view.wantsLayer = true
+        view.alphaValue = 0.54
         view.preferredContentsGravity = .resizeAspectFill
         view.isHidden = true
         return view
@@ -780,50 +915,74 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         let useFittedCover = isPortrait && hasLocalCover
 
         setCoverContentsGravity(useFittedCover ? .resizeAspect : .resizeAspectFill)
-        coverBackdropView.isHidden = !useFittedCover
-        coverBackdropView.image = useFittedCover
-            ? LibraryCoverImageCache.blurredSnapshot(forKey: model.wallpaper.id)
-            : nil
+        let fill = useFittedCover && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        coverBackdropView.isHidden = !fill
+        coverBackdropView.image = fill ? LibraryCoverImageCache.blurredSnapshot(forKey: backdropKey(model)) : nil
+        if fill, coverBackdropView.image == nil, backdropTask == nil, let image = coverImageView.image {
+            updateBackdrop(with: image, model: model)
+        }
     }
 
-    /// 封面就绪后补上模糊底：48px 长边一次高斯模糊（共享 CIContext，单张 1–3ms），
-    /// 结果进进程级缓存，之后每张竖卡都直接命中，滚动不再产生滤镜成本。
+    private func backdropKey(_ model: LibraryWallpaperCellModel) -> String {
+        model.wallpaper.id + "|" + (model.localFileURL?.path ?? "")
+    }
+
     private func updateBackdrop(with image: NSImage, model: LibraryWallpaperCellModel) {
         guard !coverBackdropView.isHidden else { return }
-        let key = model.wallpaper.id
+        let key = backdropKey(model)
         if let cached = LibraryCoverImageCache.blurredSnapshot(forKey: key) {
             coverBackdropView.image = cached
             return
         }
-        guard let blurred = LibraryCoverImageCache.makeBlurredSnapshot(from: image) else { return }
-        LibraryCoverImageCache.storeBlurredSnapshot(blurred, forKey: key)
-        guard currentModel?.wallpaper.id == key else { return }
-        coverBackdropView.image = blurred
+        backdropTask?.cancel()
+        let generation = coverLoadGeneration
+        backdropTask = Task { @MainActor [weak self, weak image] in
+            guard !Task.isCancelled, let image, self?.coverImageView.image === image else { return }
+            let blurred = await LibraryCoverImageCache.backdrop(for: image, key: key)
+            guard !Task.isCancelled, let self else { return }
+            self.backdropTask = nil
+            guard let blurred, let current = self.currentModel, self.backdropKey(current) == key,
+                  self.coverLoadGeneration == generation, self.coverImageView.image === image,
+                  current.isCardTransitionAllowed?() != false, !self.coverBackdropView.isHidden else { return }
+            self.coverBackdropView.image = blurred
+        }
     }
 
     /// 封面候选（与旧 WallpaperEditCard.resolvedThumbURL 同源）：
     /// SSD 列表缩略图 > 站点 thumb。两者都存在时本地优先，失败自动回退另一张。
     private func loadCoverImages(model: LibraryWallpaperCellModel) {
-        var candidates: [URL] = []
-        if let local = model.localFileURL,
-           local.isFileURL,
-           LocalImageThumbnailCache.isRasterImageFile(local) {
-            if let cached = LocalImageThumbnailCache.shared.cachedThumbnailURLIfExists(forLocalFile: local) {
-                candidates.append(cached)
-            } else if local.pathExtension.lowercased() != "gif" {
-                // 没有现成缩略图时直接用本地原图（coverImageOptions 已带 512 降采样），
-                // 不要为了封面去下载远程缩略图：本机外网慢，整屏并发抓远端会把骨架屏
-                // 拖到数秒（实测进库 shimmer 持续 5s，而数据层只有 681ms）。
-                // GIF 走静态兜底路径，不在这里直读原图。
-                candidates.append(local)
+        let remote = model.wallpaper.thumbURL ?? model.wallpaper.smallThumbURL
+        guard let local = model.localFileURL, LocalImageThumbnailCache.isRasterImageFile(local) else {
+            loadCoverCandidates([remote].compactMap { $0 }, model: model)
+            return
+        }
+        // 已有内存快照时不争用滚动帧；无图时立即在后台查询 SSD。只查一次，结果复用于生成决策。
+        if coverImageView.image != nil, LibraryScrollHoverGate.shared.isScrolling {
+            if let token = localThumbIdleToken { LibraryScrollHoverGate.shared.cancelIdleWork(token: token) }
+            let token = UUID()
+            localThumbIdleToken = token
+            LibraryScrollHoverGate.shared.runWhenIdle(token: token) { [weak self] in
+                guard let self, self.localThumbIdleToken == token, let current = self.currentModel else { return }
+                self.localThumbIdleToken = nil
+                self.loadCoverImages(model: current)
             }
+            return
         }
-        if let remote = model.wallpaper.thumbURL ?? model.wallpaper.smallThumbURL,
-           !candidates.contains(remote) {
-            candidates.append(remote)
+        coverProbeTask?.cancel()
+        let generation = coverLoadGeneration
+        let id = model.wallpaper.id
+        coverProbeTask = Task { @MainActor [weak self] in
+            let cached = await LocalImageThumbnailCache.shared.checkedListThumbnail(forLocalFile: local)
+            guard !Task.isCancelled, let self else { return }
+            self.coverProbeTask = nil
+            guard self.coverLoadGeneration == generation, let current = self.currentModel,
+                  current.wallpaper.id == id, current.localFileURL == local,
+                  current.isCardTransitionAllowed?() != false else { return }
+            var candidates = [cached ?? local]
+            if let remote, !candidates.contains(remote) { candidates.append(remote) }
+            self.loadCoverCandidates(candidates, model: current)
+            if cached == nil { self.ensureLocalListThumbnail(model: current) }
         }
-        loadCoverCandidates(candidates, model: model)
-        ensureLocalListThumbnail(model: model)
     }
 
     private func loadCoverCandidates(_ candidates: [URL], model: LibraryWallpaperCellModel) {
@@ -870,6 +1029,7 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
             coverImageView.image = LibraryCoverImageCache.snapshot(forKey: model.wallpaper.id)
             recordDisplayedCardTransitionImage(coverImageView.image, itemID: model.wallpaper.id)
         }
+        let wasEmpty = coverImageView.image == nil
         coverImageView.kf.setImage(
             with: candidates[index],
             options: Self.coverImageOptions + [.transition(.none)],
@@ -881,6 +1041,7 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
                           self.currentModel?.wallpaper.id == model.wallpaper.id,
                           self.coverImageView.image === value.image else { return }
                     self.recordDisplayedCardTransitionImage(value.image, itemID: model.wallpaper.id)
+                    revealNewLibraryCover(self.coverImageView, wasEmpty: wasEmpty, cacheType: value.cacheType)
                     self.updateBackdrop(with: value.image, model: model)
                     self.coverRetryTask?.cancel()
                     self.coverRetryTask = nil
@@ -915,7 +1076,7 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         }
     }
 
-    /// 外置原图 → 本机 SSD 512 列表缩略图；有远程 thumb 时列表先显示远程，滚停后再补本地缓存。
+    /// 仅接收已确认缺少 SSD 列表图的本地静图。生成端在异步队列内再防一次并发写入。
     private func ensureLocalListThumbnail(model: LibraryWallpaperCellModel) {
         guard let local = model.localFileURL,
               local.isFileURL,
@@ -925,10 +1086,6 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
         if let token = localThumbIdleToken {
             LibraryScrollHoverGate.shared.cancelIdleWork(token: token)
             localThumbIdleToken = nil
-        }
-
-        if LocalImageThumbnailCache.shared.cachedThumbnailURLIfExists(forLocalFile: local) != nil {
-            return
         }
 
         // 滚动中不生成：滚停后再写 SSD
@@ -954,7 +1111,8 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
             }
             guard !Task.isCancelled else { return }
             guard let self, let model = self.currentModel,
-                  model.wallpaper.id == wallpaperID else { return }
+                  model.wallpaper.id == wallpaperID, model.localFileURL == local,
+                  model.isCardTransitionAllowed?() != false else { return }
             // SSD 小图就绪：替换（失败保持现有封面不动）
             self.loadCoverCandidates([thumb], model: model)
         }
@@ -1004,8 +1162,9 @@ final class LibraryStatLabelView: NSView {
         return CGSize(width: ceil(12 + 4 + textSize.width), height: max(14, textSize.height))
     }
 
-    func configure(icon: String, value: String, tint: NSColor) {
+    func configure(icon: String, value: String, tint: NSColor, textColor: NSColor = NSColor.white.withAlphaComponent(0.7)) {
         label.stringValue = value
+        label.textColor = textColor
         iconView.image = NSImage(
             systemSymbolName: icon,
             accessibilityDescription: nil
@@ -1054,6 +1213,8 @@ final class LibraryMediaGridCell: ExploreGridItem {
     private var thumbnailRefreshTask: Task<Void, Never>?
     private var thumbnailIdleToken: UUID?
     private var isThumbnailWorkSuspended = false
+    private var backdropTask: Task<Void, Never>?
+    private var metadataVisible = false
 
     // hover GIF
     private var hoverGIFFetchTask: Task<Void, Never>?
@@ -1065,6 +1226,7 @@ final class LibraryMediaGridCell: ExploreGridItem {
     private var coverSourceKey: String?
     private var coverLoadGeneration = 0
     private var shouldRestoreHoverAfterConfigure = false
+    private let idleHoverToken = UUID()
     private var coverRetryCount = 0
     private var coverRetrySourceKey: String?
     private var coverRetryTask: Task<Void, Never>?
@@ -1078,11 +1240,22 @@ final class LibraryMediaGridCell: ExploreGridItem {
 
     private let titleLabel: NSTextField = {
         let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 14.5, weight: .bold)
-        label.textColor = NSColor.white.withAlphaComponent(0.92)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = NSColor.white.withAlphaComponent(0.9)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         return label
+    }()
+
+    /// 竖图卡片的模糊填充底：封面在竖图上改成 fit（完整显示）后，两侧露出的空白
+    /// 由同一张图的模糊副本铺满，观感与壁纸卡片一致；横图与方图隐藏。
+    private let coverBackdropView: ExploreGridCoverImageView = {
+        let view = ExploreGridCoverImageView()
+        view.wantsLayer = true
+        view.alphaValue = 0.54
+        view.preferredContentsGravity = .resizeAspectFill
+        view.isHidden = true
+        return view
     }()
 
     private let subtitleBadge = LibraryCapsuleBadgeView()
@@ -1096,7 +1269,10 @@ final class LibraryMediaGridCell: ExploreGridItem {
     }()
     private let currentBadge = LibraryCurrentWallpaperBadgeView()
 
-    override var hoverScaleFactor: CGFloat { 1.01 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
+    override var extraCoverZoomViews: [NSView] { [coverBackdropView] }
     override var shouldAnimateBorderOnHover: Bool { true }
     override var usesGIFOverlay: Bool { true }
     override var allowsHoverInteraction: Bool { currentModel?.isEditing != true }
@@ -1112,14 +1288,29 @@ final class LibraryMediaGridCell: ExploreGridItem {
         return super.cardTransitionSnapshot(for: itemID)
     }
 
-    override func setupContentLayout() {
+    override func applyTheme(isLightMode: Bool) {
         containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        setNormalBorder(
+            width: 1,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.08)
+        )
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.9)
+    }
+
+    override func setupContentLayout() {
+        containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground(isLightMode: ArcBackgroundSettings.shared.isLightMode).cgColor
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
         setCardCornerRadius(Layout.cornerRadius)
         setNormalBorder(width: 1, color: NSColor.white.withAlphaComponent(0.08))
 
         contentView.addSubview(bottomBar)
+        bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
         bottomBar.addSubview(titleLabel)
+
+        // 竖图卡片的模糊填充底必须在 coverImageView 之下（封面 fit 后两侧露底），
+        // 同在 coverClipView 内随封面同步缩放。
+        coverClipView.addSubview(coverBackdropView, positioned: .below, relativeTo: coverImageView)
 
         contentView.addSubview(subtitleBadge)
         contentView.addSubview(trailingBadge)
@@ -1181,6 +1372,11 @@ final class LibraryMediaGridCell: ExploreGridItem {
         // 同 path 的 list_*.jpg / scene_bake_*.jpg 可能仍吃旧内存图：清缓存强制重载
         resolvedThumbnailURL = nil
         coverSourceKey = nil
+        backdropTask?.cancel()
+        backdropTask = nil
+        coverBackdropView.image = nil
+        coverBackdropView.isHidden = true
+        setCoverContentsGravity(.resizeAspectFill)
         // 媒体封面走库专用缓存（targetCache），重烘焙后必须连同默认缓存一起清，
         // 否则 30 分钟内存过期前会一直命中旧帧。
         let caches = [KingfisherManager.shared.cache, LibraryCoverImageCache.imageCache]
@@ -1222,6 +1418,13 @@ final class LibraryMediaGridCell: ExploreGridItem {
         coverImageView.kf.cancelDownloadTask()
         coverRetryTask?.cancel()
         coverRetryTask = nil
+        backdropTask?.cancel()
+        backdropTask = nil
+        coverBackdropView.image = nil
+        coverBackdropView.isHidden = true
+        setCoverContentsGravity(.resizeAspectFill)
+        coverImageView.layer?.removeAnimation(forKey: "library.cover.reveal")
+        updateMetadataVisibility()
         coverSourceKey = nil
         coverLoadGeneration &+= 1
         coverRetryCount = 0
@@ -1242,6 +1445,7 @@ final class LibraryMediaGridCell: ExploreGridItem {
         trailingBadge.configure(text: nil)
         checkboxView.isHidden = true
         selectionMask.isHidden = true
+        currentBadge.layer?.removeAnimation(forKey: "library.badgeLift")
         currentBadge.isHidden = true
     }
 
@@ -1251,10 +1455,16 @@ final class LibraryMediaGridCell: ExploreGridItem {
             if let id = currentModel?.mediaItem.id { WallpaperTransitionImageLoader.cancelPrewarm(itemID: id) }
             // 复用时不能把旧卡的 hover 直接带给新项目；滚动中的 hover
             // 由 coordinator 在滚停后根据真实鼠标位置统一恢复。
-            shouldRestoreHoverAfterConfigure = !LibraryScrollHoverGate.shared.isScrolling && isHovered
+            shouldRestoreHoverAfterConfigure = isHovered
+            clearHover(animated: false)
             coverImageView.kf.cancelDownloadTask()
             coverRetryTask?.cancel()
             coverRetryTask = nil
+            backdropTask?.cancel()
+            backdropTask = nil
+            coverBackdropView.image = nil
+            coverBackdropView.isHidden = true
+            setCoverContentsGravity(.resizeAspectFill)
             coverSourceKey = nil
             coverLoadGeneration &+= 1
             coverRetryCount = 0
@@ -1279,6 +1489,10 @@ final class LibraryMediaGridCell: ExploreGridItem {
         subtitleBadge.configure(text: model.mediaItem.subtitle)
         let showTrailing = !model.badgeText.isEmpty && model.badgeText != model.mediaItem.subtitle
         trailingBadge.configure(text: showTrailing ? model.badgeText : nil)
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
+        view.setAccessibilityLabel([titleLabel.stringValue, model.mediaItem.subtitle,
+            showTrailing ? model.badgeText : nil]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", "))
 
         checkboxView.configure(isSelected: model.isSelected, accent: model.accent)
         checkboxView.isHidden = !model.isEditing
@@ -1290,6 +1504,7 @@ final class LibraryMediaGridCell: ExploreGridItem {
             currentBadge.isHidden = true
         }
 
+        applyPortraitCoverLayout(for: model, image: coverImageView.image)
         loadCoverImages(preferredURL: resolvedThumbnailURL, model: model)
         scheduleThumbnailRefresh()
 
@@ -1308,6 +1523,46 @@ final class LibraryMediaGridCell: ExploreGridItem {
             shouldRestoreHoverAfterConfigure = false
             _ = updateHoverStateFromCurrentMouseLocation(animated: false)
         }
+        updateMetadataVisibility()
+    }
+
+    override func libraryFocusDidChange() { updateMetadataVisibility(animated: true) }
+
+    private func updateMetadataVisibility(animated: Bool = false) {
+        let editing = currentModel?.isEditing == true
+        let show = currentModel != nil && (isHovered || hasLibraryFocus || editing)
+        let animate = animated && view.window != nil && !editing && metadataVisible != show
+        let duration = show ? 0.145 : 0.105
+        metadataVisible = show
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for v: NSView in [bottomBar, subtitleBadge, trailingBadge] {
+            let target: CGFloat = show && (v === bottomBar || !editing) ? 1 : 0
+            let opacity = v.layer?.presentation()?.opacity ?? Float(v.alphaValue)
+            v.layer?.removeAnimation(forKey: "library.metadata")
+            v.alphaValue = target
+            if animate {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = opacity
+                fade.toValue = target
+                fade.duration = duration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                v.layer?.add(fade, forKey: "library.metadata")
+            }
+        }
+        let oldY = currentBadge.layer?.presentation()?.position.y ?? currentBadge.layer?.position.y
+        currentBadge.layer?.removeAnimation(forKey: "library.badgeLift")
+        currentBadge.frame.origin.y = Layout.overlayPadding + (show ? Layout.infoBarHeight : 0)
+        if animate, !currentBadge.isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let layer = currentBadge.layer, let oldY {
+            let slide = CABasicAnimation(keyPath: "position.y")
+            slide.fromValue = oldY
+            slide.toValue = layer.position.y
+            slide.duration = duration
+            slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(slide, forKey: "library.badgeLift")
+        }
     }
 
     override func layoutContentFrames() {
@@ -1315,46 +1570,51 @@ final class LibraryMediaGridCell: ExploreGridItem {
         guard bounds.width > 0, bounds.height > 0 else { return }
 
         contentView.frame = bounds
-        let imageHeight = max(0, bounds.height - Layout.infoBarHeight)
-        coverImageView.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.cornerRadius = 0
-        coverImageView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        let imageHeight = bounds.height
+        layoutCoverFrame(bounds)
+        // 暗/亮占位色由 containerView 提供，不能用不透明的前景遮掉竖图底层。
+        coverClipView.layer?.backgroundColor = nil
+        coverImageView.layer?.backgroundColor = nil
 
         bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.infoBarHeight)
         titleLabel.frame = CGRect(
             x: Layout.horizontalPadding,
-            y: floor((Layout.infoBarHeight - 17) / 2),
+            y: floor((Layout.infoBarHeight - 16) / 2),
             width: max(40, bounds.width - Layout.horizontalPadding * 2),
-            height: 17
+            height: 16
         ).integral
 
-        let topEdge = Layout.infoBarHeight + imageHeight
+        let topEdge = imageHeight
+        var nextX = Layout.overlayPadding
         if !subtitleBadge.isHidden {
             let size = subtitleBadge.preferredSize
-            subtitleBadge.frame = CGRect(
-                x: Layout.overlayPadding,
-                y: topEdge - Layout.overlayPadding - size.height,
-                width: size.width,
-                height: size.height
-            ).integral
+            if size.width > 0 {
+                subtitleBadge.frame = CGRect(
+                    x: nextX,
+                    y: topEdge - Layout.overlayPadding - size.height,
+                    width: size.width,
+                    height: size.height
+                ).integral
+                nextX = subtitleBadge.frame.maxX + 8
+            }
         }
         if !trailingBadge.isHidden {
             let size = trailingBadge.preferredSize
             trailingBadge.frame = CGRect(
                 x: bounds.width - Layout.overlayPadding - size.width,
-                y: topEdge - Layout.overlayPadding - size.height,
+                y: topEdge - Layout.overlayPadding - size.height - (nextX > bounds.width - Layout.overlayPadding - size.width ? 24 : 0),
                 width: size.width,
                 height: size.height
             ).integral
         }
 
-        checkboxView.frame = CGRect(x: Layout.overlayPadding, y: topEdge - Layout.overlayPadding - 22, width: 22, height: 22)
-        selectionMask.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
+        checkboxView.frame = CGRect(x: Layout.overlayPadding, y: imageHeight - Layout.overlayPadding - 22, width: 22, height: 22)
+        selectionMask.frame = bounds
         if !currentBadge.isHidden {
             let size = currentBadge.preferredSize
             currentBadge.frame = CGRect(
                 x: Layout.overlayPadding,
-                y: Layout.infoBarHeight + Layout.overlayPadding,
+                y: (metadataVisible ? Layout.infoBarHeight : 0) + Layout.overlayPadding,
                 width: size.width,
                 height: size.height
             ).integral
@@ -1370,6 +1630,43 @@ final class LibraryMediaGridCell: ExploreGridItem {
     }
 
     // MARK: 封面
+
+    private func backdropKey(_ model: LibraryMediaCellModel) -> String {
+        "media|" + model.itemID + "|" + (coverSourceKey ?? model.localFileURL?.path ?? "")
+    }
+
+    /// 竖图封面完整显示原图 + 两侧柔和模糊底；1:1 创意工坊方图与横图保持铺满裁切。
+    private func applyPortraitCoverLayout(for model: LibraryMediaCellModel, image: NSImage? = nil) {
+        let isPortrait = (image ?? coverImageView.image).map { $0.size.height > $0.size.width * 1.05 } ?? false
+        setCoverContentsGravity(isPortrait ? .resizeAspect : .resizeAspectFill)
+        let fill = isPortrait && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        coverBackdropView.isHidden = !fill
+        coverBackdropView.image = fill ? LibraryCoverImageCache.blurredSnapshot(forKey: backdropKey(model)) : nil
+        if fill, coverBackdropView.image == nil, backdropTask == nil, let image = image ?? coverImageView.image {
+            updateBackdrop(with: image, model: model)
+        }
+    }
+
+    private func updateBackdrop(with image: NSImage, model: LibraryMediaCellModel) {
+        guard !coverBackdropView.isHidden else { return }
+        let key = backdropKey(model)
+        if let cached = LibraryCoverImageCache.blurredSnapshot(forKey: key) {
+            coverBackdropView.image = cached
+            return
+        }
+        backdropTask?.cancel()
+        let generation = coverLoadGeneration
+        backdropTask = Task { @MainActor [weak self, weak image] in
+            guard !Task.isCancelled, let image, self?.coverImageView.image === image else { return }
+            let blurred = await LibraryCoverImageCache.backdrop(for: image, key: key)
+            guard !Task.isCancelled, let self else { return }
+            self.backdropTask = nil
+            guard let blurred, let current = self.currentModel, self.backdropKey(current) == key,
+                  self.coverLoadGeneration == generation, self.coverImageView.image === image,
+                  current.isCardTransitionAllowed?() != false, !self.coverBackdropView.isHidden else { return }
+            self.coverBackdropView.image = blurred
+        }
+    }
 
     private func loadCoverImages(preferredURL: URL?, model: LibraryMediaCellModel) {
         var rawCandidates: [URL] = []
@@ -1467,6 +1764,7 @@ final class LibraryMediaGridCell: ExploreGridItem {
             targetSize: target,
             scaleFactor: 2
         )
+        let wasEmpty = coverImageView.image == nil
         coverImageView.kf.setImage(
             with: url,
             options: [
@@ -1487,6 +1785,8 @@ final class LibraryMediaGridCell: ExploreGridItem {
                           self.currentModel?.mediaItem.id == model.mediaItem.id,
                           self.coverImageView.image === value.image else { return }
                     self.recordDisplayedCardTransitionImage(value.image, itemID: model.mediaItem.id)
+                    revealNewLibraryCover(self.coverImageView, wasEmpty: wasEmpty, cacheType: value.cacheType)
+                    self.applyPortraitCoverLayout(for: model, image: value.image)
                     self.coverRetryTask?.cancel()
                     self.coverRetryTask = nil
                 case .failure:
@@ -1523,12 +1823,22 @@ final class LibraryMediaGridCell: ExploreGridItem {
     // MARK: hover GIF
 
     override func hoverStateDidChange(_ hovering: Bool) {
+        updateMetadataVisibility(animated: true)
+        LibraryScrollHoverGate.shared.cancelIdleWork(token: idleHoverToken)
         if !hovering, let id = currentModel?.mediaItem.id {
             WallpaperTransitionImageLoader.cancelPrewarm(itemID: id)
         }
         guard !LibraryScrollHoverGate.shared.isScrolling else {
             if !hovering {
                 teardownHoverGIFPlayback()
+            } else if let id = currentModel?.itemID {
+                LibraryScrollHoverGate.shared.runWhenIdle(token: idleHoverToken) { [weak self] in
+                    guard let self, self.currentModel?.itemID == id, self.isHovered,
+                          self.view.window != nil, self.currentModel?.isEditing == false,
+                          self.currentModel?.isCardTransitionAllowed?() != false,
+                          self.updateHoverStateFromCurrentMouseLocation(animated: false) else { return }
+                    self.hoverStateDidChange(true)
+                }
             }
             return
         }
@@ -1584,8 +1894,8 @@ final class LibraryMediaGridCell: ExploreGridItem {
 
     private func startHoverGIFPlaybackIfNeeded() {
         guard !LibraryScrollHoverGate.shared.isScrolling,
-              isHovered,
-              let model = currentModel else { return }
+              isHovered, view.window != nil,
+              let model = currentModel, !model.isEditing, model.isCardTransitionAllowed?() != false else { return }
         let itemID = model.itemID
 
         if isPlayingGIFOverlay, resolvedGIFItemID == itemID { return }
@@ -1640,6 +1950,7 @@ final class LibraryMediaGridCell: ExploreGridItem {
     }
 
     private func teardownHoverGIFPlayback() {
+        LibraryScrollHoverGate.shared.cancelIdleWork(token: idleHoverToken)
         hoverGIFFetchTask?.cancel()
         hoverGIFFetchTask = nil
         stopGIFOverlayPlayback()
@@ -1788,18 +2099,138 @@ final class LibraryFolderDropView: NSView {
     }
 }
 
-/// 还原 LibraryFolderCard：叠图预览 + 加密锁态 + 中央 drop 区 + 计数信息栏
+/// 文件夹未加载态的纯流光圆环（零张数提示、不暴露内部拼贴格数）：
+/// 仅用 CoreAnimation conic 渐变弧 + 旋转动画，遵循减少动态效果。
+private final class LibraryFolderLoadingRingView: NSView {
+    private let trackLayer: CAShapeLayer = {
+        let layer = CAShapeLayer()
+        layer.fillColor = nil
+        layer.lineWidth = 2.6
+        return layer
+    }()
+
+    private let rotatorLayer: CALayer = {
+        let layer = CALayer()
+        layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.shadowOffset = .zero
+        layer.shadowRadius = 7
+        layer.shadowOpacity = 0.55
+        return layer
+    }()
+
+    private let conicGradientLayer: CAGradientLayer = {
+        let layer = CAGradientLayer()
+        layer.type = .conic
+        layer.startPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.endPoint = CGPoint(x: 0.5, y: 1.0)
+        layer.locations = [0.0, 0.35, 0.80, 1.0]
+        return layer
+    }()
+
+    private let arcMaskLayer: CAShapeLayer = {
+        let layer = CAShapeLayer()
+        layer.fillColor = nil
+        layer.strokeColor = NSColor.white.cgColor
+        layer.lineWidth = 3.0
+        layer.lineCap = .round
+        layer.strokeStart = 0.08
+        layer.strokeEnd = 0.96
+        return layer
+    }()
+
+    private var isAnimating = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.addSublayer(trackLayer)
+        conicGradientLayer.mask = arcMaskLayer
+        rotatorLayer.addSublayer(conicGradientLayer)
+        layer?.addSublayer(rotatorLayer)
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let ringRect = bounds.insetBy(dx: 2, dy: 2)
+        let circlePath = CGPath(ellipseIn: ringRect, transform: nil)
+        trackLayer.frame = bounds
+        trackLayer.path = circlePath
+        rotatorLayer.bounds = bounds
+        rotatorLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        conicGradientLayer.frame = bounds
+        arcMaskLayer.frame = bounds
+        arcMaskLayer.path = circlePath
+        CATransaction.commit()
+    }
+
+    func applyTheme(isLightMode: Bool) {
+        if isLightMode {
+            trackLayer.strokeColor = NSColor.black.withAlphaComponent(0.08).cgColor
+            conicGradientLayer.colors = [
+                NSColor.clear.cgColor,
+                NSColor(hexString: "0EA5E9").withAlphaComponent(0.22).cgColor,
+                NSColor(hexString: "0284C7").withAlphaComponent(0.86).cgColor,
+                NSColor(hexString: "0369A1").cgColor
+            ]
+            rotatorLayer.shadowColor = NSColor(hexString: "0284C7").cgColor
+            rotatorLayer.shadowOpacity = 0.24
+        } else {
+            trackLayer.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            conicGradientLayer.colors = [
+                NSColor.clear.cgColor,
+                NSColor(hexString: "38BDF8").withAlphaComponent(0.28).cgColor,
+                NSColor(hexString: "67E8F9").withAlphaComponent(0.92).cgColor,
+                NSColor(hexString: "E0F2FE").cgColor
+            ]
+            rotatorLayer.shadowColor = NSColor(hexString: "67E8F9").cgColor
+            rotatorLayer.shadowOpacity = 0.55
+        }
+    }
+
+    func setAnimating(_ active: Bool) {
+        let shouldAnimate = active && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldAnimate else {
+            isAnimating = false
+            rotatorLayer.removeAnimation(forKey: "folder.loadingRing.spin")
+            return
+        }
+        if !isAnimating || rotatorLayer.animation(forKey: "folder.loadingRing.spin") == nil {
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.fromValue = 0
+            spin.toValue = -CGFloat.pi * 2
+            spin.duration = 1.25
+            spin.repeatCount = .infinity
+            spin.isRemovedOnCompletion = false
+            rotatorLayer.add(spin, forKey: "folder.loadingRing.spin")
+        }
+        isAnimating = true
+    }
+}
+
+/// 还原 LibraryFolderCard（方案 A）：全幅无折角 16:9 满铺编排拼贴 + 悬浮左下角原生 NSGlassEffectView 胶囊
+/// + 悬停错频视差缩放 + 零张数纯流光圆环加载态 + 加密锁态模糊与重锁按钮
 final class LibraryFolderGridCell: ExploreGridItem {
     static let newReuseIdentifier = NSUserInterfaceItemIdentifier("LibraryFolderGridCell")
     override class var gridReuseIdentifier: NSUserInterfaceItemIdentifier { newReuseIdentifier }
 
     private enum Layout {
-        static let infoBarHeight = LibraryGridCellMetrics.infoBarHeight
         static let cornerRadius = LibraryGridCellMetrics.cornerRadius
-        static let horizontalPadding: CGFloat = 14
+        static let bentoGap: CGFloat = 2.5
+        static let capsuleHeight: CGFloat = 28
+        static let capsuleInset: CGFloat = 10
+        static let maxTiles = 3
     }
 
     private var currentModel: LibraryFolderCellModel?
+    private let checkboxView = LibraryEditCheckboxView()
     private var menuActionTargets: [LibraryMenuActionTarget] = []
     private(set) var isDropTarget = false {
         didSet {
@@ -1807,45 +2238,63 @@ final class LibraryFolderGridCell: ExploreGridItem {
         }
     }
 
-    /// 叠图槽位（最多 4 张）
-    private let stackPreviewViews: [ExploreGridCoverImageView] = (0..<4).map { _ in
-        let view = ExploreGridCoverImageView()
+    /// 拼贴裁剪容器（masksToBounds = true），确保单格悬停视差缩放不越界侵入细暗缝。
+    private let bentoTileContainers: [NSView] = (0..<Layout.maxTiles).map { _ in
+        let view = NSView()
         view.wantsLayer = true
-        view.layer?.cornerRadius = 6
         view.layer?.masksToBounds = true
-        view.layer?.shadowColor = NSColor.black.withAlphaComponent(0.4).cgColor
-        view.layer?.shadowRadius = 5
-        view.layer?.shadowOffset = CGSize(width: 0, height: -2)
-        view.layer?.shadowOpacity = 1
-        view.layer?.contentsGravity = .resizeAspectFill
-        view.layer?.minificationFilter = .trilinear
-        // 叠图会做轻微旋转；开启图层边缘抗锯齿，避免圆角和斜边出现毛边。
-        view.layer?.allowsEdgeAntialiasing = true
+        view.layer?.backgroundColor = NSColor(hexString: "20242E").cgColor
+        view.isHidden = true
         return view
     }
 
-    /// 各叠图槽位当前已加载的 URL key：reload token 变化会高频 reconfigure 可见 cell，
+    /// 拼贴封面视图（最多 3 格：左 62% 主图 + 右 38% 上下双副图）。
+    private let bentoImageViews: [ExploreGridCoverImageView] = (0..<Layout.maxTiles).map { _ in
+        let view = ExploreGridCoverImageView()
+        view.wantsLayer = true
+        view.layer?.masksToBounds = true
+        view.layer?.contentsGravity = .resizeAspectFill
+        view.layer?.minificationFilter = .trilinear
+        view.layer?.magnificationFilter = .trilinear
+        view.layer?.allowsEdgeAntialiasing = true
+        view.isHidden = true
+        return view
+    }
+
+    /// 布局与悬停状态缓存，防止 viewDidLayout 稳态重复覆盖运行中的弹簧动画。
+    private var lastActiveBentoCount = 0
+    private var lastBentoLayoutBounds: CGRect = .zero
+    private var lastBentoHoverActive = false
+
+    /// 各拼贴槽位当前已加载的 URL key：reload token 变化会高频 reconfigure 可见 cell，
     /// 重复 kf.setImage（即使命中内存缓存也会异步重设图层）是文件夹卡闪动的主因。
-    private var previewLoadedKeys: [String?] = [nil, nil, nil, nil]
-    private var previewRetryKeys: [String?] = [nil, nil, nil, nil]
-    private var previewRetryCounts = [0, 0, 0, 0]
-    private var previewRetryTasks: [Task<Void, Never>?] = [nil, nil, nil, nil]
+    private var previewLoadedKeys: [String?] = [nil, nil, nil]
+    private var previewRetryKeys: [String?] = [nil, nil, nil]
+    private var previewRetryCounts = [0, 0, 0]
+    private var previewRetryTasks: [Task<Void, Never>?] = [nil, nil, nil]
     private var previewTargetSize: CGSize = .zero
-    /// 叠图齐显代数：同一批 3-4 张一起淡入，避免逐张蹦出来。
+    /// 拼贴齐显代数：同一批冷加载全部回齐后一起淡出 loading，避免逐格蹦出。
     /// reconfigure / 复用 / retry 会递增，旧批次的 completion 直接丢弃。
     private var stackRevealGeneration = 0
-    /// 本批次还在等 Kingfisher 回调的槽位。layout 期间跳过这些槽位的 alpha 赋值，保持 0 直到齐显。
+    /// 本批次还在等 Kingfisher 回调的冷加载槽位。
     private var stackLoadingIndices: Set<Int> = []
+    /// 当前是否处于无张数纯流光圆环加载态。
+    private var isLoadingCovers = false
 
     /// 当前是否处于「锁定且未解锁」的模糊展示态
     private var isPreviewBlurred = false {
         didSet {
             guard isPreviewBlurred != oldValue else { return }
             applyPreviewBlurFilters()
+            updateCapsuleIcon()
+            if isLoadingCovers {
+                loadingRingView.isHidden = isPreviewBlurred
+                loadingRingView.setAnimating(!isPreviewBlurred)
+            }
         }
     }
 
-    /// 加锁未解锁时的叠图滤镜：高斯模糊 18 + 降饱和/压暗
+    /// 加锁未解锁时的拼贴滤镜：高斯模糊 18 + 降饱和/压暗
     /// （对齐旧 SwiftUI `.blur(radius: 18).saturation(0.82).brightness(-0.04)`）。
     /// 每次创建独立 CIFilter，避免多个复用 cell 共享可变滤镜对象。
     private static func makeLockedPreviewFilters() -> [CIFilter]? {
@@ -1857,77 +2306,91 @@ final class LibraryFolderGridCell: ExploreGridItem {
         return [blur, color]
     }
 
-    /// 空文件夹占位图标
+    /// 空文件夹或全部加载失败时的克制细线图标
     private let placeholderIconView: NSImageView = {
         let view = NSImageView()
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.contentTintColor = NSColor.white.withAlphaComponent(0.1)
+        view.imageScaling = .scaleProportionallyDown
+        view.contentTintColor = NSColor.white.withAlphaComponent(0.30)
+        view.isHidden = true
         return view
     }()
-    /// 对齐旧 SwiftUI 图片区的 `.clipped()`：叠图、模糊和缩放都限制在
-    /// 封面区内，不能漏到信息栏或卡片边缘。
+
+    /// 全幅圆角裁切画布：底色同时充当 2.5pt 拼贴细暗缝。
     private let previewCanvasView: NSView = {
         let view = NSView()
         view.wantsLayer = true
+        view.layer?.cornerRadius = Layout.cornerRadius
+        view.layer?.cornerCurve = .continuous
         view.layer?.masksToBounds = true
+        view.layer?.backgroundColor = NSColor(hexString: "111319").cgColor
         view.layerUsesCoreImageFilters = true
         return view
     }()
 
-    /// 加密锁态覆盖（对齐旧 LockedFolderOverlay 结构）：
-    /// hudWindow 毛玻璃全幅 + 斜向渐变(screen) + 黑色压暗 + 居中超细材质圆形锁徽章
-    private let lockEffectView: NSVisualEffectView = {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .withinWindow
-        view.state = .active
+    /// 无张数纯流光圆环加载遮罩（覆盖整卡，彻底隐藏内部拼贴格数与轮廓）
+    private let loadingOverlayView: NSView = {
+        let view = NSView()
         view.wantsLayer = true
+        view.layer?.cornerRadius = Layout.cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+        view.layer?.backgroundColor = NSColor(hexString: "1A1E28").withAlphaComponent(0.94).cgColor
+        view.isHidden = true
         return view
     }()
+    private let loadingRingView = LibraryFolderLoadingRingView()
+
+    /// 加密锁态轻遮罩（保留底层 `previewCanvasView` 模糊滤镜透色）
     private let lockOverlayView: NSView = {
         let view = NSView()
         view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
-        return view
-    }()
-    private let lockGradientLayer: CAGradientLayer = {
-        let layer = CAGradientLayer()
-        layer.colors = [
-            NSColor.white.withAlphaComponent(0.18).cgColor,
-            NSColor.white.withAlphaComponent(0.06).cgColor,
-            NSColor.black.withAlphaComponent(0.18).cgColor
-        ]
-        layer.startPoint = CGPoint(x: 0, y: 1)
-        layer.endPoint = CGPoint(x: 1, y: 0)
-        return layer
-    }()
-    private let lockBadgeView: NSVisualEffectView = {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .withinWindow
-        view.state = .active
-        view.wantsLayer = true
+        view.layer?.cornerRadius = Layout.cornerRadius
+        view.layer?.cornerCurve = .continuous
         view.layer?.masksToBounds = true
-        view.layer?.allowsEdgeAntialiasing = true
+        view.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.16).cgColor
+        view.isHidden = true
         return view
     }()
+
+    private let lockBadgeContentView: NSView = {
+        let view = NSView()
+        view.wantsLayer = true
+        return view
+    }()
+    private lazy var lockBadgeSurfaceView: NSView = Self.makeNativeGlassSurface(
+        cornerRadius: 22,
+        contentView: lockBadgeContentView,
+        fallbackMaterial: .hudWindow
+    )
     private let lockBadgeShadowView: NSView = {
         let view = NSView()
         view.wantsLayer = true
+        view.layer?.masksToBounds = false
         view.layer?.shadowColor = NSColor.black.cgColor
-        view.layer?.shadowOpacity = 0.35
-        view.layer?.shadowRadius = 14
-        view.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        view.layer?.shadowOpacity = 0.30
+        view.layer?.shadowRadius = 10
+        view.layer?.shadowOffset = CGSize(width: 0, height: -3)
+        view.isHidden = true
         return view
     }()
     private let lockIconView: NSImageView = {
         let view = NSImageView()
-        view.imageScaling = .scaleProportionallyUpOrDown
-        view.contentTintColor = NSColor.white.withAlphaComponent(0.82)
+        view.imageScaling = .scaleProportionallyDown
+        view.contentTintColor = NSColor.white.withAlphaComponent(0.92)
         return view
     }()
 
-    /// 解锁后的「重新锁定」小按钮
+    /// 解锁后的「重新锁定」原生液态玻璃圆形按钮
+    private let relockContentView: NSView = {
+        let view = NSView()
+        view.wantsLayer = true
+        return view
+    }()
+    private lazy var relockSurfaceView: NSView = Self.makeNativeGlassSurface(
+        cornerRadius: 14,
+        contentView: relockContentView,
+        fallbackMaterial: .hudWindow
+    )
     private let relockButton: NSButton = {
         let button = NSButton(image: NSImage(
             systemSymbolName: "lock.fill",
@@ -1936,13 +2399,9 @@ final class LibraryFolderGridCell: ExploreGridItem {
         button.bezelStyle = .inline
         button.isBordered = false
         button.wantsLayer = true
-        button.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.5).cgColor
-        button.layer?.cornerRadius = 14
-        button.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
-        button.layer?.borderWidth = 1
-        // 旧 SwiftUI 按钮为 11pt 图标 + 8pt 内边距，禁止 AppKit 将符号放大填满按钮。
+        button.layer?.backgroundColor = NSColor.clear.cgColor
         button.imageScaling = .scaleProportionallyDown
-        button.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+        button.contentTintColor = NSColor.white.withAlphaComponent(0.90)
         button.image = button.image?.withSymbolConfiguration(
             .init(pointSize: 11, weight: .semibold)
         )
@@ -1952,63 +2411,178 @@ final class LibraryFolderGridCell: ExploreGridItem {
 
     private let dropView = LibraryFolderDropView()
 
-    private let bottomBar: NSView = {
+    /// 悬浮左下角纯圆角原生 Apple Liquid Glass 胶囊（macOS 26+ `NSGlassEffectView`，零异形遮罩）
+    private let titleCapsuleShadowView: NSView = {
         let view = NSView()
         view.wantsLayer = true
-        view.layer?.backgroundColor = NSColor.clear.cgColor
+        view.layer?.masksToBounds = false
+        view.layer?.shadowColor = NSColor.black.cgColor
+        view.layer?.shadowOpacity = 0.24
+        view.layer?.shadowRadius = 8
+        view.layer?.shadowOffset = CGSize(width: 0, height: -2)
         return view
     }()
-
+    private let titleCapsuleContentView: NSView = {
+        let view = NSView()
+        view.wantsLayer = true
+        return view
+    }()
+    private lazy var titleCapsuleSurfaceView: NSView = Self.makeNativeGlassSurface(
+        cornerRadius: Layout.capsuleHeight / 2,
+        contentView: titleCapsuleContentView,
+        fallbackMaterial: .hudWindow
+    )
+    private let capsuleIconView: NSImageView = {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyDown
+        view.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+        return view
+    }()
     private let nameLabel: NSTextField = {
         let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = NSColor.white.withAlphaComponent(0.9)
+        label.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        label.textColor = NSColor.white.withAlphaComponent(0.95)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         return label
     }()
+    private let countLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "")
+        label.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        label.textColor = NSColor.white.withAlphaComponent(0.72)
+        label.lineBreakMode = .byClipping
+        label.maximumNumberOfLines = 1
+        return label
+    }()
 
-    private let countStat = LibraryStatLabelView()
+    /// 统一挂载苹果原生 Liquid Glass（macOS 26+ `NSGlassEffectView`），仅在旧系统回退 `NSVisualEffectView`。
+    private static func makeNativeGlassSurface(
+        cornerRadius: CGFloat,
+        contentView: NSView,
+        fallbackMaterial: NSVisualEffectView.Material
+    ) -> NSView {
+        let darkAppearance = NSAppearance(named: .darkAqua)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: .zero)
+            glass.style = .regular
+            glass.tintColor = nil
+            glass.cornerRadius = cornerRadius
+            glass.appearance = darkAppearance
+            glass.wantsLayer = true
+            glass.contentView = contentView
+            return glass
+        } else {
+            let effect = NSVisualEffectView(frame: .zero)
+            effect.material = fallbackMaterial
+            effect.blendingMode = .withinWindow
+            effect.state = .active
+            effect.appearance = darkAppearance
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = cornerRadius
+            effect.layer?.cornerCurve = .continuous
+            effect.layer?.masksToBounds = true
+            effect.addSubview(contentView)
+            return effect
+        }
+    }
 
-    override var hoverScaleFactor: CGFloat { 1.01 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
     override var shouldAnimateBorderOnHover: Bool { true }
 
+    private func updateCapsuleIcon() {
+        let symbolName = isPreviewBlurred ? "lock.fill" : "folder.fill"
+        capsuleIconView.image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+    }
+
+    override func applyTheme(isLightMode: Bool) {
+        let seamColor = (isLightMode ? NSColor(hexString: "F2F4F8") : NSColor(hexString: "111319")).cgColor
+        let tileFallbackColor = (isLightMode ? NSColor(hexString: "E5E9F0") : NSColor(hexString: "20242E")).cgColor
+        containerView.layer?.backgroundColor = NSColor.clear.cgColor
+        coverImageView.layer?.backgroundColor = nil
+        previewCanvasView.layer?.backgroundColor = seamColor
+        for tile in bentoTileContainers {
+            tile.layer?.backgroundColor = tileFallbackColor
+        }
+        loadingOverlayView.layer?.backgroundColor = (isLightMode
+            ? NSColor(hexString: "EFF2F7").withAlphaComponent(0.96)
+            : NSColor(hexString: "1A1E28").withAlphaComponent(0.94)).cgColor
+        loadingRingView.applyTheme(isLightMode: isLightMode)
+
+        // 封面上的玻璃锁徽章与锁定遮罩始终维持暗色通透玻璃配白图标
+        lockOverlayView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.16).cgColor
+        lockIconView.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+        relockButton.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+
+        // 左下角悬浮玻璃胶囊：玻璃本身不变，文字按背后内容深浅自适应（有封面图用白字，浅色空文件夹用深字）
+        let usesLightEmptyBackdrop = isLightMode && (currentModel?.previewURLs.isEmpty ?? true)
+        capsuleIconView.contentTintColor = usesLightEmptyBackdrop
+            ? NSColor(hexString: "1D2028").withAlphaComponent(0.84)
+            : NSColor.white.withAlphaComponent(0.92)
+        nameLabel.textColor = usesLightEmptyBackdrop
+            ? NSColor(hexString: "16171A").withAlphaComponent(0.95)
+            : NSColor.white.withAlphaComponent(0.95)
+        countLabel.textColor = usesLightEmptyBackdrop
+            ? NSColor(hexString: "4B4F58").withAlphaComponent(0.82)
+            : NSColor.white.withAlphaComponent(0.74)
+        placeholderIconView.contentTintColor = isLightMode
+            ? NSColor.black.withAlphaComponent(0.28)
+            : NSColor.white.withAlphaComponent(0.30)
+        titleCapsuleShadowView.layer?.shadowOpacity = isLightMode ? 0.16 : 0.24
+        refreshDropVisual()
+    }
+
     override func setupContentLayout() {
-        containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.withAlphaComponent(0.6).cgColor
+        containerView.layer?.backgroundColor = NSColor.clear.cgColor
         contentView.layer?.backgroundColor = NSColor.clear.cgColor
         setCardCornerRadius(Layout.cornerRadius)
         setNormalBorder(width: 1, color: NSColor.white.withAlphaComponent(0.08))
 
         contentView.addSubview(previewCanvasView)
-        for (index, preview) in stackPreviewViews.enumerated() {
-            // 数组前面的在顶层（zPosition 递减）
-            preview.layer?.zPosition = CGFloat(4 - index)
-            previewCanvasView.addSubview(preview)
+        for index in 0..<Layout.maxTiles {
+            let tile = bentoTileContainers[index]
+            tile.addSubview(bentoImageViews[index])
+            previewCanvasView.addSubview(tile)
         }
-        previewCanvasView.addSubview(placeholderIconView)
-        contentView.addSubview(lockEffectView)
-        contentView.addSubview(lockOverlayView)
-        lockOverlayView.layer?.addSublayer(lockGradientLayer)
-        contentView.addSubview(lockBadgeShadowView)
-        lockBadgeShadowView.addSubview(lockBadgeView)
-        lockBadgeView.addSubview(lockIconView)
-        contentView.addSubview(relockButton)
-        contentView.addSubview(dropView)
+        contentView.addSubview(placeholderIconView)
 
-        contentView.addSubview(bottomBar)
-        bottomBar.addSubview(nameLabel)
-        bottomBar.addSubview(countStat)
+        loadingOverlayView.addSubview(loadingRingView)
+        contentView.addSubview(loadingOverlayView)
+        contentView.addSubview(lockOverlayView)
+
+        titleCapsuleContentView.addSubview(capsuleIconView)
+        titleCapsuleContentView.addSubview(nameLabel)
+        titleCapsuleContentView.addSubview(countLabel)
+        titleCapsuleShadowView.addSubview(titleCapsuleSurfaceView)
+        contentView.addSubview(titleCapsuleShadowView)
+
+        lockBadgeContentView.addSubview(lockIconView)
+        lockBadgeShadowView.addSubview(lockBadgeSurfaceView)
+        contentView.addSubview(lockBadgeShadowView)
+
+        relockContentView.addSubview(relockButton)
+        contentView.addSubview(relockSurfaceView)
+        contentView.addSubview(checkboxView)
+        contentView.addSubview(dropView)
 
         relockButton.target = self
         relockButton.action = #selector(relockTapped)
 
+        updateCapsuleIcon()
         lockIconView.image = NSImage(
             systemSymbolName: "lock.fill",
             accessibilityDescription: nil
-        )?.withSymbolConfiguration(.init(pointSize: 28, weight: .bold))
+        )?.withSymbolConfiguration(.init(pointSize: 19, weight: .semibold))
+        placeholderIconView.image = NSImage(
+            systemSymbolName: "folder",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(.init(pointSize: 22, weight: .regular))
     }
 
-    /// 按当前锁态挂/摘叠图模糊滤镜
+    /// 按当前锁态挂/摘拼贴模糊滤镜
     private func applyPreviewBlurFilters() {
         previewCanvasView.layer?.filters = isPreviewBlurred
             ? Self.makeLockedPreviewFilters()
@@ -2020,13 +2594,31 @@ final class LibraryFolderGridCell: ExploreGridItem {
         currentModel = nil
         menuActionTargets.removeAll()
         nameLabel.stringValue = ""
+        countLabel.stringValue = ""
+        countLabel.isHidden = false
         isDropTarget = false
-        for preview in stackPreviewViews {
-            preview.kf.cancelDownloadTask()
-            preview.image = nil
-            preview.isHidden = true
-            preview.layer?.transform = CATransform3DIdentity
+        isLoadingCovers = false
+        loadingRingView.setAnimating(false)
+        loadingRingView.isHidden = false
+        loadingOverlayView.layer?.removeAllAnimations()
+        loadingOverlayView.alphaValue = 1
+        loadingOverlayView.isHidden = true
+        previewCanvasView.alphaValue = 1
+
+        for index in 0..<Layout.maxTiles {
+            let tile = bentoTileContainers[index]
+            tile.isHidden = true
+            let imageView = bentoImageViews[index]
+            imageView.layer?.removeAnimation(forKey: "folder.bentoHover")
+            imageView.layer?.transform = CATransform3DIdentity
+            imageView.kf.cancelDownloadTask()
+            imageView.image = nil
+            imageView.alphaValue = 1
+            imageView.isHidden = true
         }
+        lastActiveBentoCount = 0
+        lastBentoLayoutBounds = .zero
+        lastBentoHoverActive = false
         for index in previewLoadedKeys.indices {
             previewLoadedKeys[index] = nil
             previewRetryKeys[index] = nil
@@ -2040,11 +2632,10 @@ final class LibraryFolderGridCell: ExploreGridItem {
         previewTargetSize = .zero
         placeholderIconView.isHidden = true
         lockOverlayView.isHidden = true
-        lockEffectView.isHidden = true
         lockBadgeShadowView.isHidden = true
-        lockBadgeView.isHidden = true
-        relockButton.isHidden = true
+        relockSurfaceView.isHidden = true
         isPreviewBlurred = false
+        updateCapsuleIcon()
         dropView.onDrop = nil
         dropView.onTargetChanged = nil
     }
@@ -2054,19 +2645,19 @@ final class LibraryFolderGridCell: ExploreGridItem {
         currentModel = model
 
         nameLabel.stringValue = model.folder.name
-        countStat.configure(
-            icon: "photo.on.rectangle.angled",
-            value: "\(model.itemCount)",
-            tint: NSColor.white.withAlphaComponent(0.5)
-        )
+        countLabel.stringValue = "\(model.itemCount)"
+        view.setAccessibilityLabel("\(model.folder.name), \(model.itemCount)")
+        checkboxView.isHidden = !model.isEditing
+        checkboxView.configure(isSelected: model.isSelected,
+                               accent: model.folder.collection == .favorites ? LibraryGridAccent.pink : LibraryGridAccent.cyan)
 
         let isLockedAndHidden = model.folder.isLocked && !model.isUnlocked
         lockOverlayView.isHidden = !isLockedAndHidden
-        lockEffectView.isHidden = !isLockedAndHidden
         lockBadgeShadowView.isHidden = !isLockedAndHidden
-        lockBadgeView.isHidden = !isLockedAndHidden
-        relockButton.isHidden = !(model.folder.isLocked && model.isUnlocked)
+        relockSurfaceView.isHidden = !(model.folder.isLocked && model.isUnlocked)
         isPreviewBlurred = isLockedAndHidden
+        updateCapsuleIcon()
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         dropView.onDrop = { [weak self] ids in
             self?.currentModel?.onDrop(ids)
@@ -2076,7 +2667,7 @@ final class LibraryFolderGridCell: ExploreGridItem {
         }
 
         if containerView.bounds.width > 0, containerView.bounds.height > 0 {
-            layoutContentFrames()
+            layoutContentFrames(reconfigurePreviewsIfTargetChanged: false)
             configureStackPreviews(urls: model.previewURLs)
         } else {
             view.needsLayout = true
@@ -2085,64 +2676,359 @@ final class LibraryFolderGridCell: ExploreGridItem {
         }
     }
 
-    /// 叠图布局：与 FolderStackView 相同的偏移/旋转（SwiftUI y 向下，AppKit y 向上，dy 取反；旋转角取反）
-    private static let stackConfigs: [(dx: CGFloat, dy: CGFloat, rotationDegrees: CGFloat, opacity: Float)] = [
-        (16, 10, 0, 1.0),
-        (-18, -14, -4, 0.90),
-        (20, -12, 5, 0.75),
-        (-14, 16, -3, 0.58)
-    ]
+    // MARK: - 方案 A：满铺编排拼贴几何与悬停错频视差
+
+    struct BentoHoverMotion {
+        let scale: CGFloat
+        let dxFraction: CGFloat
+        let dyFraction: CGFloat
+        let stiffness: CGFloat
+        let damping: CGFloat
+    }
+
+    static func bentoFrames(forCount count: Int, in size: CGSize, gap: CGFloat = Layout.bentoGap) -> [CGRect] {
+        guard size.width > 0, size.height > 0 else { return [] }
+        let clamped = min(max(count, 1), Layout.maxTiles)
+        switch clamped {
+        case 1:
+            return [CGRect(origin: .zero, size: size)]
+        case 2:
+            let leftW = floor((size.width - gap) * 0.58)
+            let rightX = leftW + gap
+            let rightW = max(0, size.width - rightX)
+            return [
+                CGRect(x: 0, y: 0, width: leftW, height: size.height),
+                CGRect(x: rightX, y: 0, width: rightW, height: size.height)
+            ]
+        default:
+            let leftW = floor((size.width - gap) * 0.62)
+            let rightX = leftW + gap
+            let rightW = max(0, size.width - rightX)
+            let topH = floor((size.height - gap) * 0.50)
+            let bottomH = max(0, size.height - gap - topH)
+            return [
+                CGRect(x: 0, y: 0, width: leftW, height: size.height),
+                CGRect(x: rightX, y: bottomH + gap, width: rightW, height: topH),
+                CGRect(x: rightX, y: 0, width: rightW, height: bottomH)
+            ]
+        }
+    }
+
+    static func bentoHoverMotion(forIndex index: Int) -> BentoHoverMotion {
+        switch index {
+        case 0:
+            return BentoHoverMotion(scale: 1.055, dxFraction: -0.28, dyFraction: 0.18, stiffness: 240, damping: 24)
+        case 1:
+            return BentoHoverMotion(scale: 1.075, dxFraction: 0.30, dyFraction: 0.25, stiffness: 265, damping: 23)
+        default:
+            return BentoHoverMotion(scale: 1.075, dxFraction: 0.30, dyFraction: -0.25, stiffness: 290, damping: 22)
+        }
+    }
+
+    static func centeredScaleTransform(
+        width: CGFloat,
+        height: CGFloat,
+        tx: CGFloat,
+        ty: CGFloat,
+        scale: CGFloat
+    ) -> CATransform3D {
+        var transform = CATransform3DIdentity
+        transform = CATransform3DTranslate(transform, width / 2 + tx, height / 2 + ty, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        transform = CATransform3DTranslate(transform, -width / 2, -height / 2, 0)
+        return transform
+    }
+
+    static func bentoTileTransform(
+        tileSize: CGSize,
+        index: Int,
+        hoverActive: Bool,
+        isPreviewBlurred: Bool
+    ) -> CATransform3D {
+        let blurScale: CGFloat = isPreviewBlurred ? 1.05 : 1.0
+        guard hoverActive else {
+            guard blurScale != 1.0 else { return CATransform3DIdentity }
+            return centeredScaleTransform(width: tileSize.width, height: tileSize.height, tx: 0, ty: 0, scale: blurScale)
+        }
+        let motion = bentoHoverMotion(forIndex: index)
+        let scale = motion.scale * blurScale
+        let maxShiftX = tileSize.width * (scale - 1) * 0.5
+        let maxShiftY = tileSize.height * (scale - 1) * 0.5
+        return centeredScaleTransform(
+            width: tileSize.width,
+            height: tileSize.height,
+            tx: maxShiftX * motion.dxFraction,
+            ty: maxShiftY * motion.dyFraction,
+            scale: scale
+        )
+    }
+
+    static let previewBucketSides: [CGFloat] = [480, 640, 768]
+
+    private static func quantizedPreviewSide(for rawSide: CGFloat) -> CGFloat {
+        previewBucketSides.first { $0 >= rawSide } ?? 768
+    }
+
+    private var hasAnyLoadedTile: Bool {
+        bentoImageViews.enumerated().contains { index, imageView in
+            !bentoTileContainers[index].isHidden && imageView.image != nil
+        }
+    }
+
+    private var isBentoHoverActive: Bool {
+        isHovered
+            && !isPreviewBlurred
+            && !isLoadingCovers
+            && currentModel?.isEditing != true
+            && hasAnyLoadedTile
+    }
+
+    private func layoutBentoTiles(in canvasBounds: CGRect, activeCount: Int, force: Bool = false) {
+        guard canvasBounds.width > 0, canvasBounds.height > 0, activeCount > 0 else {
+            lastActiveBentoCount = activeCount
+            lastBentoLayoutBounds = activeCount > 0 ? .zero : canvasBounds
+            return
+        }
+        let count = min(activeCount, Layout.maxTiles)
+        let hoverActive = isBentoHoverActive
+        if !force,
+           lastActiveBentoCount == count,
+           lastBentoLayoutBounds == canvasBounds,
+           lastBentoHoverActive == hoverActive {
+            return
+        }
+
+        let frames = Self.bentoFrames(forCount: count, in: canvasBounds.size, gap: Layout.bentoGap)
+        for index in 0..<Layout.maxTiles {
+            let tile = bentoTileContainers[index]
+            let imageView = bentoImageViews[index]
+            guard index < frames.count else {
+                tile.isHidden = true
+                imageView.isHidden = true
+                imageView.layer?.removeAnimation(forKey: "folder.bentoHover")
+                imageView.layer?.transform = CATransform3DIdentity
+                continue
+            }
+            let frame = frames[index]
+            tile.isHidden = false
+            tile.frame = frame
+            imageView.isHidden = false
+            imageView.layer?.removeAnimation(forKey: "folder.bentoHover")
+            imageView.layer?.transform = CATransform3DIdentity
+            imageView.frame = tile.bounds
+            imageView.layer?.transform = Self.bentoTileTransform(
+                tileSize: tile.bounds.size,
+                index: index,
+                hoverActive: hoverActive,
+                isPreviewBlurred: isPreviewBlurred
+            )
+        }
+        lastActiveBentoCount = count
+        lastBentoLayoutBounds = canvasBounds
+        lastBentoHoverActive = hoverActive
+    }
+
+    override func hoverStateDidChange(_ hovering: Bool) {
+        refreshDropVisual()
+        applyBentoHoverParallax(animated: view.window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    private func applyBentoHoverParallax(animated: Bool) {
+        let activeCount = min(currentModel?.previewURLs.count ?? 0, Layout.maxTiles)
+        let canvasBounds = previewCanvasView.bounds
+        let hoverActive = isBentoHoverActive
+        guard activeCount > 0, canvasBounds.width > 0, canvasBounds.height > 0 else {
+            lastBentoHoverActive = false
+            return
+        }
+        lastBentoHoverActive = hoverActive
+        for index in 0..<activeCount {
+            let tile = bentoTileContainers[index]
+            let imageView = bentoImageViews[index]
+            guard !tile.isHidden, let layer = imageView.layer else { continue }
+            let target = Self.bentoTileTransform(
+                tileSize: tile.bounds.size,
+                index: index,
+                hoverActive: hoverActive,
+                isPreviewBlurred: isPreviewBlurred
+            )
+            if animated {
+                let current = layer.presentation()?.transform ?? layer.transform
+                layer.removeAnimation(forKey: "folder.bentoHover")
+                layer.transform = target
+                let motion = Self.bentoHoverMotion(forIndex: index)
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.fromValue = current
+                spring.toValue = target
+                spring.mass = 1.0
+                spring.stiffness = hoverActive ? motion.stiffness : 300
+                spring.damping = hoverActive ? motion.damping : 26
+                spring.duration = spring.settlingDuration
+                layer.add(spring, forKey: "folder.bentoHover")
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.removeAnimation(forKey: "folder.bentoHover")
+                layer.transform = target
+                CATransaction.commit()
+            }
+        }
+    }
+
+    private func setLoadingOverlayVisible(_ visible: Bool, animated: Bool = false, generation: Int? = nil) {
+        let bounds = containerView.bounds
+        if visible {
+            isLoadingCovers = true
+            loadingOverlayView.layer?.removeAllAnimations()
+            loadingOverlayView.alphaValue = 1
+            loadingOverlayView.isHidden = false
+            loadingRingView.isHidden = isPreviewBlurred
+            loadingRingView.setAnimating(!isPreviewBlurred)
+            previewCanvasView.alphaValue = 0
+            placeholderIconView.isHidden = true
+            countLabel.isHidden = true
+            if bounds.width > 0, bounds.height > 0 {
+                layoutTitleCapsule(in: bounds)
+            }
+            return
+        }
+
+        isLoadingCovers = false
+        countLabel.isHidden = false
+        if bounds.width > 0, bounds.height > 0 {
+            layoutTitleCapsule(in: bounds)
+        }
+        guard animated, view.window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              !loadingOverlayView.isHidden else {
+            loadingOverlayView.layer?.removeAllAnimations()
+            loadingRingView.setAnimating(false)
+            loadingOverlayView.isHidden = true
+            loadingOverlayView.alphaValue = 1
+            return
+        }
+        let targetGeneration = generation ?? stackRevealGeneration
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.allowsImplicitAnimation = true
+            loadingOverlayView.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.stackRevealGeneration == targetGeneration, !self.isLoadingCovers else { return }
+                self.loadingRingView.setAnimating(false)
+                self.loadingOverlayView.isHidden = true
+                self.loadingOverlayView.alphaValue = 1
+            }
+        })
+    }
 
     private func configureStackPreviews(urls: [URL]) {
-        let activeURLs = Array(urls.prefix(4))
-        let targetSize = previewTargetSize.width > 0
-            ? previewTargetSize
-            : CGSize(width: 320, height: 240)
-        placeholderIconView.image = NSImage(
-            systemSymbolName: "folder.fill",
-            accessibilityDescription: nil
-        )
-        placeholderIconView.isHidden = !activeURLs.isEmpty
+        let activeURLs = Array(urls.prefix(Layout.maxTiles))
+        let countChanged = activeURLs.count != lastActiveBentoCount
         stackRevealGeneration &+= 1
         let generation = stackRevealGeneration
 
-        // 先算出本批真正要走网络/磁盘的槽位：已在显示的只同步透明度，不参与齐显等待。
+        guard !activeURLs.isEmpty else {
+            stackLoadingIndices.removeAll()
+            for index in 0..<Layout.maxTiles {
+                previewRetryTasks[index]?.cancel()
+                previewRetryTasks[index] = nil
+                previewRetryKeys[index] = nil
+                previewRetryCounts[index] = 0
+                previewLoadedKeys[index] = nil
+                let imageView = bentoImageViews[index]
+                imageView.kf.cancelDownloadTask()
+                imageView.image = nil
+                imageView.alphaValue = 1
+                imageView.isHidden = true
+                bentoTileContainers[index].isHidden = true
+            }
+            lastActiveBentoCount = 0
+            if (currentModel?.itemCount ?? 0) > 0 {
+                // 有内容但高清/预览 URL 尚在预热：显示无张数纯流光圆环加载动画
+                setLoadingOverlayVisible(true)
+            } else {
+                setLoadingOverlayVisible(false)
+                previewCanvasView.alphaValue = 1
+                placeholderIconView.isHidden = false
+            }
+            return
+        }
+
+        let backingScale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let fallbackSide = min(768, max(480, ceil(240 * backingScale)))
+        let targetSize = previewTargetSize.width > 0
+            ? previewTargetSize
+            : CGSize(width: fallbackSide, height: fallbackSide)
+
+        // 先筛选本批需要加载的槽位；命中内存快照时立即显示，不进入 loading。
         var pending: [Int] = []
-        for (index, preview) in stackPreviewViews.enumerated() {
+        var coldPending: [Int] = []
+        var anyLoaded = false
+        for index in 0..<Layout.maxTiles {
+            let tile = bentoTileContainers[index]
+            let imageView = bentoImageViews[index]
             guard index < activeURLs.count else {
                 previewRetryTasks[index]?.cancel()
                 previewRetryTasks[index] = nil
                 previewRetryKeys[index] = nil
                 previewRetryCounts[index] = 0
-                preview.isHidden = true
-                preview.image = nil
                 previewLoadedKeys[index] = nil
                 stackLoadingIndices.remove(index)
+                tile.isHidden = true
+                imageView.kf.cancelDownloadTask()
+                imageView.image = nil
+                imageView.alphaValue = 1
+                imageView.isHidden = true
                 continue
             }
-            preview.isHidden = false
-            // 同 URL 已在显示：只同步可见性/透明度，跳过 setImage（防 reconfigure 闪动）
+            tile.isHidden = false
+            imageView.isHidden = false
+
             let key = "\(activeURLs[index].absoluteString)|\(Int(targetSize.width))x\(Int(targetSize.height))"
             guard previewLoadedKeys[index] != key else {
                 stackLoadingIndices.remove(index)
-                preview.alphaValue = CGFloat(Self.stackConfigs[index].opacity)
+                if imageView.image != nil {
+                    imageView.alphaValue = 1
+                    anyLoaded = true
+                }
                 continue
             }
+            let snapshotKey = "folder|\(activeURLs[index].absoluteString)"
+            if imageView.image == nil, let snapshot = LibraryCoverImageCache.snapshot(forKey: snapshotKey) {
+                imageView.image = snapshot
+            }
             pending.append(index)
+            if imageView.image == nil {
+                coldPending.append(index)
+                imageView.alphaValue = 0
+            } else {
+                imageView.alphaValue = 1
+                anyLoaded = true
+            }
         }
-        stackLoadingIndices = Set(pending)
+        if countChanged, previewCanvasView.bounds.width > 0, previewCanvasView.bounds.height > 0 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layoutBentoTiles(in: previewCanvasView.bounds, activeCount: activeURLs.count, force: true)
+            CATransaction.commit()
+        }
+        stackLoadingIndices = Set(coldPending)
+
+        if anyLoaded || coldPending.isEmpty {
+            previewCanvasView.alphaValue = 1
+            placeholderIconView.isHidden = true
+            setLoadingOverlayVisible(false)
+        } else {
+            // 全部槽位都是冷加载：隐藏拼贴细缝与张数，只展示纯流光圆环。
+            setLoadingOverlayVisible(true)
+        }
+
         guard !pending.isEmpty else { return }
 
-        // 首刷（整叠都要加载）时先露文件夹占位，叠图凑齐再一起淡入，避免空黑卡。
-        if pending.count == activeURLs.count {
-            placeholderIconView.isHidden = false
-        }
+        let processor = GIFAwareMiddleFrameImageProcessor(targetSize: targetSize, scaleFactor: 1)
         for index in pending {
-            stackPreviewViews[index].alphaValue = 0
-        }
-
-        for index in pending {
-            let preview = stackPreviewViews[index]
+            let imageView = bentoImageViews[index]
             let snapshotKey = "folder|\(activeURLs[index].absoluteString)"
             let key = "\(activeURLs[index].absoluteString)|\(Int(targetSize.width))x\(Int(targetSize.height))"
             if previewRetryKeys[index] != key {
@@ -2152,12 +3038,10 @@ final class LibraryFolderGridCell: ExploreGridItem {
                 previewRetryKeys[index] = key
             }
             previewLoadedKeys[index] = key
-            // URL 切换时先回填对应快照，不能让复用槽位暂时显示上一张图。
-            preview.image = LibraryCoverImageCache.snapshot(forKey: snapshotKey)
-            preview.kf.setImage(
+            imageView.kf.setImage(
                 with: activeURLs[index],
                 options: [
-                    .processor(DownsamplingImageProcessor(size: targetSize)),
+                    .processor(processor),
                     .targetCache(LibraryCoverImageCache.imageCache),
                     .backgroundDecode,
                     .keepCurrentImageWhileLoading,
@@ -2177,7 +3061,7 @@ final class LibraryFolderGridCell: ExploreGridItem {
         }
     }
 
-    /// 单槽加载结算：本批次全部回齐（成功或失败都算）才一起淡入，避免叠图逐张蹦。
+    /// 单格加载结算：冷加载批次全部回齐后统一揭示满铺拼贴并淡出纯圆环加载态。
     private func stackPreviewDidSettle(index: Int, generation: Int) {
         guard generation == stackRevealGeneration else { return }
         if !Thread.isMainThread {
@@ -2186,20 +3070,24 @@ final class LibraryFolderGridCell: ExploreGridItem {
             }
             return
         }
-        stackLoadingIndices.remove(index)
+        guard stackLoadingIndices.remove(index) != nil else { return }
         guard stackLoadingIndices.isEmpty else { return }
-        if let urls = currentModel?.previewURLs, !urls.isEmpty {
-            placeholderIconView.isHidden = true
+        let activeCount = min(currentModel?.previewURLs.count ?? 0, Layout.maxTiles)
+        let revealIndices = (0..<activeCount).filter {
+            previewLoadedKeys[$0] != nil && !bentoTileContainers[$0].isHidden && bentoImageViews[$0].image != nil
         }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            ctx.allowsImplicitAnimation = true
-            for (i, preview) in stackPreviewViews.enumerated() {
-                guard previewLoadedKeys[i] != nil, !preview.isHidden else { continue }
-                preview.animator().alphaValue = CGFloat(Self.stackConfigs[i].opacity)
-            }
+        for i in revealIndices {
+            bentoImageViews[i].alphaValue = 1
         }
+        guard !revealIndices.isEmpty else {
+            placeholderIconView.isHidden = false
+            previewCanvasView.alphaValue = 1
+            setLoadingOverlayVisible(false, animated: false, generation: generation)
+            return
+        }
+        placeholderIconView.isHidden = true
+        previewCanvasView.alphaValue = 1
+        setLoadingOverlayVisible(false, animated: true, generation: generation)
     }
 
     private func retryPreviewAfterFailure(index: Int, key: String) {
@@ -2220,6 +3108,74 @@ final class LibraryFolderGridCell: ExploreGridItem {
     }
 
     override func layoutContentFrames() {
+        layoutContentFrames(reconfigurePreviewsIfTargetChanged: true)
+    }
+
+    private func layoutTitleCapsule(in bounds: CGRect) {
+        let h = Layout.capsuleHeight
+        let inset = Layout.capsuleInset
+        let iconSide: CGFloat = 14
+        let leftPad: CGFloat = 10
+        let rightPad: CGFloat = 11
+        let gap: CGFloat = 6
+        let maxCapsuleWidth = max(56, bounds.width - inset * 2)
+
+        nameLabel.sizeToFit()
+        let naturalTitleWidth = ceil(nameLabel.frame.width)
+        let showCount = !countLabel.isHidden && !countLabel.stringValue.isEmpty
+        var countWidth: CGFloat = 0
+        if showCount {
+            countLabel.sizeToFit()
+            countWidth = ceil(countLabel.frame.width)
+        }
+        let chromeWidth = leftPad + iconSide + gap + rightPad + (showCount ? gap + countWidth : 0)
+        let capsuleWidth = min(maxCapsuleWidth, max(chromeWidth + 24, chromeWidth + naturalTitleWidth))
+        let capsuleFrame = CGRect(x: inset, y: inset, width: capsuleWidth, height: h).integral
+
+        titleCapsuleShadowView.frame = capsuleFrame
+        titleCapsuleShadowView.layer?.shadowPath = CGPath(
+            roundedRect: titleCapsuleShadowView.bounds,
+            cornerWidth: h / 2,
+            cornerHeight: h / 2,
+            transform: nil
+        )
+        titleCapsuleSurfaceView.frame = titleCapsuleShadowView.bounds
+        if #available(macOS 26.0, *), let glass = titleCapsuleSurfaceView as? NSGlassEffectView {
+            glass.cornerRadius = h / 2
+        } else {
+            titleCapsuleSurfaceView.layer?.cornerRadius = h / 2
+        }
+        titleCapsuleContentView.frame = titleCapsuleSurfaceView.bounds
+
+        capsuleIconView.frame = CGRect(
+            x: leftPad,
+            y: floor((h - iconSide) / 2),
+            width: iconSide,
+            height: iconSide
+        ).integral
+
+        let titleX = leftPad + iconSide + gap
+        let availableTitleWidth = max(12, capsuleFrame.width - chromeWidth)
+        let titleHeight = max(15, ceil(nameLabel.frame.height))
+        nameLabel.frame = CGRect(
+            x: titleX,
+            y: floor((h - titleHeight) / 2),
+            width: availableTitleWidth,
+            height: titleHeight
+        ).integral
+
+        if showCount {
+            let countHeight = max(14, ceil(countLabel.frame.height))
+            countLabel.frame = CGRect(
+                x: capsuleFrame.width - rightPad - countWidth,
+                y: floor((h - countHeight) / 2),
+                width: countWidth,
+                height: countHeight
+            ).integral
+        }
+    }
+
+    private func layoutContentFrames(reconfigurePreviewsIfTargetChanged: Bool) {
         let bounds = containerView.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
@@ -2229,113 +3185,96 @@ final class LibraryFolderGridCell: ExploreGridItem {
         defer { CATransaction.commit() }
 
         contentView.frame = bounds
-        let imageHeight = max(0, bounds.height - Layout.infoBarHeight)
-        coverImageView.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.withAlphaComponent(0.3).cgColor
-        coverImageView.layer?.cornerRadius = 0
+        coverImageView.frame = bounds
+        coverImageView.layer?.backgroundColor = nil
+        coverImageView.layer?.cornerRadius = Layout.cornerRadius
 
-        let stackWidth = bounds.width * 0.75
-        let stackHeight = imageHeight * 0.68
-        let nextPreviewTargetSize = CGSize(
-            width: max(1, stackWidth * 2),
-            height: max(1, stackHeight * 2)
-        )
-        let targetChanged = abs(nextPreviewTargetSize.width - previewTargetSize.width) > 24
-            || abs(nextPreviewTargetSize.height - previewTargetSize.height) > 24
+        previewCanvasView.frame = bounds
+        previewCanvasView.layer?.cornerRadius = Layout.cornerRadius
+
+        let activeCount = min(currentModel?.previewURLs.count ?? 0, Layout.maxTiles)
+        let backingScale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let heroMaxEdge = max(bounds.width * 0.62, bounds.height)
+        let rawSide = ceil(heroMaxEdge * backingScale * 1.5)
+        let side = Self.quantizedPreviewSide(for: rawSide)
+        let nextPreviewTargetSize = CGSize(width: side, height: side)
+        let targetChanged = nextPreviewTargetSize != previewTargetSize
         previewTargetSize = nextPreviewTargetSize
-        previewCanvasView.frame = CGRect(
-            x: 0,
-            y: Layout.infoBarHeight,
-            width: bounds.width,
-            height: imageHeight
-        )
-        if targetChanged, let urls = currentModel?.previewURLs {
+        if reconfigurePreviewsIfTargetChanged, targetChanged, let urls = currentModel?.previewURLs {
             configureStackPreviews(urls: urls)
         }
-        // 叠图中心 = 图片区几何中心（与旧 FolderStackView 的 ZStack 居中一致）
-        // 向下留出顶部呼吸空间，避免后排旋转卡片贴到图片区上沿。
-        let stackCenterY = imageHeight / 2 - 9
-        let backingScale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layoutBentoTiles(in: previewCanvasView.bounds, activeCount: activeCount)
 
-        for (index, preview) in stackPreviewViews.enumerated() {
-            let config = Self.stackConfigs[index]
-            preview.frame = CGRect(
-                x: (bounds.width - stackWidth) / 2 + config.dx,
-                y: stackCenterY - stackHeight / 2 - config.dy,
-                width: stackWidth,
-                height: stackHeight
-            )
-            // 齐显等待中的槽位保持 0，凑齐后由 stackPreviewDidSettle 一起淡入。
-            if !stackLoadingIndices.contains(index) {
-                preview.alphaValue = CGFloat(config.opacity)
-            }
-            preview.layer?.contentsScale = backingScale
-            // 旋转取反（SwiftUI y 向下）；模糊态放大 1.06 补偿高斯模糊的边缘透明
-            let radians = -config.rotationDegrees * .pi / 180
-            var transform = CATransform3DMakeRotation(radians, 0, 0, 1)
-            if isPreviewBlurred {
-                transform = CATransform3DScale(transform, 1.06, 1.06, 1)
-            }
-            preview.layer?.transform = transform
-        }
+        // 纯流光圆环加载遮罩
+        loadingOverlayView.frame = bounds
+        loadingOverlayView.layer?.cornerRadius = Layout.cornerRadius
+        let ringSide = min(42, max(30, round(bounds.height * 0.25)))
+        loadingRingView.frame = CGRect(
+            x: floor((bounds.width - ringSide) / 2),
+            y: floor((bounds.height - ringSide) / 2),
+            width: ringSide,
+            height: ringSide
+        )
 
-        let iconSide = min(bounds.width, imageHeight) * 0.35
+        // 空文件夹克制细线图标
+        let iconSide: CGFloat = 24
         placeholderIconView.frame = CGRect(
-            x: (bounds.width - iconSide) / 2,
-            y: (imageHeight - iconSide) / 2,
+            x: floor((bounds.width - iconSide) / 2),
+            y: floor((bounds.height - iconSide) / 2 + 6),
             width: iconSide,
             height: iconSide
         )
 
-        // 锁态覆盖：毛玻璃 + 渐变 + 压暗铺满图片区，居中圆形锁徽章（对齐旧 LockedFolderOverlay）
-        let imageArea = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
-        lockEffectView.frame = imageArea
-        lockOverlayView.frame = imageArea
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        lockGradientLayer.frame = lockOverlayView.bounds
-        CATransaction.commit()
-        let badgeSide: CGFloat = 28 + 28 * 0.55 * 2
-        let lockBadgeFrame = CGRect(
-            x: (bounds.width - badgeSide) / 2,
-            y: Layout.infoBarHeight + (imageHeight - badgeSide) / 2,
+        // 左下角原生 Liquid Glass 悬浮胶囊
+        layoutTitleCapsule(in: bounds)
+
+        // 锁态轻遮罩与圆形原生玻璃锁徽章
+        lockOverlayView.frame = bounds
+        lockOverlayView.layer?.cornerRadius = Layout.cornerRadius
+        let badgeSide: CGFloat = 44
+        lockBadgeShadowView.frame = CGRect(
+            x: floor((bounds.width - badgeSide) / 2),
+            y: floor((bounds.height - badgeSide) / 2 + 6),
             width: badgeSide,
             height: badgeSide
         )
-        lockBadgeShadowView.frame = lockBadgeFrame
         lockBadgeShadowView.layer?.shadowPath = CGPath(
             ellipseIn: lockBadgeShadowView.bounds,
             transform: nil
         )
-        lockBadgeView.frame = lockBadgeShadowView.bounds
-        lockBadgeView.layer?.cornerRadius = badgeSide / 2
-        lockBadgeView.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
-        lockBadgeView.layer?.borderWidth = 1
-        lockIconView.frame = lockBadgeView.bounds.insetBy(dx: (badgeSide - 28) / 2, dy: (badgeSide - 28) / 2)
+        lockBadgeSurfaceView.frame = lockBadgeShadowView.bounds
+        if #available(macOS 26.0, *), let glass = lockBadgeSurfaceView as? NSGlassEffectView {
+            glass.cornerRadius = badgeSide / 2
+        } else {
+            lockBadgeSurfaceView.layer?.cornerRadius = badgeSide / 2
+        }
+        lockBadgeContentView.frame = lockBadgeSurfaceView.bounds
+        lockIconView.frame = lockBadgeContentView.bounds.insetBy(dx: 10, dy: 10)
 
-        relockButton.frame = CGRect(x: 10, y: Layout.infoBarHeight + 10, width: 28, height: 28)
+        // 解锁后的「重新锁定」圆形原生玻璃按钮位于左上内侧
+        let relockSide: CGFloat = 28
+        relockSurfaceView.frame = CGRect(
+            x: 10,
+            y: bounds.height - 38,
+            width: relockSide,
+            height: relockSide
+        )
+        if #available(macOS 26.0, *), let glass = relockSurfaceView as? NSGlassEffectView {
+            glass.cornerRadius = relockSide / 2
+        } else {
+            relockSurfaceView.layer?.cornerRadius = relockSide / 2
+        }
+        relockContentView.frame = relockSurfaceView.bounds
+        relockButton.frame = relockContentView.bounds
 
-        dropView.frame = CGRect(
-            x: bounds.width * 0.2,
-            y: Layout.infoBarHeight + imageHeight * 0.2,
-            width: bounds.width * 0.6,
-            height: imageHeight * 0.6
+        checkboxView.frame = CGRect(
+            x: bounds.width - 30,
+            y: bounds.height - 30,
+            width: 22,
+            height: 22
         )
 
-        bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.infoBarHeight)
-        nameLabel.frame = CGRect(
-            x: Layout.horizontalPadding,
-            y: floor((Layout.infoBarHeight - 16) / 2),
-            width: max(40, bounds.width - Layout.horizontalPadding * 2 - 70),
-            height: 16
-        ).integral
-        let countSize = countStat.preferredSize
-        countStat.frame = CGRect(
-            x: bounds.width - Layout.horizontalPadding - countSize.width,
-            y: floor((Layout.infoBarHeight - countSize.height) / 2),
-            width: countSize.width,
-            height: countSize.height
-        ).integral
+        dropView.frame = bounds.insetBy(dx: bounds.width * 0.14, dy: bounds.height * 0.14)
         syncGIFOverlayFrame()
     }
 
@@ -2345,13 +3284,18 @@ final class LibraryFolderGridCell: ExploreGridItem {
     }
 
     override func effectiveHoverBorderWidth(for hovering: Bool) -> CGFloat {
-        isDropTarget ? 2.5 : super.effectiveHoverBorderWidth(for: hovering)
+        isDropTarget ? 2.5 : (hovering ? 1.2 : 1.0)
     }
 
     override func effectiveHoverBorderColor(for hovering: Bool) -> NSColor {
-        isDropTarget
-            ? NSColor.controlAccentColor.withAlphaComponent(0.8)
-            : super.effectiveHoverBorderColor(for: hovering)
+        if isDropTarget {
+            return NSColor.controlAccentColor.withAlphaComponent(0.85)
+        }
+        let isLightMode = ArcBackgroundSettings.shared.isLightMode
+        if isLightMode {
+            return NSColor.black.withAlphaComponent(hovering ? 0.18 : 0.08)
+        }
+        return NSColor.white.withAlphaComponent(hovering ? 0.28 : 0.10)
     }
 
     @objc private func relockTapped() {
@@ -2359,14 +3303,10 @@ final class LibraryFolderGridCell: ExploreGridItem {
     }
 
     private func refreshDropVisual() {
-        if isDropTarget {
-            borderLayer.borderWidth = 2.5
-            borderLayer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.8).cgColor
-        } else {
-            borderLayer.borderWidth = normalBorderWidth
-            let alpha = isHovered ? hoverBorderAlpha(for: normalBorderColor) : normalBorderColor.alphaComponent
-            borderLayer.borderColor = normalBorderColor.withAlphaComponent(alpha).cgColor
-        }
+        setNormalBorder(
+            width: effectiveHoverBorderWidth(for: isHovered),
+            color: effectiveHoverBorderColor(for: isHovered)
+        )
     }
 }
 
@@ -2471,13 +3411,30 @@ final class LibraryAnimeGridCell: ExploreGridItem {
         return view
     }()
 
-    override var hoverScaleFactor: CGFloat { 1.01 }
+    override var hoverScaleFactor: CGFloat { 1.0 }
+    override var shouldAnimateScaleOnHover: Bool { false }
+    override var shouldAnimateCoverZoomOnHover: Bool { true }
     override var shouldAnimateBorderOnHover: Bool { true }
     override var allowsHoverInteraction: Bool { currentModel?.isEditing != true }
 
     override var cardTransitionItemID: String? {
         guard let model = currentModel, !model.isEditing else { return nil }
         return model.anime.id
+    }
+
+    override func applyTheme(isLightMode: Bool) {
+        containerView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.withAlphaComponent(0.6).cgColor
+        bottomBar.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.withAlphaComponent(0.6).cgColor
+        coverClipView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        coverImageView.layer?.backgroundColor = nil
+        titleLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        progressIconView.contentTintColor = NSColor.white.withAlphaComponent(0.5)
+        progressLabel.textColor = NSColor.white.withAlphaComponent(0.6)
+        progressTrack.backgroundColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        setNormalBorder(
+            width: 1,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.08)
+        )
     }
 
     override func setupContentLayout() {
@@ -2566,6 +3523,7 @@ final class LibraryAnimeGridCell: ExploreGridItem {
                 self?.updateProgressFill(ratio: min(max(progressValue, 0), 1))
             }
         }
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
 
         // 右上角评分（非编辑态）
         if !model.isEditing,
@@ -2610,9 +3568,9 @@ final class LibraryAnimeGridCell: ExploreGridItem {
 
         contentView.frame = bounds
         let imageHeight = max(0, bounds.height - Layout.infoBarHeight)
-        coverImageView.frame = CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight)
-        coverImageView.layer?.cornerRadius = 0
-        coverImageView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground.cgColor
+        layoutCoverFrame(CGRect(x: 0, y: Layout.infoBarHeight, width: bounds.width, height: imageHeight))
+        coverClipView.layer?.backgroundColor = LibraryGridCellMetrics.cardBackground(isLightMode: ArcBackgroundSettings.shared.isLightMode).cgColor
+        coverImageView.layer?.backgroundColor = nil
 
         bottomBar.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Layout.infoBarHeight)
         let contentWidth = bounds.width - Layout.horizontalPadding * 2

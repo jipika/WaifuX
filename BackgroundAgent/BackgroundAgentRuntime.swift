@@ -69,6 +69,7 @@ final class BackgroundAgentRuntime {
     private var lastPublishedDownloadsRevision: UInt64?
     private var cachedDownloadsPayload: (revision: UInt64, data: Data)?
     private var lastPublishedSnapshotData: Data?
+    private var lastLibraryMove: LibraryMoveReceipt?
     /// Helper 侧库记录是否已从磁盘恢复完（收藏/下载/文件夹三套都齐）。
     ///
     /// 这是 `library.snapshot` 快速读通道的闸门：没恢复完就读会返回空或半量
@@ -263,6 +264,9 @@ final class BackgroundAgentRuntime {
             WallpaperTimeVariantScheduler.shared.objectWillChange.map { _ in () }.eraseToAnyPublisher()
         ]
         for publisher in [MediaLibraryService.shared.objectWillChange.eraseToAnyPublisher(), WallpaperLibraryService.shared.objectWillChange.eraseToAnyPublisher(), LibraryFolderStore.shared.objectWillChange.eraseToAnyPublisher()] {
+            // 三个库服务均由 MainActor 写入。在写入当下使旧回执失效，不能等异步快照；
+            // 否则移走再移回、删除后同 ID 重建都可能被误认成本次移动。
+            publisher.sink { [weak self] _ in self?.lastLibraryMove = nil }.store(in: &subscriptions)
             publisher.receive(on: DispatchQueue.main).sink { [weak self] _ in
                 guard let self else { return }
                 self.libraryRevision &+= 1
@@ -1363,20 +1367,21 @@ final class BackgroundAgentRuntime {
         case "library.media.moveItemsToRoot0":
             try MediaLibraryService.shared.moveItemsToRoot(fromFolder: try a.string("folderID"))
             return [:]
+        case "library.folder.undoMove":
+            return ["restored": try undoLibraryMove(a)]
         case "library.media.moveToFolder0":
             let scope: MediaLibraryService.FolderMembershipScope = try a.string("scope") == "favorites" ? .favorites : .downloads
             var fallback: (item: MediaItem, fileURL: URL)? = nil
             if let itemData = a.values["fallbackItem"] as? Data,
-               let fileURL = a.values["fallbackFileURL"] as? URL,
-               let item = try? JSONDecoder().decode(MediaItem.self, from: itemData) {
+               let fileURL = (a.values["fallbackFileURL"] as? URL) ?? (try? a.url("fallbackFileURL")), fileURL.isFileURL,
+               let item = try? JSONDecoder().decode(MediaItem.self, from: itemData), item.id == a.optionalString("mediaID") {
                 fallback = (item, fileURL)
             }
-            MediaLibraryService.shared.moveMediaToFolder(
-                mediaID: try a.string("mediaID"),
-                folderID: a.optionalString("folderID"),
-                scope: scope,
-                fallback: fallback
-            )
+            let id = try a.string("mediaID")
+            trackLibraryMove(a, id: id, content: .media, hasFallback: fallback != nil) {
+                MediaLibraryService.shared.moveMediaToFolder(mediaID: id,
+                    folderID: a.optionalString("folderID"), scope: scope, fallback: fallback)
+            }
             return [:]
         case "library.media.repairDownloadPath0":
             try MediaLibraryService.shared.repairDownloadPath(itemID: try a.string("itemID"), newPath: try a.string("newPath"))
@@ -1427,16 +1432,15 @@ final class BackgroundAgentRuntime {
             let scope: WallpaperLibraryService.FolderMembershipScope = try a.string("scope") == "favorites" ? .favorites : .downloads
             var fallback: (wallpaper: Wallpaper, fileURL: URL)? = nil
             if let wallpaperData = a.values["fallbackWallpaper"] as? Data,
-               let fileURL = a.values["fallbackFileURL"] as? URL,
-               let wallpaper = try? JSONDecoder().decode(Wallpaper.self, from: wallpaperData) {
+               let fileURL = (a.values["fallbackFileURL"] as? URL) ?? (try? a.url("fallbackFileURL")), fileURL.isFileURL,
+               let wallpaper = try? JSONDecoder().decode(Wallpaper.self, from: wallpaperData), wallpaper.id == a.optionalString("wallpaperID") {
                 fallback = (wallpaper, fileURL)
             }
-            WallpaperLibraryService.shared.moveWallpaperToFolder(
-                wallpaperID: try a.string("wallpaperID"),
-                folderID: a.optionalString("folderID"),
-                scope: scope,
-                fallback: fallback
-            )
+            let id = try a.string("wallpaperID")
+            trackLibraryMove(a, id: id, content: .wallpaper, hasFallback: fallback != nil) {
+                WallpaperLibraryService.shared.moveWallpaperToFolder(wallpaperID: id,
+                    folderID: a.optionalString("folderID"), scope: scope, fallback: fallback)
+            }
             return [:]
         case "library.wallpaper.repairDownloadPath0":
             try WallpaperLibraryService.shared.repairDownloadPath(recordID: try a.string("recordID"), newPath: try a.string("newPath"))

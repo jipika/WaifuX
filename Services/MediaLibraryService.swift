@@ -70,7 +70,7 @@ final class MediaLibraryService: ObservableObject {
     private let defaults = WaifuXPreferences.shared
 
     /// ⚡ 快速查找索引：活跃收藏/下载的 ID 集合，避免主线程线性扫描
-    private var favoriteIDSet: Set<String> = []
+    private var activeFavoritePositions: [String: Int] = [:]
     private var downloadIDSet: Set<String> = []
     /// 下载记录字典索引（item.id → record），O(1) 查找替代 O(n) first(where:)
     private var downloadRecordIndex: [String: MediaDownloadRecord] = [:]
@@ -125,7 +125,11 @@ final class MediaLibraryService: ObservableObject {
     }
 
     private func rebuildFavoriteIndex() {
-        favoriteIDSet = Set(favoriteRecords.filter(\.isActive).map(\.item.id))
+        // 建库时逐条查收藏的文件夹；保留原先 first(where:) 的首个活跃记录语义。
+        activeFavoritePositions.removeAll(keepingCapacity: true)
+        for (index, record) in favoriteRecords.enumerated() where record.isActive {
+            if activeFavoritePositions[record.item.id] == nil { activeFavoritePositions[record.item.id] = index }
+        }
     }
 
     private func rebuildDownloadIndex() {
@@ -201,16 +205,15 @@ final class MediaLibraryService: ObservableObject {
 
     func isFavorite(_ item: MediaItem) -> Bool {
         // ⚡ O(1) Set 查找，替代线性扫描
-        favoriteIDSet.contains(item.id)
+        activeFavoritePositions[item.id] != nil
     }
 
     func isFavorite(id: String) -> Bool {
-        favoriteIDSet.contains(id)
+        activeFavoritePositions[id] != nil
     }
 
     func favoriteRecord(for itemID: String) -> MediaFavoriteRecord? {
-        guard favoriteIDSet.contains(itemID) else { return nil }
-        return favoriteRecords.first { $0.item.id == itemID && $0.isActive }
+        activeFavoritePositions[itemID].map { favoriteRecords[$0] }
     }
 
     func downloadRecord(for itemID: String) -> MediaDownloadRecord? {
@@ -1428,6 +1431,7 @@ final class MediaLibraryService: ObservableObject {
         mediaID: String,
         folderID: String?,
         scope: FolderMembershipScope,
+        undoGroup: String? = nil,
         fallback: (item: MediaItem, fileURL: URL)? = nil
     ) {
         if BackgroundRuntimeRole.isRemoteUI {
@@ -1436,6 +1440,7 @@ final class MediaLibraryService: ObservableObject {
                 "scope": scope == .favorites ? "favorites" : "downloads"
             ]
             if let folderID { args["folderID"] = folderID }
+            if let undoGroup { args["undoGroup"] = undoGroup }
             if let fallback {
                 args["fallbackItem"] = try? JSONEncoder().encode(fallback.item)
                 args["fallbackFileURL"] = fallback.fileURL
@@ -1938,7 +1943,7 @@ final class WallpaperLibraryService: ObservableObject {
     private let defaults = WaifuXPreferences.shared
 
     /// ⚡ 快速查找索引：活跃收藏/下载的 ID 集合，避免主线程线性扫描
-    private var favoriteIDSet: Set<String> = []
+    private var activeFavoritePositions: [String: Int] = [:]
     private var downloadIDSet: Set<String> = []
     /// 下载记录字典索引（wallpaper.id → record），O(1) 查找替代 O(n) first(where:)
     private var downloadRecordIndex: [String: WallpaperDownloadRecord] = [:]
@@ -1990,7 +1995,10 @@ final class WallpaperLibraryService: ObservableObject {
     }
 
     private func rebuildFavoriteIndex() {
-        favoriteIDSet = Set(favoriteRecords.filter(\.isActive).map(\.wallpaper.id))
+        activeFavoritePositions.removeAll(keepingCapacity: true)
+        for (index, record) in favoriteRecords.enumerated() where record.isActive {
+            if activeFavoritePositions[record.wallpaper.id] == nil { activeFavoritePositions[record.wallpaper.id] = index }
+        }
     }
 
     private func rebuildDownloadIndex() {
@@ -2060,16 +2068,15 @@ final class WallpaperLibraryService: ObservableObject {
 
     func isFavorite(_ wallpaper: Wallpaper) -> Bool {
         // ⚡ O(1) Set 查找，替代线性扫描
-        favoriteIDSet.contains(wallpaper.id)
+        activeFavoritePositions[wallpaper.id] != nil
     }
 
     func isFavorite(id: String) -> Bool {
-        favoriteIDSet.contains(id)
+        activeFavoritePositions[id] != nil
     }
 
     func favoriteRecord(for wallpaperID: String) -> WallpaperFavoriteRecord? {
-        guard favoriteIDSet.contains(wallpaperID) else { return nil }
-        return favoriteRecords.first { $0.wallpaper.id == wallpaperID && $0.isActive }
+        activeFavoritePositions[wallpaperID].map { favoriteRecords[$0] }
     }
 
     func downloadRecord(for wallpaperID: String) -> WallpaperDownloadRecord? {
@@ -2447,6 +2454,7 @@ final class WallpaperLibraryService: ObservableObject {
         wallpaperID: String,
         folderID: String?,
         scope: FolderMembershipScope,
+        undoGroup: String? = nil,
         fallback: (wallpaper: Wallpaper, fileURL: URL)? = nil
     ) {
         if BackgroundRuntimeRole.isRemoteUI {
@@ -2455,6 +2463,7 @@ final class WallpaperLibraryService: ObservableObject {
                 "scope": scope == .favorites ? "favorites" : "downloads"
             ]
             if let folderID { args["folderID"] = folderID }
+            if let undoGroup { args["undoGroup"] = undoGroup }
             if let fallback {
                 args["fallbackWallpaper"] = try? JSONEncoder().encode(fallback.wallpaper)
                 args["fallbackFileURL"] = fallback.fileURL

@@ -502,12 +502,14 @@ final class LibraryFolderStore: ObservableObject {
         wallpaperID: String,
         folderID: String?,
         scope: WallpaperLibraryService.FolderMembershipScope,
+        undoGroup: String? = nil,
         fallback: (wallpaper: Wallpaper, fileURL: URL)? = nil
     ) {
         WallpaperLibraryService.shared.moveWallpaperToFolder(
             wallpaperID: wallpaperID,
             folderID: folderID,
             scope: scope,
+            undoGroup: undoGroup,
             fallback: fallback
         )
     }
@@ -516,12 +518,14 @@ final class LibraryFolderStore: ObservableObject {
         mediaID: String,
         folderID: String?,
         scope: MediaLibraryService.FolderMembershipScope,
+        undoGroup: String? = nil,
         fallback: (item: MediaItem, fileURL: URL)? = nil
     ) {
         MediaLibraryService.shared.moveMediaToFolder(
             mediaID: mediaID,
             folderID: folderID,
             scope: scope,
+            undoGroup: undoGroup,
             fallback: fallback
         )
     }
@@ -613,6 +617,69 @@ struct LibraryGridOrderScope: Hashable {
     }
 }
 
+extension LibraryGridOrderScope {
+    func folder(_ id: String?) -> Self {
+        Self(content: content, collection: collection, parentFolderID: id)
+    }
+
+    /// nil 表示记录不存在；有效的根目录归属则是 parentFolderID == nil 的作用域。
+    @MainActor func membership(of id: String) -> Self? {
+        switch (content, collection) {
+        case (.wallpaper, .downloads):
+            return WallpaperLibraryService.shared.downloadRecord(for: id).map { folder(WallpaperLibraryService.normalizedFolderID($0.folderID)) }
+        case (.wallpaper, .favorites):
+            return WallpaperLibraryService.shared.favoriteRecord(for: id).map { folder(WallpaperLibraryService.normalizedFolderID($0.folderID)) }
+        case (.media, .downloads):
+            return MediaLibraryService.shared.downloadRecord(for: id).map { folder(MediaLibraryService.normalizedFolderID($0.folderID)) }
+        case (.media, .favorites):
+            return MediaLibraryService.shared.favoriteRecord(for: id).map { folder(MediaLibraryService.normalizedFolderID($0.folderID)) }
+        }
+    }
+
+    @MainActor func hasValidPath(allow: (LibraryFolder) -> Bool) -> Bool {
+        let type: LibraryFolder.FolderContentType = content == .wallpaper ? .wallpaper : .media
+        var next = parentFolderID
+        var visited = Set<String>()
+        while let id = next {
+            guard visited.insert(id).inserted, let folder = LibraryFolderStore.shared.folder(withID: id, contentType: type),
+                  folder.collection.rawValue == collection.rawValue, allow(folder) else { return false }
+            next = folder.parentFolderID
+        }
+        return true
+    }
+}
+
+/// 只保留一批成功移夹的凭据。成员由写入端记录，不接受 UI 发来的逆操作列表。
+@MainActor
+final class LibraryMoveReceipt {
+    let group: String
+    let source: LibraryGridOrderScope
+    let destination: LibraryGridOrderScope
+    private(set) var ids = Set<String>()
+
+    init(group: String, source: LibraryGridOrderScope, destination: LibraryGridOrderScope) {
+        self.group = group
+        self.source = source
+        self.destination = destination
+    }
+
+    func append(_ id: String, from origin: LibraryGridOrderScope, to target: LibraryGridOrderScope) -> Bool {
+        guard source == origin, destination == target, source != destination,
+              !id.hasPrefix("folder_") else { return false }
+        return ids.insert(id).inserted
+    }
+
+    func matches(group: String, count: Int, from: String, to: String) -> Bool {
+        self.group == group && !ids.isEmpty && ids.count == count && source.storageKey == from && destination.storageKey == to
+    }
+}
+
+struct LibraryOrderUndo {
+    let scope: LibraryGridOrderScope
+    let prior: [String]?
+    let revision: Int
+}
+
 @MainActor
 final class LibraryGridOrderStore: ObservableObject {
     static let shared = LibraryGridOrderStore()
@@ -677,9 +744,41 @@ final class LibraryGridOrderStore: ObservableObject {
         persist()
     }
 
+    /// 只有当前命中筛选的位置参与交换。拒绝过期快照、缺项和重复 ID。
+    func replaceVisible(_ visible: [String], with replacement: [String], in full: [String],
+                        scope: LibraryGridOrderScope, revision expected: Int) -> LibraryOrderUndo? {
+        let shown = Set(visible)
+        guard revision == expected, replacement != visible, visible.count == replacement.count,
+              shown.count == visible.count, Set(replacement) == shown,
+              full.filter(shown.contains) == visible else { return nil }
+        var next = replacement.makeIterator()
+        let prior = orders[scope.storageKey]
+        orders[scope.storageKey] = full.map { shown.contains($0) ? (next.next() ?? $0) : $0 }
+        persist()
+        return LibraryOrderUndo(scope: scope, prior: prior, revision: revision)
+    }
+
+    func detach(_ ids: Set<String>, from scope: LibraryGridOrderScope) -> LibraryOrderUndo {
+        let prior = orders[scope.storageKey]
+        removeIDs(ids, from: scope)
+        return LibraryOrderUndo(scope: scope, prior: prior, revision: revision)
+    }
+
+    @discardableResult
+    func restore(_ undo: LibraryOrderUndo) -> Bool {
+        guard revision == undo.revision else { return false }
+        if orders[undo.scope.storageKey] != undo.prior {
+            orders[undo.scope.storageKey] = undo.prior
+            persist()
+        }
+        return true
+    }
+
     func removeIDs(_ ids: Set<String>, from scope: LibraryGridOrderScope) {
         guard !ids.isEmpty, var saved = orders[scope.storageKey] else { return }
+        let previousCount = saved.count
         saved.removeAll { ids.contains($0) }
+        guard saved.count != previousCount else { return }
         orders[scope.storageKey] = saved
         persist()
     }

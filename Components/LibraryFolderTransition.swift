@@ -84,7 +84,7 @@ final class LibraryFolderTransitionView: NSView {
     private var generation: UInt = 0
     private var viewportSize: CGSize = .zero
     private var wasReducingMotion = false
-    private var isTransitioning = false
+    private(set) var isTransitioning = false
     private var allowsSnapshot: Bool
 
     init(rootView: AnyView, pageID: String, navigation: LibraryFolderNavigation, allowsSnapshot: Bool = true) {

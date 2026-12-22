@@ -65,6 +65,12 @@ final class LibraryMediaThumbnailCache {
             if enqueueIfNeeded, Date().timeIntervalSince(entry.resolvedAt) >= 10 { _ = enqueue(request) }
             return entry.result.thumbnailURL ?? Self.fallback(for: item)
         }
+        // 文件夹叠图与网格卡片共享同一项的高清解析结果，避免切换/进出文件夹前后落回模糊 fallback。
+        let alternateRequest = self.request(for: item, localFileURL: localFileURL, isFolderPreview: !isFolderPreview)
+        if let entry = entries[alternateRequest] {
+            if enqueueIfNeeded, Date().timeIntervalSince(entry.resolvedAt) >= 10 { _ = enqueue(request) }
+            return entry.result.thumbnailURL ?? Self.fallback(for: item)
+        }
         if enqueueIfNeeded { _ = enqueue(request) }
         return Self.fallback(for: item)
     }
@@ -397,19 +403,57 @@ extension MediaItem {
         LibraryMediaThumbnailCache.shared.thumbnailURL(for: self, localFileURL: localFileURL, isFolderPreview: true)
     }
 
-    /// 文件夹预热复用后台结果，只在缺列表视频帧时走已有的限并发生成器。
+    /// 文件夹预热复用后台结果：
+    /// - 视频缺 768px 列表帧时生成后重新 resolve 回填缓存；
+    /// - 本地静图或 Workshop 静态预览图缺 SSD 缩略图时生成后重新 resolve 回填缓存；
+    /// - 磁盘上原本已有高清封面（resolved.thumbnailURL != nil）时返回 true，通知外层比对升级。
     @MainActor
     @discardableResult
     func ensureFolderPreviewCache(localFileURL: URL?) async -> Bool {
         let resolved = await LibraryMediaThumbnailCache.shared.resolve(
             for: self, localFileURL: localFileURL, isFolderPreview: true
         )
-        guard !Task.isCancelled, !resolved.hasListThumbnail, let video = resolved.videoURL,
-              LibraryMediaThumbnailCache.shared.isCurrent(resolved, for: self, localFileURL: localFileURL, isFolderPreview: true) else { return false }
-        guard await VideoThumbnailCache.shared.listThumbnailJPEGFileURL(forLocalVideo: video) != nil,
-              !Task.isCancelled,
-              LibraryMediaThumbnailCache.shared.isCurrent(resolved, for: self, localFileURL: localFileURL, isFolderPreview: true) else { return false }
-        LibraryMediaThumbnailCache.shared.invalidate(itemID: id, realtimeIndexChanged: false)
-        return true
+        guard !Task.isCancelled,
+              LibraryMediaThumbnailCache.shared.isCurrent(resolved, for: self, localFileURL: localFileURL, isFolderPreview: true) else {
+            return false
+        }
+        if !resolved.hasListThumbnail, let video = resolved.videoURL {
+            if await VideoThumbnailCache.shared.listThumbnailJPEGFileURL(forLocalVideo: video) != nil {
+                guard !Task.isCancelled,
+                      LibraryMediaThumbnailCache.shared.isCurrent(resolved, for: self, localFileURL: localFileURL, isFolderPreview: true) else {
+                    return false
+                }
+                LibraryMediaThumbnailCache.shared.invalidate(itemID: id, realtimeIndexChanged: false)
+                _ = await LibraryMediaThumbnailCache.shared.resolve(
+                    for: self, localFileURL: localFileURL, isFolderPreview: true
+                )
+                return true
+            }
+        }
+        if let local = localFileURL, local.isFileURL {
+            let ext = local.pathExtension.lowercased()
+            let rasterSource: URL?
+            if LocalImageThumbnailCache.isRasterImageFile(local) {
+                rasterSource = local
+            } else if ext != "gif", !Self.videoFileExtensions.contains(ext),
+                      let preview = Self.resolveLocalWorkshopPreviewImage(from: local),
+                      LocalImageThumbnailCache.isRasterImageFile(preview) {
+                rasterSource = preview
+            } else {
+                rasterSource = nil
+            }
+            if let rasterSource,
+               LocalImageThumbnailCache.shared.cachedThumbnailURLIfExists(forLocalFile: rasterSource) == nil {
+                if await LocalImageThumbnailCache.shared.ensureThumbnail(forLocalFile: rasterSource) != nil {
+                    guard !Task.isCancelled else { return false }
+                    LibraryMediaThumbnailCache.shared.invalidate(itemID: id, realtimeIndexChanged: false)
+                    _ = await LibraryMediaThumbnailCache.shared.resolve(
+                        for: self, localFileURL: localFileURL, isFolderPreview: true
+                    )
+                    return true
+                }
+            }
+        }
+        return resolved.thumbnailURL != nil
     }
 }

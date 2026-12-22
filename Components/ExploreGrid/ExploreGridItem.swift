@@ -55,6 +55,11 @@ final class ExploreGridItemRootView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         owningItem?.cellMenu(for: event)
     }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        owningItem?.applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
+    }
 }
 
 /// 限制同一时刻的 GIF 中间帧解码数量。ImageIO 为取中间帧会合成前置帧，
@@ -155,6 +160,15 @@ class ExploreGridItem: NSCollectionViewItem {
 
     // MARK: - 子视图
 
+    /// 封面裁切容器：开启内部放大时将封面、GIF 覆盖层与竖图模糊底严格裁切在封面槽位内，
+    /// 避免缩放溢出到底栏或破坏圆角。
+    let coverClipView: NSView = {
+        let v = NSView()
+        v.wantsLayer = true
+        v.layer?.masksToBounds = true
+        return v
+    }()
+
     /// 封面图片视图（避免与 NSCollectionViewItem.imageView 冲突）
     let coverImageView: NSImageView = {
         let iv = ExploreGridCoverImageView()
@@ -243,6 +257,30 @@ class ExploreGridItem: NSCollectionViewItem {
     /// 默认不参与共享转场；由持有稳定模型 ID 的子类显式开启。
     var cardTransitionItemID: String? { nil }
     private(set) var isHovered = false
+    var isLibraryCard = false
+    var representedLibraryID: String?
+    private var libraryPressed = false
+    private var libraryZoomTransform: CATransform3D?
+
+    func setLibraryPressed(_ pressed: Bool) {
+        guard isLibraryCard, libraryPressed != pressed else { return }
+        libraryPressed = pressed
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        animateCardTransform(hovering: isHovered)
+    }
+
+    var hasLibraryFocus = false {
+        didSet {
+            guard oldValue != hasLibraryFocus else { return }
+            view.layer?.borderWidth = hasLibraryFocus ? 2 : 0
+            if hasLibraryFocus {
+                view.layer?.borderColor = NSColor.keyboardFocusIndicatorColor.cgColor
+                view.layer?.cornerRadius = LibraryGridCellMetrics.cornerRadius
+            }
+            libraryFocusDidChange()
+        }
+    }
+    func libraryFocusDidChange() {}
     private var isHoverInteractionEnabled = true
     private var trackingArea: NSTrackingArea?
 
@@ -269,7 +307,13 @@ class ExploreGridItem: NSCollectionViewItem {
     }
     private var cardCornerRadius: CGFloat = 16
 
+    private static let coverHoverZoomAnimationKey = "explore-card-cover-hover-zoom"
     var shouldAnimateScaleOnHover: Bool { true }
+    var shouldAnimateCoverZoomOnHover: Bool { false }
+    /// 封面内部放大倍率（对齐 LibraryFolderGridCell 主图悬停手感）。
+    var coverHoverZoomScale: CGFloat { 1.055 }
+    /// 需与封面同步做内部缩放的额外视图（如我的库竖图模糊底）。
+    var extraCoverZoomViews: [NSView] { [] }
     var shouldAnimateBorderOnHover: Bool { true }
     /// 子类开启后，hover 时卡片获得投影（默认关：壁纸探索卡片常态无投影）。
     /// 投影挂在未裁切的 cardSurfaceView layer 上，非 hover 态 opacity=0，零合成开销。
@@ -321,8 +365,9 @@ class ExploreGridItem: NSCollectionViewItem {
         // CALayer 的默认 anchorPoint 就是中心点；hover 只做纯 scale，避免额外平移补偿造成斜向漂移。
         cardSurfaceView.layer?.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         cardSurfaceView.addSubview(containerView)
-        containerView.addSubview(coverImageView)
-        containerView.addSubview(gifOverlayImageView)
+        containerView.addSubview(coverClipView)
+        coverClipView.addSubview(coverImageView)
+        coverClipView.addSubview(gifOverlayImageView)
         containerView.addSubview(contentView)
         cardSurfaceView.layer?.addSublayer(borderLayer)
         cardSurfaceView.layer?.allowsEdgeAntialiasing = false
@@ -331,12 +376,24 @@ class ExploreGridItem: NSCollectionViewItem {
 
         setupLayout()
         setupContentLayout()
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
         installHoverTrackingAreaIfNeeded()
+    }
+
+    /// 子类重写以随浅/深外观实时更新底栏、文字与边框颜色。
+    func applyTheme(isLightMode: Bool) {
+        let defaultBorder = isLightMode
+            ? NSColor.black.withAlphaComponent(0.08)
+            : NSColor.white.withAlphaComponent(0.06)
+        if normalBorderColor.alphaComponent <= 0.12 {
+            setNormalBorder(width: normalBorderWidth, color: defaultBorder)
+        }
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
 
+        if isLibraryCard { clearLibraryZoom() }
         imageLoadGeneration &+= 1
         currentLoadingImageIdentity = nil
         displayedImageIdentity = nil
@@ -355,7 +412,12 @@ class ExploreGridItem: NSCollectionViewItem {
         stopAnimating()
 
         isHovered = false
+        hasLibraryFocus = false
+        libraryPressed = false
+        representedLibraryID = nil
+        coverImageView.layer?.removeAnimation(forKey: "library.cover.reveal")
         removeHoverAnimations()
+        resetCoverZoomTransforms()
         view.layer?.zPosition = 0
         layoutCardFrame()
 
@@ -390,7 +452,7 @@ class ExploreGridItem: NSCollectionViewItem {
         // tracking-area 标脏 → 窗口 structural region 更新 → 下一轮布局，
         // 与 SwiftUI 渲染回写叠加成约束自喂养环。frame 未变且非 hover 过渡时跳过。
         let targetFrame = cardFrame()
-        if cardSurfaceView.frame != targetFrame || isHovered {
+        if cardSurfaceView.frame != targetFrame || (isHovered && shouldAnimateScaleOnHover) {
             layoutCardFrame()
         }
     }
@@ -399,6 +461,7 @@ class ExploreGridItem: NSCollectionViewItem {
 
     private func setupLayout() {
         containerView.translatesAutoresizingMaskIntoConstraints = true
+        coverClipView.translatesAutoresizingMaskIntoConstraints = true
         coverImageView.translatesAutoresizingMaskIntoConstraints = true
         gifOverlayImageView.translatesAutoresizingMaskIntoConstraints = true
         contentView.translatesAutoresizingMaskIntoConstraints = true
@@ -411,13 +474,82 @@ class ExploreGridItem: NSCollectionViewItem {
 
     /// 子类重写此方法来布局卡片内部内容。
     func layoutContentFrames() {
-        coverImageView.frame = containerView.bounds
+        if shouldAnimateCoverZoomOnHover {
+            layoutCoverFrame(containerView.bounds)
+        } else {
+            coverClipView.frame = containerView.bounds
+            coverImageView.frame = containerView.bounds
+        }
         contentView.frame = containerView.bounds
+    }
+
+    private var allCoverZoomViews: [NSView] {
+        var views: [NSView] = [coverImageView, gifOverlayImageView]
+        views.append(contentsOf: extraCoverZoomViews)
+        return views
+    }
+
+    /// 布局封面裁切槽位与内部缩放视图。
+    /// 仅在槽位尺寸或视图几何真正变化时重置 frame，避免 layout 周期打断正在播放的弹簧动画。
+    func layoutCoverFrame(
+        _ frame: CGRect,
+        cornerRadius: CGFloat = 0,
+        maskedCorners: CACornerMask = []
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let frameChanged = coverClipView.frame != frame
+        if frameChanged {
+            coverClipView.frame = frame
+        }
+        coverClipView.layer?.cornerRadius = cornerRadius
+        if #available(macOS 10.13, *) {
+            coverClipView.layer?.maskedCorners = maskedCorners
+        }
+
+        let targetBounds = coverClipView.bounds
+        let targetTransform = currentCoverZoomTransform(for: targetBounds.size)
+
+        for zoomView in allCoverZoomViews {
+            zoomView.layer?.cornerRadius = 0
+            if #available(macOS 10.13, *) {
+                zoomView.layer?.maskedCorners = []
+            }
+            let needsGeometryReset = frameChanged
+                || zoomView.bounds.size != targetBounds.size
+                || zoomView.layer?.position != .zero
+            if needsGeometryReset {
+                zoomView.layer?.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+                zoomView.layer?.transform = CATransform3DIdentity
+                zoomView.frame = targetBounds
+                zoomView.layer?.transform = targetTransform
+            }
+        }
     }
 
     /// 让动画覆盖层始终与当前静态封面区域一致。库卡片的封面不占整张 card，
     /// 因此不能只把覆盖层铺满 container。
     func syncGIFOverlayFrame() {
+        if shouldAnimateCoverZoomOnHover {
+            let targetBounds = coverClipView.bounds
+            gifOverlayImageView.layer?.cornerRadius = 0
+            if #available(macOS 10.13, *) {
+                gifOverlayImageView.layer?.maskedCorners = []
+            }
+            if gifOverlayImageView.bounds.size != targetBounds.size
+                || gifOverlayImageView.layer?.position != .zero {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                gifOverlayImageView.layer?.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+                gifOverlayImageView.layer?.transform = CATransform3DIdentity
+                gifOverlayImageView.frame = targetBounds
+                gifOverlayImageView.layer?.transform = currentCoverZoomTransform(for: targetBounds.size)
+                CATransaction.commit()
+            }
+            return
+        }
         gifOverlayImageView.frame = coverImageView.frame
         gifOverlayImageView.layer?.cornerRadius = coverImageView.layer?.cornerRadius ?? 0
         gifOverlayImageView.layer?.maskedCorners = coverImageView.layer?.maskedCorners ?? []
@@ -484,20 +616,25 @@ class ExploreGridItem: NSCollectionViewItem {
         guard transform.a > 0, transform.d > 0,
               abs(transform.b) < 0.001, abs(transform.c) < 0.001,
               abs(transform.a - transform.d) < 0.001 else { return nil }
-        let coverInSurface = cardSurfaceView.convert(coverImageView.bounds, from: coverImageView)
+        let coverSlotView: NSView = shouldAnimateCoverZoomOnHover ? coverClipView : coverImageView
+        let coverInSurface = cardSurfaceView.convert(coverSlotView.bounds, from: coverSlotView)
         let coverInRoot = visualSurface.convert(coverInSurface, to: visualRoot)
         let frameInWindow = view.convert(coverInRoot, to: nil)
-        let radius = coverImageView.layer?.presentation()?.cornerRadius
-            ?? coverImageView.layer?.cornerRadius ?? 0
-        let scale = frameInWindow.width / max(coverImageView.bounds.width, 1)
+        let coverRadius = coverSlotView.layer?.presentation()?.cornerRadius
+            ?? coverSlotView.layer?.cornerRadius ?? 0
+        let containerRadius = containerView.layer?.masksToBounds == true
+            ? (containerView.layer?.presentation()?.cornerRadius ?? containerView.layer?.cornerRadius ?? 0)
+            : 0
+        let radius = coverRadius > 0 ? coverRadius : containerRadius
+        let scale = frameInWindow.width / max(coverSlotView.bounds.width, 1)
         var visibleFrame = frameInWindow.intersection(windowContent.convert(windowContent.visibleRect, to: nil))
         // The reveal needs a visible activation region, not an entirely visible photograph.
         // Keep the full presentation rect for click fractions and intersect actual clipping roots.
-        var ancestor: NSView? = coverImageView
+        var ancestor: NSView? = coverSlotView
         while let current = ancestor {
             guard !current.isHidden, current.alphaValue > 0.01 else { return nil }
             if current is NSClipView || current.layer?.masksToBounds == true,
-               current !== coverImageView, current !== containerView {
+               current !== coverImageView, current !== coverClipView, current !== containerView {
                 let visibleInWindow = current.convert(current.visibleRect, to: nil)
                 visibleFrame = visibleFrame.intersection(visibleInWindow)
             }
@@ -530,6 +667,11 @@ class ExploreGridItem: NSCollectionViewItem {
             cover.preferredContentsGravity = gravity
         } else {
             coverImageView.layer?.contentsGravity = gravity
+        }
+        if let gifOverlay = gifOverlayImageView as? ExploreGridCoverImageView {
+            gifOverlay.preferredContentsGravity = gravity
+        } else {
+            gifOverlayImageView.layer?.contentsGravity = gravity
         }
     }
 
@@ -1286,13 +1428,16 @@ class ExploreGridItem: NSCollectionViewItem {
         isHovered = hovering
         hoverStateDidChange(hovering)
 
-        if animated {
+        if animated && !(isLibraryCard && NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) {
             animateHover(hovering)
         } else {
             removeHoverAnimations()
-            view.layer?.zPosition = hovering ? 100 : 0
+            view.layer?.zPosition = (hovering && (shouldAnimateScaleOnHover || shouldShowShadowOnHover)) ? 100 : 0
             layoutCardFrame()
             applyCardTransform(hovering: hovering)
+            if shouldAnimateCoverZoomOnHover {
+                applyCoverZoom(hovering: hovering)
+            }
             if shouldAnimateBorderOnHover {
                 borderLayer.borderWidth = effectiveHoverBorderWidth(for: hovering)
                 borderLayer.borderColor = effectiveHoverBorderColor(for: hovering).cgColor
@@ -1305,12 +1450,17 @@ class ExploreGridItem: NSCollectionViewItem {
     }
 
     private func animateHover(_ hovering: Bool) {
-        view.layer?.zPosition = hovering ? 100 : 0
+        view.layer?.zPosition = (hovering && (shouldAnimateScaleOnHover || shouldShowShadowOnHover)) ? 100 : 0
         if shouldAnimateScaleOnHover {
             animateCardTransform(hovering: hovering)
         } else {
-            layoutCardFrame()
+            if cardSurfaceView.frame != cardFrame() {
+                layoutCardFrame()
+            }
             applyCardTransform(hovering: false)
+        }
+        if shouldAnimateCoverZoomOnHover {
+            animateCoverZoom(hovering: hovering)
         }
         if shouldAnimateBorderOnHover {
             animateBorderHover(hovering)
@@ -1357,14 +1507,14 @@ class ExploreGridItem: NSCollectionViewItem {
         let widthAnim = CABasicAnimation(keyPath: "borderWidth")
         widthAnim.fromValue = oldWidth
         widthAnim.toValue = targetWidth
-        widthAnim.duration = 0.2
+        widthAnim.duration = isLibraryCard ? 0.12 : 0.2
         widthAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
         borderLayer.add(widthAnim, forKey: "wallpaper-card-hover-borderWidth")
 
         let colorAnim = CABasicAnimation(keyPath: "borderColor")
         colorAnim.fromValue = oldColor
         colorAnim.toValue = targetColor.cgColor
-        colorAnim.duration = 0.2
+        colorAnim.duration = isLibraryCard ? 0.12 : 0.2
         colorAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
         borderLayer.add(colorAnim, forKey: "wallpaper-card-hover-borderColor")
     }
@@ -1391,6 +1541,13 @@ class ExploreGridItem: NSCollectionViewItem {
             layer.bounds = CGRect(origin: .zero, size: frame.size)
         }
         containerView.frame = cardSurfaceView.bounds
+        if !shouldAnimateCoverZoomOnHover {
+            coverClipView.frame = containerView.bounds
+            coverClipView.layer?.cornerRadius = 0
+            if #available(macOS 10.13, *) {
+                coverClipView.layer?.maskedCorners = []
+            }
+        }
         layoutContentFrames()
         syncGIFOverlayFrame()
         borderLayer.frame = cardSurfaceView.bounds
@@ -1398,14 +1555,75 @@ class ExploreGridItem: NSCollectionViewItem {
     }
 
     private func cardTransform(hovering: Bool) -> CATransform3D {
+        if isLibraryCard {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { return CATransform3DIdentity }
+            if libraryPressed { return CATransform3DMakeScale(0.98, 0.98, 1) }
+        }
         guard hovering, shouldAnimateScaleOnHover, hoverScaleFactor > 1 else {
             return CATransform3DIdentity
         }
         return CATransform3DMakeScale(hoverScaleFactor, hoverScaleFactor, 1)
     }
 
+    // MARK: - 库捏合。根视图的 frame 仍归 NSCollectionView，内部表面围绕中心点变换。
+
+    /// 手势接管正在归位的卡片时，读到的是屏幕上这一帧而不是终点。
+    func libraryVisibleFrame(in slot: CGRect) -> CGRect {
+        guard let layer = cardSurfaceView.layer else { return slot }
+        let pose = layer.presentation()?.transform ?? layer.transform
+        let w = slot.width * pose.m11, h = slot.height * pose.m22
+        return CGRect(x: slot.midX + pose.m41 - w / 2, y: slot.midY - pose.m42 - h / 2, width: w, height: h)
+    }
+
+    func clearLibraryZoom() {
+        guard let layer = cardSurfaceView.layer else { return }
+        layer.removeAnimation(forKey: "library-grid-reflow")
+        layer.removeAnimation(forKey: "library-grid-arrival")
+        guard libraryZoomTransform != nil else { return }
+        libraryZoomTransform = nil
+        applyCardTransform(hovering: isHovered)
+    }
+
+    /// slot / from 是翻转后的网格坐标；cardSurface 的父视图 y 轴向上。
+    func showLibraryZoom(from: CGRect?, slot: CGRect, settling: Bool, velocity: CGFloat = 0) {
+        guard let layer = cardSurfaceView.layer, slot.width > 0, slot.height > 0 else { return }
+        layer.removeAnimation(forKey: "wallpaper-card-hover-transform")
+        layer.removeAnimation(forKey: "library-grid-reflow")
+        if settling {
+            libraryZoomTransform = nil
+            applyCardTransform(hovering: isHovered)
+        }
+        guard let from else {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.18
+            fade.toValue = layer.opacity
+            fade.duration = 0.15
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(fade, forKey: "library-grid-arrival")
+            return
+        }
+        var pose = CATransform3DMakeScale(from.width / slot.width, from.height / slot.height, 1)
+        pose.m41 = from.midX - slot.midX
+        pose.m42 = slot.midY - from.midY
+        guard settling else {
+            libraryZoomTransform = pose
+            layer.transform = pose
+            return
+        }
+        guard !CATransform3DEqualToTransform(pose, layer.transform) else { return }
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.mass = 1
+        spring.stiffness = 1024
+        spring.damping = 64
+        spring.initialVelocity = velocity
+        spring.fromValue = NSValue(caTransform3D: pose)
+        spring.toValue = NSValue(caTransform3D: layer.transform)
+        spring.duration = spring.settlingDuration
+        layer.add(spring, forKey: "library-grid-reflow")
+    }
+
     private func applyCardTransform(hovering: Bool) {
-        cardSurfaceView.layer?.transform = cardTransform(hovering: hovering)
+        cardSurfaceView.layer?.transform = libraryZoomTransform ?? cardTransform(hovering: hovering)
     }
 
     private func animateCardTransform(hovering: Bool) {
@@ -1425,13 +1643,94 @@ class ExploreGridItem: NSCollectionViewItem {
         let animation = CABasicAnimation(keyPath: "transform")
         animation.fromValue = currentTransform
         animation.toValue = targetTransform
-        animation.duration = 0.16
+        animation.duration = isLibraryCard ? 0.12 : 0.16
         animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(animation, forKey: "wallpaper-card-hover-transform")
     }
 
+    private static func centeredCoverScaleTransform(size: CGSize, scale: CGFloat) -> CATransform3D {
+        guard scale != 1.0, size.width > 0, size.height > 0 else {
+            return CATransform3DIdentity
+        }
+        var transform = CATransform3DIdentity
+        transform = CATransform3DTranslate(transform, size.width / 2, size.height / 2, 0)
+        transform = CATransform3DScale(transform, scale, scale, 1)
+        transform = CATransform3DTranslate(transform, -size.width / 2, -size.height / 2, 0)
+        return transform
+    }
+
+    private func currentCoverZoomTransform(for size: CGSize) -> CATransform3D {
+        guard shouldAnimateCoverZoomOnHover,
+              isHovered,
+              coverHoverZoomScale > 1,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return CATransform3DIdentity
+        }
+        return Self.centeredCoverScaleTransform(size: size, scale: coverHoverZoomScale)
+    }
+
+    private func resetCoverZoomTransforms() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for zoomView in allCoverZoomViews {
+            zoomView.layer?.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+            zoomView.layer?.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+    }
+
+    private func applyCoverZoom(hovering: Bool) {
+        guard shouldAnimateCoverZoomOnHover else { return }
+        let targetSize = coverClipView.bounds.size
+        let target = (hovering && coverHoverZoomScale > 1 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            ? Self.centeredCoverScaleTransform(size: targetSize, scale: coverHoverZoomScale)
+            : CATransform3DIdentity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for zoomView in allCoverZoomViews {
+            zoomView.layer?.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+            zoomView.layer?.transform = target
+        }
+        CATransaction.commit()
+    }
+
+    private func animateCoverZoom(hovering: Bool) {
+        guard shouldAnimateCoverZoomOnHover else { return }
+        let targetSize = coverClipView.bounds.size
+        guard targetSize.width > 0, targetSize.height > 0,
+              view.window != nil,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            applyCoverZoom(hovering: hovering)
+            return
+        }
+        let target = (hovering && coverHoverZoomScale > 1)
+            ? Self.centeredCoverScaleTransform(size: targetSize, scale: coverHoverZoomScale)
+            : CATransform3DIdentity
+        for zoomView in allCoverZoomViews {
+            guard let layer = zoomView.layer else { continue }
+            let current = layer.presentation()?.transform ?? layer.transform
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+            layer.transform = target
+            CATransaction.commit()
+
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.fromValue = current
+            spring.toValue = target
+            spring.mass = 1.0
+            spring.stiffness = hovering ? 240 : 300
+            spring.damping = hovering ? 24 : 26
+            spring.duration = spring.settlingDuration
+            layer.add(spring, forKey: Self.coverHoverZoomAnimationKey)
+        }
+    }
+
     private func removeHoverAnimations() {
         cardSurfaceView.layer?.removeAnimation(forKey: "wallpaper-card-hover-transform")
+        for zoomView in allCoverZoomViews {
+            zoomView.layer?.removeAnimation(forKey: Self.coverHoverZoomAnimationKey)
+        }
         borderLayer.removeAnimation(forKey: "wallpaper-card-hover-borderWidth")
         borderLayer.removeAnimation(forKey: "wallpaper-card-hover-borderColor")
     }
@@ -1551,10 +1850,17 @@ final class ExploreGridSkeletonCell: ExploreGridItem {
         skeletonStyle = .media
     }
 
-    override func configure(with item: Any, isFavorite: Bool) {
-        guard let style = item as? ExploreGridSkeletonStyle else { return }
-        skeletonStyle = style
-        switch style {
+    override func applyTheme(isLightMode: Bool) {
+        let placeholderBarColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        for layer in [leadingSkeleton, trailingSkeleton, secondaryLeadingSkeleton, secondaryDotSkeleton] {
+            layer.backgroundColor = placeholderBarColor
+        }
+        topTrailingBadgeSkeleton.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        setNormalBorder(
+            width: 1,
+            color: isLightMode ? NSColor.black.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.06)
+        )
+        switch skeletonStyle {
         case .wallpaper, .anime:
             imageSkeletonView.layer?.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.14, blue: 0.19, alpha: 1).cgColor
             bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.46).cgColor
@@ -1562,6 +1868,12 @@ final class ExploreGridSkeletonCell: ExploreGridItem {
             imageSkeletonView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
             bottomBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
         }
+    }
+
+    override func configure(with item: Any, isFavorite: Bool) {
+        guard let style = item as? ExploreGridSkeletonStyle else { return }
+        skeletonStyle = style
+        applyTheme(isLightMode: ArcBackgroundSettings.shared.isLightMode)
         layoutContentFrames()
     }
 

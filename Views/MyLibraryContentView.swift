@@ -6,6 +6,10 @@ import AVFoundation
 // MARK: - Scroll State
 private final class LibraryScrollRuntimeState: ObservableObject {
     var currentOffset: CGFloat = 0
+    var lastWallpaperPrefetchBucket: Int?
+    var wallpaperPrefetchTask: Task<Void, Never>?
+    var lastMediaPrefetchBucket: Int?
+    var lastAnimePrefetchBucket: Int?
     /// 不发布到 SwiftUI，仅记录滚停时应从哪张可见卡继续预取。
     var lastWallpaperItemID: String?
     var lastMediaItemID: String?
@@ -139,6 +143,8 @@ struct MyLibraryContentView: View {
     private let animeFavoriteStore = AnimeFavoriteStore.shared
     @ObservedObject private var animeDownloadStore = AnimeDownloadStore.shared
     @Environment(\.mainTopBarContentPadding) private var mainTopBarContentPadding
+    @Environment(\.themeColors) private var themeColors
+    @Environment(\.arcIsLightMode) private var isLightMode
 
     // 分类筛选
     @State private var selectedContentType: ContentType = .wallpaper
@@ -151,12 +157,13 @@ struct MyLibraryContentView: View {
     // 默认值必须为 var 才会保留在 Swift 自动生成的 memberwise init 参数中。
     var onPrepareCardTransition: ((CardTransitionSource?) -> Void)? = nil
     @State private var animeFavorites: [AnimeSearchResult] = []
+    @State private var animeDownloadGroups: [AnimeDownloadGroupItem]?
 
     // 子标签：收藏 / 已下载
     @State private var selectedSubTab: SubTab = .downloads
     @State private var didRestoreLastLibraryPage = false
     @State private var librarySearchQuery = ""
-    @State private var isLibrarySearchExpanded = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var isLibrarySearchFocused: Bool
     /// 搜索输入期间不要每个字符都同步重配 NSCollectionView。
     @State private var librarySearchDebounce: DispatchWorkItem?
@@ -168,12 +175,23 @@ struct MyLibraryContentView: View {
     @State private var selectedItems = Set<String>()
     /// 本页拖拽排序预期写入的 gridOrderStore revision；-1 表示没有待认领的本地写入。
     @State private var expectedLocalGridOrderRevision = -1
+    private struct LibraryUndo {
+        let order: LibraryOrderUndo
+        let destination: LibraryGridOrderScope?
+        let group: String
+        let count: Int
+    }
+    @State private var libraryUndo: LibraryUndo?
+    @State private var libraryDensity = 0
+    @State private var animeDensity = 0
 
     // MARK: - AppKit 网格状态（2026-09 迁移：NSCollectionView 自滚动 + cell 真复用）
     /// 收藏/排序/选择/当前壁纸标记等「数量不变但内容变化」时递增，强制重配可见 cell。
     @State private var gridReloadToken: Int = 0
-    /// 切子标签/内容类型/进出文件夹时递增，滚回网格顶部。
-    @State private var gridScrollToTopToken: Int = 0
+    /// 非发布的会话索引：目录位置与路径不随每一帧触发 SwiftUI。
+    @State private var gridSession = LibraryGridSession()
+    @State private var quickPreview: CardTransitionSource?
+    @State private var previewClosing = false
     /// tab 切回时强制 AppKit 网格重布局。
     @State private var gridLayoutRefreshToken: Int = 0
 
@@ -215,12 +233,9 @@ struct MyLibraryContentView: View {
     @State private var wallpaperFolderDisplay: [String: FolderDisplayInfo] = [:]
     @State private var mediaFolderDisplay: [String: FolderDisplayInfo] = [:]
     // ⚡ 滚动 prefetch 用的 ID→Index 字典缓存（O(1) 查找替代 firstIndex(where:) O(N)）。
-    @State private var wallpaperIDIndexCache: [String: Int] = [:]
-    @State private var mediaIDIndexCache: [String: Int] = [:]
+    @State private var wallpaperGrid = LibrarySnapshot<AnyWallpaperItem>()
+    @State private var mediaGrid = LibrarySnapshot<AnyMediaItem>()
     @State private var animeIDIndexCache: [String: Int] = [:]
-    @State private var lastWallpaperPrefetchBucket: Int?
-    @State private var lastMediaPrefetchBucket: Int?
-    @State private var lastAnimePrefetchBucket: Int?
     @State private var updateWallpaperDebounce: DispatchWorkItem?
     @State private var updateMediaDebounce: DispatchWorkItem?
     /// 懒构建标记：非当前类型的列表被外部修订时只标脏，切过去/回可见时才重建。
@@ -346,8 +361,11 @@ struct MyLibraryContentView: View {
         let searchableText: String
     }
 
-    /// 文件夹叠图后台预热任务（按 content+subTab 合并，避免快速切换时堆积）
-    @State private var folderPreviewWarmupTask: Task<Void, Never>?
+    /// 文件夹叠图后台预热任务（壁纸/媒体独立，避免互相取消）
+    @State private var wallpaperFolderPreviewWarmupTask: Task<Void, Never>?
+    @State private var mediaFolderPreviewWarmupTask: Task<Void, Never>?
+    /// 当前可见媒体文件夹前 4 张预览涉及的 itemID，用于按需响应后台封面就绪通知。
+    @State private var mediaFolderPreviewItemIDs: Set<String> = []
 
     private enum LastLibraryPageStore {
         private static let contentTypeKey = "my_library_last_content_type_v1"
@@ -487,7 +505,7 @@ struct MyLibraryContentView: View {
         #endif
         // body 拆成三段（根内容 / 事件监听 / 弹窗警告），避免单表达式类型检查超时
         librarySheetsAndAlerts(
-            libraryEventObservers(libraryRootContent)
+            libraryDataObservers(libraryInteractionObservers(libraryEventObservers(libraryRootContent)))
         )
     }
 
@@ -515,33 +533,50 @@ struct MyLibraryContentView: View {
                 .allowsHitTesting(false)
 
             GeometryReader { geometry in
-                let contentWidth = max(0, geometry.size.width - 56)
-                let gridConfig = LibraryGridConfig(contentWidth: contentWidth)
-                let animeGridConfig = AnimeGridConfig(contentWidth: contentWidth)
+                let gutter: CGFloat = 16
+                let contentWidth = max(0, geometry.size.width - 2 * gutter)
+                let gridConfig = LibraryGridConfig(contentWidth: contentWidth, adjustment: libraryDensity)
+                let animeGridConfig = AnimeGridConfig(contentWidth: contentWidth, adjustment: animeDensity)
+                let canDisplayPage = libraryPageAccessible
 
                 VStack(spacing: 0) {
                     // 固定头部
-                    VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
                         mediaHero
                         libraryControlPanel
-                            .padding(.top, 20)
                     }
-                    .padding(.horizontal, 28)
+                    .padding(.horizontal, gutter)
                     .padding(.top, mainTopBarContentPadding)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 16)
 
                     // 2026-09 网格迁移：SwiftUI ScrollView + LazyVGrid → ExploreGridContainer
                     // （NSCollectionView 自滚动 + cell 真复用，与壁纸/媒体探索页同构）。
                     // 面包屑固定在网格上方，不再随内容滚出；滚动位置恢复由容器
                     // restoreScrollToken 接管（替代旧 LibraryScrollObserver）。
                     contentSections(config: gridConfig, animeConfig: animeGridConfig)
-                        .padding(.horizontal, 28)
-                        .padding(.top, 10)
+                        .opacity(canDisplayPage ? 1 : 0)
+                        .allowsHitTesting(canDisplayPage)
+                        .accessibilityHidden(!canDisplayPage)
+                        .padding(.horizontal, gutter)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LibraryWindowAnchor(session: gridSession).frame(width: 0, height: 0))
+        .overlay {
+            if let quickPreview, isVisible, libraryPageAccessible, !isPresentingLibraryModal {
+                LibraryQuickCover(source: quickPreview, localURL: previewImageURL(for: quickPreview.itemID),
+                    session: gridSession, closing: previewClosing, requestClose: { previewClosing = true },
+                    didClose: {
+                        guard self.quickPreview === quickPreview, previewClosing else { return }
+                        self.quickPreview = nil
+                    })
+                    .id(ObjectIdentifier(quickPreview))
+                    // 正常关闭由子视图先收回再移除；重锁/切页/失焦直接销毁，不残留退出画面。
+                    .transition(.identity)
+            }
+        }
         .environmentObject(CurrentWallpaperService.shared)
     }
 
@@ -693,6 +728,7 @@ struct MyLibraryContentView: View {
             ])
         }
         .onAppear {
+            gridSession.isActive = isVisible
             AppLogger.throttled(.error, .general, key: "tabtrace.library.onappear", interval: 2,
                 "[TabTrace] 3.library onAppear | placeholder=\(libraryGridPlaceholderVisible ? 1 : 0) typeLoaded=\(libraryCurrentTypeIsLoaded ? 1 : 0) snapshot=\(helper.librarySnapshotIsArrived ? 1 : 0) connected=\(helper.isConnected ? 1 : 0) requiresApproval=\(helper.requiresApproval ? 1 : 0)")
             startLibrarySnapshotFetchIfPending()
@@ -709,6 +745,9 @@ struct MyLibraryContentView: View {
             scheduleLibraryCoverBackfillIfNeeded()
         }
         .onDisappear {
+            gridSession.isActive = false
+            stopLibraryPrefetchers()
+            quickPreview = nil
             librarySnapshotWatchdog?.cancel()
             librarySnapshotWatchdog = nil
             librarySnapshotRebuildTask?.cancel()
@@ -719,6 +758,10 @@ struct MyLibraryContentView: View {
             librarySearchTask?.cancel()
             coverBackfillDebounce?.cancel()
             coverBackfillDebounce = nil
+            wallpaperFolderPreviewWarmupTask?.cancel()
+            wallpaperFolderPreviewWarmupTask = nil
+            mediaFolderPreviewWarmupTask?.cancel()
+            mediaFolderPreviewWarmupTask = nil
             LibraryCoverBackfillService.shared.cancel(reason: "library-disappear")
         }
         .onReceive(animeFavoriteStore.$favorites) { _ in
@@ -726,16 +769,87 @@ struct MyLibraryContentView: View {
                 await loadAnimeFavorites()
             }
         }
+        .onChange(of: libraryTabKey, initial: true) { _, _ in
+            if selectedContentType == .anime, selectedSubTab == .downloads, animeDownloadGroups == nil {
+                animeDownloadGroups = animeDownloadStore.animeGroups
+            }
+        }
+        .onReceive(animeDownloadStore.$records.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            guard selectedContentType == .anime, selectedSubTab == .downloads else {
+                animeDownloadGroups = nil
+                return
+            }
+            // 缓存按番剧聚合的顺序；同一部番新增一集时组数不变，也要刷新集数和封面。
+            animeDownloadGroups = animeDownloadStore.animeGroups
+            quickPreview = nil
+            gridReloadToken &+= 1
+            syncSelectionWithVisibleItems()
+        }
+    }
+
+    private func libraryInteractionObservers(_ content: some View) -> some View {
+        content
         .onReceive(NotificationCenter.default.publisher(for: .libraryScrollDidBecomeIdle)) { _ in
             guard isVisible else { return }
             resumeLibraryPrefetchAfterScroll()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryMediaThumbnailsDidChange)) { notification in
+            guard selectedContentType == .video,
+                  !currentMediaFolders.isEmpty,
+                  !mediaFolderPreviewItemIDs.isEmpty,
+                  let itemIDs = notification.userInfo?["itemIDs"] as? [String],
+                  itemIDs.contains(where: { mediaFolderPreviewItemIDs.contains($0) }) else { return }
+            refreshMediaFolderDisplayWithoutWarmup()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sceneOfflineBakeThumbnailDidUpdate)) { notification in
+            guard selectedContentType == .video,
+                  !currentMediaFolders.isEmpty,
+                  let updatedItemID = notification.object as? String,
+                  mediaFolderPreviewItemIDs.contains(updatedItemID) else { return }
+            if let key = (notification.userInfo?["thumbnailURL"] as? URL)?.cacheKey {
+                let mediaProcID = GIFAwareMiddleFrameImageProcessor(
+                    targetSize: CGSize(width: 384, height: 384),
+                    scaleFactor: 2
+                ).identifier
+                let folderProcIDs = LibraryFolderGridCell.previewBucketSides.map { side in
+                    GIFAwareMiddleFrameImageProcessor(
+                        targetSize: CGSize(width: side, height: side),
+                        scaleFactor: 1
+                    ).identifier
+                }
+                for cache in [KingfisherManager.shared.cache, LibraryCoverImageCache.imageCache] {
+                    cache.removeImage(forKey: key)
+                    cache.removeImage(forKey: key, processorIdentifier: mediaProcID)
+                    for folderProcID in folderProcIDs {
+                        cache.removeImage(forKey: key, processorIdentifier: folderProcID)
+                    }
+                }
+            }
+            refreshMediaFolderDisplayWithoutWarmup()
+        }
         .onChange(of: librarySearchQuery) { _, _ in
+            quickPreview = nil
             scheduleLibrarySearchUpdate()
         }
+        .onChange(of: gridReloadToken) { _, _ in quickPreview = nil }
+        .onReceive(NotificationCenter.default.publisher(for: .appThemeDidChange)) { _ in
+            gridReloadToken &+= 1
+        }
+        .onReceive(folderStore.$wallpaperFolders.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if selectedContentType == .wallpaper { resetInaccessiblePathIfNeeded() }
+        }
+        .onReceive(folderStore.$mediaFolders.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if selectedContentType == .video { resetInaccessiblePathIfNeeded() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+            if notification.object as? NSWindow === gridSession.hostView?.window { quickPreview = nil }
+        }
         .onChange(of: isVisible) { _, visible in
+            gridSession.isActive = visible
             if !visible {
-                isLibrarySearchExpanded = false
+                stopLibraryPrefetchers()
+                quickPreview = nil
+                isLibrarySearchFocused = false
                 persistLastLibraryPage()
             } else {
                 restoreLastLibraryPageIfNeeded()
@@ -749,17 +863,21 @@ struct MyLibraryContentView: View {
         }
         // AppKit 网格「数量不变但内容变化」的重配触发器
         .onChange(of: isEditing) { _, _ in
-            gridReloadToken &+= 1
-        }
-        .onChange(of: selectedItems) { _, _ in
+            if !isEditing { _ = gridSession.coordinator?.dismissLibraryFocus() }
             gridReloadToken &+= 1
         }
         .onChange(of: activeWallpaperRevision) { _, _ in
             gridReloadToken &+= 1
         }
         .onChange(of: folderUnlockRevision) { _, _ in
+            quickPreview = nil
+            resetInaccessiblePathIfNeeded()
             gridReloadToken &+= 1
         }
+    }
+
+    private func libraryDataObservers(_ content: some View) -> some View {
+        content
         // ViewModel 不再 @ObservedObject：用 publisher 只听库内容 revision
         .onReceive(viewModel.$libraryContentRevision) { _ in
             if selectedContentType == .wallpaper || selectedContentType == .anime {
@@ -798,15 +916,7 @@ struct MyLibraryContentView: View {
         }
         .onChange(of: selectedSubTab) { _, _ in
             persistLastLibraryPage()
-            // 切换子标签时重置文件夹导航和滚动位置
-            savedLibraryScrollOffset = -1
-            currentWallpaperFolderID = nil
-            currentMediaFolderID = nil
-            wallpaperFolderStack.removeAll()
-            mediaFolderStack.removeAll()
-            isEditing = false
-            selectedItems.removeAll()
-            gridScrollToTopToken &+= 1
+            restoreLibraryPath()
             rebuildCurrentLibraryLists(reason: "subtab-switch")
             if selectedContentType == .anime {
                 gridReloadToken &+= 1
@@ -849,15 +959,7 @@ struct MyLibraryContentView: View {
         }
         .onChange(of: selectedContentType) { _, _ in
             persistLastLibraryPage()
-            // 切换内容类型时重置编辑状态、文件夹导航和滚动位置
-            savedLibraryScrollOffset = -1
-            isEditing = false
-            selectedItems.removeAll()
-            currentWallpaperFolderID = nil
-            currentMediaFolderID = nil
-            wallpaperFolderStack.removeAll()
-            mediaFolderStack.removeAll()
-            gridScrollToTopToken &+= 1
+            restoreLibraryPath()
             rebuildCurrentLibraryLists(reason: "content-type-switch")
         }
     }
@@ -1053,7 +1155,7 @@ struct MyLibraryContentView: View {
     private func loadAnimeFavorites() async {
         let favorites = animeFavoriteStore.allFavorites
         let progressStore = AnimeProgressStore.shared
-        lastAnimePrefetchBucket = nil
+        libraryScrollRuntimeState.lastAnimePrefetchBucket = nil
         animeFavorites = favorites.map { favorite in
             // 尝试从进度存储中获取观看信息
             let summary = progressStore.animeSummaries[favorite.id]
@@ -1138,6 +1240,7 @@ struct MyLibraryContentView: View {
         wallpaperContext.removeAll()
         mediaContext.removeAll()
         animeFavorites.removeAll()
+        animeDownloadGroups = nil
         librarySearchTask?.cancel()
         librarySearchDebounce?.cancel()
         librarySearchGeneration &+= 1
@@ -1149,8 +1252,17 @@ struct MyLibraryContentView: View {
         mediaSearchEntries.removeAll()
         wallpaperFolderDisplay.removeAll()
         mediaFolderDisplay.removeAll()
-        wallpaperIDIndexCache.removeAll()
-        mediaIDIndexCache.removeAll()
+        mediaFolderPreviewItemIDs.removeAll()
+        wallpaperFolderPreviewWarmupTask?.cancel()
+        wallpaperFolderPreviewWarmupTask = nil
+        mediaFolderPreviewWarmupTask?.cancel()
+        mediaFolderPreviewWarmupTask = nil
+        wallpaperGrid = .init()
+        mediaGrid = .init()
+        gridSession.anchors.removeAll()
+        gridSession.paths.removeAll()
+        libraryUndo = nil
+        quickPreview = nil
         animeIDIndexCache.removeAll()
         currentWallpaperFolderID = nil
         currentMediaFolderID = nil
@@ -1160,13 +1272,15 @@ struct MyLibraryContentView: View {
         isEditing = false
         showNewFolderSheet = false
         newFolderName = ""
-        lastWallpaperPrefetchBucket = nil
-        lastMediaPrefetchBucket = nil
-        lastAnimePrefetchBucket = nil
+        libraryScrollRuntimeState.lastWallpaperPrefetchBucket = nil
+        libraryScrollRuntimeState.lastMediaPrefetchBucket = nil
+        libraryScrollRuntimeState.lastAnimePrefetchBucket = nil
         stopLibraryPrefetchers()
     }
 
     private func stopLibraryPrefetchers() {
+        libraryScrollRuntimeState.wallpaperPrefetchTask?.cancel()
+        libraryScrollRuntimeState.wallpaperPrefetchTask = nil
         ForegroundPrefetchManager.shared.stop(namespace: wallpaperPrefetchNamespace)
         ForegroundPrefetchManager.shared.stop(namespace: mediaPrefetchNamespace)
         ForegroundPrefetchManager.shared.stop(namespace: animePrefetchNamespace)
@@ -1180,26 +1294,24 @@ struct MyLibraryContentView: View {
         LibraryScrollHoverGate.shared.noteScrollActivity()
         // 刚进入滚动：立刻停掉正在进行的 Kingfisher 预取（不写 @State）
         if !wasScrolling {
-            ForegroundPrefetchManager.shared.stop(namespace: wallpaperPrefetchNamespace)
-            ForegroundPrefetchManager.shared.stop(namespace: mediaPrefetchNamespace)
-            ForegroundPrefetchManager.shared.stop(namespace: animePrefetchNamespace)
+            libraryScrollRuntimeState.lastWallpaperPrefetchBucket = nil
+            stopLibraryPrefetchers()
         }
     }
 
     private var mediaHero: some View {
-        HStack(alignment: .bottom) {
+        HStack(spacing: 14) {
             Text(t("my.media.library"))
-                .font(.system(size: 42, weight: .bold, design: .serif))
-                .foregroundStyle(.white.opacity(0.96))
-
-            Spacer()
-
-            let (count, icon, color, key) = heroBadgeInfo
-            SettingsStatusBadge(
-                title: "\(count) \(t(key))",
-                systemImage: icon,
-                color: color
-            )
+                .font(.system(size: 32, weight: .bold, design: .serif))
+                .tracking(-0.5)
+                .foregroundStyle(themeColors.textPrimary)
+                .lineLimit(1).minimumScaleFactor(0.65)
+            Text("\(heroBadgeInfo.count.formatted()) \(t("library.countUnit"))")
+                .font(.system(size: 15)).foregroundStyle(themeColors.textSecondary)
+                .monospacedDigit().fixedSize()
+                .help("\(heroBadgeInfo.count) \(t(heroBadgeInfo.key))")
+            Spacer(minLength: 0)
+            librarySearchControl
         }
     }
 
@@ -1238,29 +1350,27 @@ struct MyLibraryContentView: View {
     }
 
     private var libraryControlPanel: some View {
-        let tint = activeLibraryTint
-
-        return HStack(alignment: .center, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                ContentTypePicker(selected: $selectedContentType)
-                librarySearchControl
-
-                // 动漫也有收藏/下载两个子页
-                subTabDropdown
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                categoryControls.fixedSize()
+                Spacer(minLength: 8)
+                libraryToolbarActions(tint: activeLibraryTint).fixedSize()
             }
-
-            Spacer(minLength: 0)
-
-            HStack(alignment: .center, spacing: 10) {
-                if selectedContentType == .wallpaper {
-                    wallpaperRatioPicker(color: tint)
-                }
-
-                libraryToolbarActions(tint: tint)
+            VStack(alignment: .leading, spacing: 8) {
+                categoryControls
+                ScrollView(.horizontal) { libraryToolbarActions(tint: activeLibraryTint) }
+                    .scrollIndicators(.hidden).fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassContainer(spacing: 12)
+    }
+
+    private var categoryControls: some View {
+        HStack(spacing: 14) {
+            ContentTypePicker(selected: $selectedContentType)
+            Divider().frame(height: 18)
+            subTabDropdown
+        }
     }
 
     // MARK: - Content Sections
@@ -1281,13 +1391,15 @@ struct MyLibraryContentView: View {
         LibraryFolderTransition(
             pageID: "wallpaper/\(selectedSubTab.rawValue)/\(currentWallpaperFolderID ?? "root")",
             navigation: folderNavigation,
-            isVisible: isVisible
+            isVisible: isVisible,
+            allowsSnapshot: allowsLibrarySnapshot(type: .wallpaper, containsLockedFolder: wallpaperGrid.containsLockedFolder)
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 // 文件夹导航面包屑与内容同层进退；固定工具栏不参与过渡。
                 folderBreadcrumb(
                     folderStack: wallpaperFolderStack,
-                    isInFolder: currentWallpaperFolderID != nil,
+                    currentID: currentWallpaperFolderID,
+                    type: .wallpaper,
                     onBack: popWallpaperFolder,
                     onRoot: { navigateToWallpaperFolder(nil) },
                     onAdd: { showAddToFolderSheet = true }
@@ -1313,7 +1425,8 @@ struct MyLibraryContentView: View {
 
     /// 壁纸网格（文件夹 + 壁纸混排，NSCollectionView cell 复用）
     private func wallpaperGridContainer(config: LibraryGridConfig) -> some View {
-        let entries = orderedWallpaperGridItems
+        let entries = wallpaperGrid.entries
+        let index = wallpaperGrid.index
         let folderDisplay = wallpaperFolderDisplay
         let editing = isEditing
         let selection = selectedItems
@@ -1357,7 +1470,7 @@ struct MyLibraryContentView: View {
                 return LibraryFolderGridCell.self
             },
             additionalCellClasses: [LibraryFolderGridCell.self],
-            gridSpacing: 16,
+            gridSpacing: config.spacing,
             onSelect: { idx in
                 guard idx < entries.count else { return }
                 switch entries[idx] {
@@ -1390,7 +1503,6 @@ struct MyLibraryContentView: View {
                 handleLibraryScroll(offset)
             },
             onReachBottom: {},
-            scrollToTopToken: gridScrollToTopToken,
             restoreScrollToken: libraryScrollRestoreToken,
             restoreScrollOffset: savedLibraryScrollOffset,
             reloadToken: gridReloadToken,
@@ -1407,10 +1519,7 @@ struct MyLibraryContentView: View {
             },
             onValidateReorderDrop: { payloads, _ in
                 guard isEditing else { return false }
-                // 拖拽 hover 期间每次鼠标移动都会走这里。不调 currentItemIDs（它会重新取文件夹、
-                // 重新排序）；直接用渲染时已算好的集合，只做一次 Set 构建。
-                let availableIDs = Set(entries.map(\.id))
-                return LibraryDragPayload.ids(from: payloads).contains { availableIDs.contains($0) }
+                return LibraryDragPayload.ids(from: payloads).contains { index.positions[$0] != nil }
             },
             onPerformReorderDrop: { payloads, targetIndex in
                 let targetID: String? = targetIndex < entries.count ? entries[targetIndex].id : nil
@@ -1418,7 +1527,8 @@ struct MyLibraryContentView: View {
             },
             itemIdentifier: { idx in
                 idx < entries.count ? entries[idx].id : ""
-            }
+            },
+            library: libraryPresentation(index, page: wallpaperGrid.page)
         )
     }
 
@@ -1464,13 +1574,7 @@ struct MyLibraryContentView: View {
             if currentWallpaperFolderID != nil {
                 menuEntries.append(
                     .item(title: t("remove.from.folder"), icon: "folder.badge.minus", destructive: false) {
-                        gridOrderStore.removeIDs([item.id], from: currentGridOrderScope)
-                        folderStore.moveWallpaperToFolder(
-                            wallpaperID: item.id,
-                            folderID: nil,
-                            scope: currentWallpaperFolderScope
-                        )
-                        updateWallpaperItems()
+                        moveWallpapersToFolder(ids: [item.id], folderID: nil)
                     }
                 )
             }
@@ -1505,9 +1609,9 @@ struct MyLibraryContentView: View {
                 || isActiveWallpaperURL(item.wallpaper.fullImageURL),
             accent: accent,
             makeMenuEntries: menuProvider,
-            isCardTransitionAllowed: {
+            isCardTransitionAllowed: { [folderID = currentWallpaperFolderID] in
                 libraryCardTransitionContentIsUnlocked(
-                    folderID: currentWallpaperFolderID, contentType: .wallpaper
+                    folderID: folderID, contentType: .wallpaper
                 )
             }
         )
@@ -1552,6 +1656,7 @@ struct MyLibraryContentView: View {
         )
         menuEntries.append(
             .item(title: t("disband.folder"), icon: "folder.badge.minus", destructive: true) {
+                libraryUndo = nil
                 folderStore.deleteFolder(id: folder.id, contentType: .wallpaper)
                 gridOrderStore.removeIDs(["folder_\(folder.id)"], from: currentGridOrderScope)
                 updateWallpaperItems()
@@ -1565,6 +1670,8 @@ struct MyLibraryContentView: View {
 
         return LibraryFolderCellModel(
             folder: folder,
+            isEditing: isEditing,
+            isSelected: selectedItems.contains("folder_" + folder.id),
             previewURLs: display?.previewURLs ?? [],
             itemCount: display?.itemCount ?? 0,
             isUnlocked: isUnlocked,
@@ -1578,6 +1685,115 @@ struct MyLibraryContentView: View {
         )
     }
 
+    private var libraryTabKey: String { selectedContentType.rawValue + "/" + selectedSubTab.rawValue }
+
+    private func libraryPresentation(_ index: LibraryGridIndex, page: LibraryGridPage? = nil) -> LibraryGridPresentation {
+        let shown = page ?? LibraryGridPage(scope: libraryTabKey, query: trimmedLibrarySearchQuery)
+        let anime = selectedContentType == .anime
+        return LibraryGridPresentation(index: index, selection: selectedItems, page: shown, session: gridSession,
+            acceptsInput: {
+                guard libraryPathAccessible, !libraryGridPlaceholderVisible, !isPresentingLibraryModal,
+                      quickPreview == nil, shown.query == trimmedLibrarySearchQuery else { return false }
+                switch selectedContentType {
+                case .wallpaper: return wallpaperGrid.index === index && shown.scope == currentGridOrderScope.storageKey
+                case .video: return mediaGrid.index === index && shown.scope == currentGridOrderScope.storageKey
+                case .anime: return shown.scope == libraryTabKey && index.ids == currentItemIDs
+                }
+            }, select: { ids, toggle, additive in
+                guard !ids.isEmpty else { return }
+                isEditing = true
+                if toggle { selectedItems.formSymmetricDifference(ids) }
+                else if additive { selectedItems.formUnion(ids) }
+                else { selectedItems = ids }
+            }, densityLimits: { width in
+                let low = LibraryGridDensity.columns(width: width, adjustment: -3, anime: anime)
+                let high = LibraryGridDensity.columns(width: width, adjustment: 3, anime: anime)
+                return low...high
+            }, allowsPinch: {
+                !isLibrarySearchFocused && !GuideEngine.shared.isTourActive && !CropAdjustOverlayController.shared.isAdjusting
+            }, changeDensity: { delta in
+                guard !isLibrarySearchFocused, !GuideEngine.shared.isTourActive,
+                      !CropAdjustOverlayController.shared.isAdjusting,
+                      let grid = gridSession.coordinator, let current = grid.parent.gridColumnCount else { return false }
+                guard let next = LibraryGridDensity.nextAdjustment(width: grid.parent.layoutWidth, current: current,
+                                                                  delta: delta, anime: anime) else { return false }
+                if anime { animeDensity = next } else { libraryDensity = next }
+                return true
+            })
+    }
+
+    private func validLibraryPath(_ path: [String], type: LibraryFolder.FolderContentType) -> Bool {
+        var parent: String?
+        let collection: LibraryFolder.FolderCollection = selectedSubTab == .favorites ? .favorites : .downloads
+        for id in path {
+            guard let folder = folderStore.folder(withID: id, contentType: type), folder.collection == collection,
+                  folder.parentFolderID == parent, !folder.isLocked || FolderLockService.shared.isFolderUnlocked(id)
+            else { return false }
+            parent = id
+        }
+        return true
+    }
+
+    private var activeFolderPath: [String] {
+        switch selectedContentType {
+        case .wallpaper: return wallpaperFolderStack + [currentWallpaperFolderID].compactMap { $0 }
+        case .video: return mediaFolderStack + [currentMediaFolderID].compactMap { $0 }
+        case .anime: return []
+        }
+    }
+
+    private var libraryPathAccessible: Bool {
+        validLibraryPath(activeFolderPath, type: selectedContentType == .video ? .media : .wallpaper)
+    }
+
+    /// 切换分类时 SwiftUI 会先交出新路径，再收到该路径的快照。不可沿用上一个目录的卡片。
+    private var libraryPageAccessible: Bool {
+        guard libraryPathAccessible else { return false }
+        switch selectedContentType {
+        case .wallpaper: return wallpaperGrid.page.scope.isEmpty || wallpaperGrid.page.scope == currentGridOrderScope.storageKey
+        case .video: return mediaGrid.page.scope.isEmpty || mediaGrid.page.scope == currentGridOrderScope.storageKey
+        case .anime: return true
+        }
+    }
+
+    private func allowsLibrarySnapshot(type: LibraryFolder.FolderContentType, containsLockedFolder: Bool) -> Bool {
+        // 用户已临时解锁也不把受保护内容烘进离场位图；实时页面仍保留进退动画。
+        !containsLockedFolder && libraryPageAccessible && activeFolderPath.allSatisfy {
+            folderStore.folder(withID: $0, contentType: type)?.isLocked == false
+        }
+    }
+
+    private func resetInaccessiblePathIfNeeded() {
+        guard !libraryPathAccessible else { return }
+        gridSession.paths[libraryTabKey] = nil
+        restoreLibraryPath()
+        rebuildCurrentLibraryLists(reason: "invalid-or-relocked-path")
+    }
+
+    private func restoreLibraryPath() {
+        quickPreview = nil
+        savedLibraryScrollOffset = -1
+        isEditing = false
+        selectedItems.removeAll()
+        folderNavigation.suppressAnimation()
+        currentWallpaperFolderID = nil
+        currentMediaFolderID = nil
+        wallpaperFolderStack.removeAll()
+        mediaFolderStack.removeAll()
+        guard let path = gridSession.paths[libraryTabKey], let id = path.last else { return }
+        guard validLibraryPath(path, type: selectedContentType == .video ? .media : .wallpaper) else {
+            gridSession.paths[libraryTabKey] = nil
+            return
+        }
+        if selectedContentType == .wallpaper {
+            currentWallpaperFolderID = id
+            wallpaperFolderStack = Array(path.dropLast())
+        } else if selectedContentType == .video {
+            currentMediaFolderID = id
+            mediaFolderStack = Array(path.dropLast())
+        }
+    }
+
     private func navigateToWallpaperFolder(_ folderID: String?) {
         guard currentWallpaperFolderID != folderID else { return }
         folderNavigation.move(folderID == nil ? .backward : .forward)
@@ -1587,7 +1803,7 @@ struct MyLibraryContentView: View {
             wallpaperFolderStack.append(current)
         }
         currentWallpaperFolderID = folderID
-        gridScrollToTopToken &+= 1
+        gridSession.paths[libraryTabKey] = activeFolderPath
         updateWallpaperItems()
     }
 
@@ -1595,13 +1811,20 @@ struct MyLibraryContentView: View {
         guard currentWallpaperFolderID != nil else { return }
         folderNavigation.move(.backward)
         currentWallpaperFolderID = wallpaperFolderStack.popLast()
-        gridScrollToTopToken &+= 1
+        gridSession.paths[libraryTabKey] = activeFolderPath
         updateWallpaperItems()
     }
 
     /// Esc navigates up one folder level. Keep the focused search field's own Esc behavior intact.
     private func handleEscapeKey() -> Bool {
-        guard isVisible, !isLibrarySearchFocused else { return false }
+        guard gridSession.isActive, !isLibrarySearchFocused else { return false }
+        if quickPreview != nil { previewClosing = true; return true }
+        if isEditing {
+            selectedItems.removeAll()
+            isEditing = false
+            return true
+        }
+        if gridSession.coordinator?.dismissLibraryFocus() == true { return true }
 
         switch selectedContentType {
         case .wallpaper:
@@ -1660,17 +1883,93 @@ struct MyLibraryContentView: View {
         guard folderBackKeyboardMonitor == nil else { return }
 
         folderBackKeyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
-            guard NSApp.isActive,
-                  event.window?.isKeyWindow == true,
-                  event.keyCode == 53,
-                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-                  !CropAdjustOverlayController.shared.isAdjusting,
-                  !self.isPresentingLibraryModal else {
-                return event
-            }
-
-            return self.handleEscapeKey() ? nil : event
+            handleLibraryKey(event) ? nil : event
         }
+    }
+
+    private func previewImageURL(for id: String) -> URL? {
+        let rasterExtensions: Set<String> = ["jpeg", "jpg", "webp", "png", "heic", "avif"]
+        switch selectedContentType {
+        case .wallpaper:
+            guard let position = wallpaperGrid.index.positions[id],
+                  case .item(let item) = wallpaperGrid.entries[position], !item.wallpaper.isPixivManga,
+                  let url = item.localFileURL, url.isFileURL,
+                  rasterExtensions.contains(url.pathExtension.lowercased()) else { return nil }
+            return url
+        case .video:
+            let item: AnyMediaItem?
+            if let position = mediaGrid.index.positions[id],
+               case .item(let matched) = mediaGrid.entries[position] {
+                item = matched
+            } else {
+                item = mediaGrid.orderedItems.first { $0.mediaItem.id == id }
+            }
+            guard let item else { return nil }
+            if let local = item.localFileURL, local.isFileURL,
+               rasterExtensions.contains(local.pathExtension.lowercased()) {
+                return local
+            }
+            if let cached = LibraryMediaThumbnailCache.shared.cachedResolution(
+                for: item.mediaItem, localFileURL: item.localFileURL
+            )?.thumbnailURL,
+               cached.isFileURL,
+               rasterExtensions.contains(cached.pathExtension.lowercased()) {
+                return cached
+            }
+            return nil
+        case .anime:
+            return nil
+        }
+    }
+
+    private func handleLibraryKey(_ event: NSEvent) -> Bool {
+        let grid = gridSession.coordinator
+        guard gridSession.isActive, NSApp.isActive, let window = event.window, window.isKeyWindow,
+              window === gridSession.hostView?.window, window.attachedSheet == nil,
+              !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+              !isLibrarySearchFocused, !isPresentingLibraryModal, !GuideEngine.shared.isTourActive,
+              !CropAdjustOverlayController.shared.isAdjusting, grid?.libraryInteractionInProgress != true,
+              libraryPageAccessible else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if quickPreview != nil {
+            guard modifiers.isEmpty else { return false }
+            if !event.isARepeat {
+                if event.keyCode == 49 { previewClosing.toggle() }
+                if event.keyCode == 53 { previewClosing = true }
+            }
+            return true
+        }
+        if modifiers == [.command] {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "f": isLibrarySearchFocused = true; return true
+            case "z": return event.isARepeat || undoLibraryChange()
+            case "a":
+                guard !libraryGridPlaceholderVisible, !currentItemIDs.isEmpty else { return false }
+                isEditing = true
+                selectedItems = Set(currentItemIDs)
+                return true
+            default: return false
+            }
+        }
+        if modifiers.isEmpty, event.keyCode == 53 { return event.isARepeat || handleEscapeKey() }
+        guard let grid, modifiers.isEmpty || modifiers == [.shift], !libraryGridPlaceholderVisible else { return false }
+        let columns = grid.parent.gridColumnCount ?? 1
+        let delta: Int
+        switch event.keyCode {
+        case 123: delta = -1
+        case 124: delta = 1
+        case 125: delta = columns
+        case 126: delta = -columns
+        case 36, 76: return modifiers.isEmpty && (event.isARepeat || grid.openLibraryFocus())
+        case 49 where modifiers.isEmpty && !isEditing:
+            if !event.isARepeat {
+                previewClosing = false
+                quickPreview = grid.libraryPreview()
+            }
+            return true
+        default: return false
+        }
+        return grid.moveLibraryFocus(delta: delta, extending: modifiers.contains(.shift))
     }
 
     private func unregisterFolderBackKeyboardHandler() {
@@ -1683,7 +1982,8 @@ struct MyLibraryContentView: View {
 
     /// 当前是否处于某个文件夹内（壁纸或媒体）
     private var isInAnyFolder: Bool {
-        isVisible && (currentWallpaperFolderID != nil || currentMediaFolderID != nil)
+        gridSession.isActive && quickPreview == nil && !isPresentingLibraryModal &&
+            (currentWallpaperFolderID != nil || currentMediaFolderID != nil)
     }
 
     /// 注册共享滚动事件路由：详情页的优先级更高，避免返回详情时同时退出后台文件夹。
@@ -1741,18 +2041,19 @@ struct MyLibraryContentView: View {
         moveTargetFolders(contentType: .media, excluding: currentMediaFolderID)
     }
 
-    private func moveWallpapersToFolder(ids: [String], folderID: String) {
+    private func moveWallpapersToFolder(ids: [String], folderID: String?, fromRoot: Bool = false) {
         // 空字符串不是合法文件夹 ID，统一视为根目录 nil，避免写入 "" 后变成“幽灵归属”
         let normalizedFolderID = WallpaperLibraryService.normalizedFolderID(folderID)
         // 「全选」会连文件夹卡一起选中，但文件夹不能被收纳进文件夹（本 App 不做嵌套）：
         // 过滤掉，顺带避免 gridOrderStore 连带清掉文件夹自己的排序记录。
-        let itemIDs = ids.filter { !$0.hasPrefix("folder_") }
+        guard selectedContentType == .wallpaper,
+              let move = prepareMove(ids, to: normalizedFolderID, fromRoot: fromRoot) else { return }
+        let itemIDs = move.ids
         AppLogger.debug(.grid, "[DragDiag] 壁纸拖入文件夹", metadata: [
             "folderID": normalizedFolderID ?? "<根目录>",
             "movedItems": itemIDs.count,
             "skippedFolders": ids.count - itemIDs.count
         ])
-        gridOrderStore.removeIDs(Set(itemIDs), from: currentGridOrderScope)
         let scope = currentWallpaperFolderScope
         let unifiedByID: [String: UnifiedLocalWallpaper] = Dictionary(
             uniqueKeysWithValues: viewModel.allLocalWallpapers.map { ($0.id, $0) }
@@ -1770,6 +2071,7 @@ struct MyLibraryContentView: View {
                 wallpaperID: id,
                 folderID: normalizedFolderID,
                 scope: scope,
+                undoGroup: move.group,
                 fallback: fallback
             )
         }
@@ -1902,26 +2204,17 @@ struct MyLibraryContentView: View {
                     matchingTask.cancel()
                 })
 
-                guard !Task.isCancelled, generation == librarySearchGeneration else { return }
+                guard !Task.isCancelled, generation == librarySearchGeneration,
+                      contentType == selectedContentType else { return }
                 switch contentType {
                 case .wallpaper:
                     wallpaperItems = matchingIndices.map { wallpaperSearchBaseItems[$0] }
-                    var idMap: [String: Int] = [:]
-                    idMap.reserveCapacity(wallpaperItems.count)
-                    for (index, item) in wallpaperItems.enumerated() {
-                        idMap[item.id] = index
-                    }
-                    wallpaperIDIndexCache = idMap
+                    rebuildWallpaperGrid()
                     gridReloadToken &+= 1
                     refreshWallpaperFolderDisplay()
                 case .video:
                     mediaItems = matchingIndices.map { mediaSearchBaseItems[$0] }
-                    var idMap: [String: Int] = [:]
-                    idMap.reserveCapacity(mediaItems.count)
-                    for (index, item) in mediaItems.enumerated() {
-                        idMap[item.id] = index
-                    }
-                    mediaIDIndexCache = idMap
+                    rebuildMediaGrid()
                     gridReloadToken &+= 1
                     refreshMediaFolderDisplay()
                 case .anime:
@@ -1940,11 +2233,17 @@ struct MyLibraryContentView: View {
         let service = CurrentWallpaperService.shared
         let paths = service.activeFilePaths
         let urls = service.activeURLStrings
+        var changed = false
         if paths != activeWallpaperFilePaths {
             activeWallpaperFilePaths = paths
+            changed = true
         }
         if urls != activeWallpaperURLStrings {
             activeWallpaperURLStrings = urls
+            changed = true
+        }
+        if changed {
+            activeWallpaperRevision &+= 1
         }
     }
 
@@ -1972,10 +2271,10 @@ struct MyLibraryContentView: View {
     }
 
     private func updateWallpaperItems() {
+        if selectedContentType == .wallpaper, !libraryPathAccessible { restoreLibraryPath() }
         let updateStart = Date()
         librarySearchTask?.cancel()
         librarySearchGeneration &+= 1
-        lastWallpaperPrefetchBucket = nil
         let baseItems: [AnyWallpaperItem]
         switch selectedSubTab {
         case .favorites:
@@ -2021,11 +2320,7 @@ struct MyLibraryContentView: View {
             let query = trimmedLibrarySearchQuery
             wallpaperItems = wallpaperItems.filter { matchesLibrarySearch(for: $0, query: query) }
         }
-        // ⚡ prefetch 用的 ID→Index 缓存与 wallpaperItems 同步刷新
-        var idMap: [String: Int] = [:]
-        idMap.reserveCapacity(wallpaperItems.count)
-        for (idx, item) in wallpaperItems.enumerated() { idMap[item.id] = idx }
-        wallpaperIDIndexCache = idMap
+        rebuildWallpaperGrid(allItemIDs: baseItems.map(\.id))
         gridReloadToken &+= 1
         refreshWallpaperFolderDisplay()
         // 当前页的就绪状态只能由当前分类更新；非当前重建不能撤回或提前放行骨架。
@@ -2039,38 +2334,52 @@ struct MyLibraryContentView: View {
             "[TabTrace] 4.updateWallpaperItems | ms=\(Int(Date().timeIntervalSince(updateStart) * 1000)) items=\(wallpaperItems.count) folders=\(currentWallpaperFolders.count) built=\(libraryCurrentPageIsBuilt ? 1 : 0)")
     }
 
-    private var orderedWallpaperGridItems: [LibraryGridEntry<AnyWallpaperItem>] {
-        let entries = currentWallpaperFolders.map { LibraryGridEntry<AnyWallpaperItem>.folder($0) }
-            + wallpaperItems.map { LibraryGridEntry<AnyWallpaperItem>.item($0) }
-        return orderedGridEntries(entries)
+    private func rebuildWallpaperGrid(allItemIDs: [String]? = nil) {
+        libraryScrollRuntimeState.lastWallpaperPrefetchBucket = nil
+        wallpaperGrid = makeSnapshot(items: wallpaperItems, type: .wallpaper,
+                                     allItemIDs: allItemIDs ?? wallpaperGrid.allItemIDs)
+    }
+
+    private func rebuildMediaGrid(allItemIDs: [String]? = nil) {
+        libraryScrollRuntimeState.lastMediaPrefetchBucket = nil
+        mediaGrid = makeSnapshot(items: mediaItems, type: .media,
+                                 allItemIDs: allItemIDs ?? mediaGrid.allItemIDs)
+    }
+
+    private func makeSnapshot<Item>(items: [Item], type: LibraryFolder.FolderContentType,
+                                    allItemIDs: [String]) -> LibrarySnapshot<Item> {
+        let scope = LibraryGridOrderScope(content: type == .wallpaper ? .wallpaper : .media,
+            collection: selectedSubTab == .favorites ? .favorites : .downloads,
+            parentFolderID: type == .wallpaper ? currentWallpaperFolderID : currentMediaFolderID)
+        let folders = folderStore.folders(for: type, parentID: scope.parentFolderID,
+            collection: selectedSubTab == .favorites ? .favorites : .downloads)
+        let query = trimmedLibrarySearchQuery
+        let visible = query.isEmpty ? folders : folders.filter { matchesLibrarySearch(for: $0, query: query) }
+        let allIDs = folders.map { "folder_" + $0.id } + allItemIDs
+        let order = gridOrderStore.orderedIDs(for: allIDs, scope: scope)
+        let page = LibraryGridPage(scope: scope.storageKey, filter: type == .wallpaper ? wallpaperRatioFilter.rawValue : "", query: query)
+        return LibrarySnapshot(items: items, folders: visible, allItemIDs: allItemIDs, order: order,
+                               page: page, orderRevision: gridOrderStore.revision)
     }
 
     /// 当前内容类型下可选中的项目总数（用于全选/取消全选判断）
     private var selectableItemCount: Int {
         switch selectedContentType {
         case .wallpaper:
-            return wallpaperItems.count + currentWallpaperFolders.count
+            return wallpaperGrid.entries.count
         case .video:
-            return mediaItems.count + currentMediaFolders.count
+            return mediaGrid.entries.count
         case .anime:
             return selectedSubTab == .downloads ? currentAnimeDownloadItems.count : currentAnimeItems.count
         }
     }
 
     private var currentWallpaperFolders: [LibraryFolder] {
-        let collection: LibraryFolder.FolderCollection = selectedSubTab == .favorites ? .favorites : .downloads
-        let folders = folderStore.folders(for: .wallpaper, parentID: currentWallpaperFolderID, collection: collection)
-        guard hasActiveLibrarySearch else { return folders }
-        let query = trimmedLibrarySearchQuery
-        return folders.filter { matchesLibrarySearch(for: $0, query: query) }
+        wallpaperGrid.folders
     }
 
     private var currentMediaFolders: [LibraryFolder] {
-        let collection: LibraryFolder.FolderCollection = selectedSubTab == .favorites ? .favorites : .downloads
-        let folders = folderStore.folders(for: .media, parentID: currentMediaFolderID, collection: collection)
-        guard hasActiveLibrarySearch else { return folders }
-        let query = trimmedLibrarySearchQuery
-        return folders.filter { matchesLibrarySearch(for: $0, query: query) }
+        mediaGrid.folders
     }
 
     /// 可添加到文件夹的壁纸（不在任何文件夹中的根目录壁纸）
@@ -2116,10 +2425,10 @@ struct MyLibraryContentView: View {
     }
 
     private func updateMediaItems() {
+        if selectedContentType == .video, !libraryPathAccessible { restoreLibraryPath() }
         let updateStart = Date()
         librarySearchTask?.cancel()
         librarySearchGeneration &+= 1
-        lastMediaPrefetchBucket = nil
         let baseItems: [AnyMediaItem]
         switch selectedSubTab {
         case .favorites:
@@ -2156,11 +2465,7 @@ struct MyLibraryContentView: View {
             let query = trimmedLibrarySearchQuery
             mediaItems = mediaItems.filter { matchesLibrarySearch(for: $0, query: query) }
         }
-        // ⚡ prefetch 用的 ID→Index 缓存与 mediaItems 同步刷新
-        var idMap: [String: Int] = [:]
-        idMap.reserveCapacity(mediaItems.count)
-        for (idx, item) in mediaItems.enumerated() { idMap[item.id] = idx }
-        mediaIDIndexCache = idMap
+        rebuildMediaGrid(allItemIDs: baseItems.map(\.id))
         gridReloadToken &+= 1
         refreshMediaFolderDisplay()
         if selectedContentType == .video {
@@ -2171,18 +2476,6 @@ struct MyLibraryContentView: View {
         scheduleLibraryCoverBackfillIfNeeded()
         AppLogger.throttled(.error, .general, key: "tabtrace.library.updateMediaItems", interval: 2,
             "[TabTrace] 4.updateMediaItems | ms=\(Int(Date().timeIntervalSince(updateStart) * 1000)) items=\(mediaItems.count) folders=\(currentMediaFolders.count) built=\(libraryCurrentPageIsBuilt ? 1 : 0)")
-    }
-
-    private var orderedMediaGridItems: [LibraryGridEntry<AnyMediaItem>] {
-        let entries = currentMediaFolders.map { LibraryGridEntry<AnyMediaItem>.folder($0) }
-            + mediaItems.map { LibraryGridEntry<AnyMediaItem>.item($0) }
-        return orderedGridEntries(entries)
-    }
-
-    private func orderedGridEntries<Item>(_ entries: [LibraryGridEntry<Item>]) -> [LibraryGridEntry<Item>] {
-        let orderedIDs = gridOrderStore.orderedIDs(for: entries.map(\.id), scope: currentGridOrderScope)
-        let entryByID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
-        return orderedIDs.compactMap { entryByID[$0] }
     }
 
     private var currentGridOrderScope: LibraryGridOrderScope {
@@ -2203,12 +2496,14 @@ struct MyLibraryContentView: View {
         LibraryFolderTransition(
             pageID: "media/\(selectedSubTab.rawValue)/\(currentMediaFolderID ?? "root")",
             navigation: folderNavigation,
-            isVisible: isVisible
+            isVisible: isVisible,
+            allowsSnapshot: allowsLibrarySnapshot(type: .media, containsLockedFolder: mediaGrid.containsLockedFolder)
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 folderBreadcrumb(
                     folderStack: mediaFolderStack,
-                    isInFolder: currentMediaFolderID != nil,
+                    currentID: currentMediaFolderID,
+                    type: .media,
                     onBack: popMediaFolder,
                     onRoot: { navigateToMediaFolder(nil) },
                     onAdd: { showAddToFolderSheet = true }
@@ -2234,7 +2529,8 @@ struct MyLibraryContentView: View {
 
     /// 媒体网格（文件夹 + 媒体混排，NSCollectionView cell 复用）
     private func mediaGridContainer(config: LibraryGridConfig) -> some View {
-        let entries = orderedMediaGridItems
+        let entries = mediaGrid.entries
+        let index = mediaGrid.index
         let folderDisplay = mediaFolderDisplay
         let editing = isEditing
         let selection = selectedItems
@@ -2280,7 +2576,7 @@ struct MyLibraryContentView: View {
                 return LibraryFolderGridCell.self
             },
             additionalCellClasses: [LibraryFolderGridCell.self],
-            gridSpacing: 16,
+            gridSpacing: config.spacing,
             onSelect: { idx in
                 guard idx < entries.count else { return }
                 switch entries[idx] {
@@ -2313,7 +2609,6 @@ struct MyLibraryContentView: View {
                 handleLibraryScroll(offset)
             },
             onReachBottom: {},
-            scrollToTopToken: gridScrollToTopToken,
             restoreScrollToken: libraryScrollRestoreToken,
             restoreScrollOffset: savedLibraryScrollOffset,
             reloadToken: gridReloadToken,
@@ -2330,10 +2625,7 @@ struct MyLibraryContentView: View {
             },
             onValidateReorderDrop: { payloads, _ in
                 guard isEditing else { return false }
-                // 拖拽 hover 期间每次鼠标移动都会走这里。不调 currentItemIDs（它会重新取文件夹、
-                // 重新排序）；直接用渲染时已算好的集合，只做一次 Set 构建。
-                let availableIDs = Set(entries.map(\.id))
-                return LibraryDragPayload.ids(from: payloads).contains { availableIDs.contains($0) }
+                return LibraryDragPayload.ids(from: payloads).contains { index.positions[$0] != nil }
             },
             onPerformReorderDrop: { payloads, targetIndex in
                 let targetID: String? = targetIndex < entries.count ? entries[targetIndex].id : nil
@@ -2341,7 +2633,8 @@ struct MyLibraryContentView: View {
             },
             itemIdentifier: { idx in
                 idx < entries.count ? entries[idx].id : ""
-            }
+            },
+            library: libraryPresentation(index, page: mediaGrid.page)
         )
     }
 
@@ -2387,13 +2680,7 @@ struct MyLibraryContentView: View {
             if currentMediaFolderID != nil {
                 menuEntries.append(
                     .item(title: t("remove.from.folder"), icon: "folder.badge.minus", destructive: false) {
-                        gridOrderStore.removeIDs([item.id], from: currentGridOrderScope)
-                        folderStore.moveMediaToFolder(
-                            mediaID: item.id,
-                            folderID: nil,
-                            scope: currentMediaFolderScope
-                        )
-                        updateMediaItems()
+                        moveMediasToFolder(ids: [item.id], folderID: nil)
                     }
                 )
             }
@@ -2445,9 +2732,9 @@ struct MyLibraryContentView: View {
                 || isActiveWallpaperURL(item.resolvedVideoFileURL),
             accent: accent,
             makeMenuEntries: menuProvider,
-            isCardTransitionAllowed: {
+            isCardTransitionAllowed: { [folderID = currentMediaFolderID] in
                 libraryCardTransitionContentIsUnlocked(
-                    folderID: currentMediaFolderID, contentType: .media
+                    folderID: folderID, contentType: .media
                 )
             }
         )
@@ -2500,6 +2787,7 @@ struct MyLibraryContentView: View {
         }
         menuEntries.append(
             .item(title: t("disband.folder"), icon: "folder.badge.minus", destructive: true) {
+                libraryUndo = nil
                 folderStore.deleteFolder(id: folder.id, contentType: .media)
                 gridOrderStore.removeIDs(["folder_\(folder.id)"], from: currentGridOrderScope)
                 updateMediaItems()
@@ -2513,6 +2801,8 @@ struct MyLibraryContentView: View {
 
         return LibraryFolderCellModel(
             folder: folder,
+            isEditing: isEditing,
+            isSelected: selectedItems.contains("folder_" + folder.id),
             previewURLs: display?.previewURLs ?? [],
             itemCount: itemCount,
             isUnlocked: isUnlocked,
@@ -2535,7 +2825,7 @@ struct MyLibraryContentView: View {
             mediaFolderStack.append(current)
         }
         currentMediaFolderID = folderID
-        gridScrollToTopToken &+= 1
+        gridSession.paths[libraryTabKey] = activeFolderPath
         updateMediaItems()
     }
 
@@ -2543,20 +2833,21 @@ struct MyLibraryContentView: View {
         guard currentMediaFolderID != nil else { return }
         folderNavigation.move(.backward)
         currentMediaFolderID = mediaFolderStack.popLast()
-        gridScrollToTopToken &+= 1
+        gridSession.paths[libraryTabKey] = activeFolderPath
         updateMediaItems()
     }
 
-    private func moveMediasToFolder(ids: [String], folderID: String) {
+    private func moveMediasToFolder(ids: [String], folderID: String?, fromRoot: Bool = false) {
         let normalizedFolderID = MediaLibraryService.normalizedFolderID(folderID)
         // 同 moveWallpapersToFolder：文件夹卡不参与「收纳进文件夹」。
-        let itemIDs = ids.filter { !$0.hasPrefix("folder_") }
+        guard selectedContentType == .video,
+              let move = prepareMove(ids, to: normalizedFolderID, fromRoot: fromRoot) else { return }
+        let itemIDs = move.ids
         AppLogger.debug(.grid, "[DragDiag] 媒体拖入文件夹", metadata: [
             "folderID": normalizedFolderID ?? "<根目录>",
             "movedItems": itemIDs.count,
             "skippedFolders": ids.count - itemIDs.count
         ])
-        gridOrderStore.removeIDs(Set(itemIDs), from: currentGridOrderScope)
         let scope = currentMediaFolderScope
         let unifiedByID: [String: UnifiedLocalMedia] = Dictionary(
             uniqueKeysWithValues: mediaViewModel.allLocalMedia.map { ($0.id, $0) }
@@ -2572,10 +2863,65 @@ struct MyLibraryContentView: View {
                 mediaID: id,
                 folderID: normalizedFolderID,
                 scope: scope,
+                undoGroup: move.group,
                 fallback: fallback
             )
         }
         updateMediaItems()
+    }
+
+    /// 从夹内「添加」时来源是根目录；其他入口来自当前目录，不能清错排序。
+    private func prepareMove(_ ids: [String], to folderID: String?, fromRoot: Bool) -> (ids: [String], group: String)? {
+        let current = currentGridOrderScope
+        let source = fromRoot ? current.folder(nil) : current
+        let target = current.folder(folderID)
+        guard libraryPageAccessible, source != target, target.hasValidPath(allow: { _ in true }) else { return nil }
+        let index = selectedContentType == .wallpaper ? wallpaperGrid.index : mediaGrid.index
+        var seen = Set<String>()
+        let items = ids.filter { id in
+            guard !id.hasPrefix("folder_"), seen.insert(id).inserted, fromRoot || index.positions[id] != nil else { return false }
+            if let actual = source.membership(of: id) { return actual == source }
+            // 扫描进来、尚无下载记录的根目录项目仍由原服务补登记。
+            return source.collection == .downloads && source.parentFolderID == nil && fromRoot
+        }
+        guard !items.isEmpty else { return nil }
+        let group = UUID().uuidString
+        let order = gridOrderStore.detach(Set(items), from: source)
+        libraryUndo = LibraryUndo(order: order, destination: target, group: group, count: items.count)
+        return (items, group)
+    }
+
+    private var currentUndo: LibraryUndo? {
+        guard selectedContentType != .anime, let action = libraryUndo,
+              action.order.revision == gridOrderStore.revision,
+              currentGridOrderScope == action.order.scope || currentGridOrderScope == action.destination else { return nil }
+        return action
+    }
+
+    @discardableResult
+    private func undoLibraryChange() -> Bool {
+        guard let action = currentUndo else { return false }
+        let unlocked: (LibraryFolder) -> Bool = { !$0.isLocked || FolderLockService.shared.isFolderUnlocked($0.id) }
+        guard action.order.scope.hasValidPath(allow: unlocked),
+              action.destination?.hasValidPath(allow: unlocked) != false else { NSSound.beep(); return true }
+        libraryUndo = nil
+        guard let target = action.destination else {
+            if gridOrderStore.restore(action.order) { rebuildCurrentLibraryLists(reason: "undo-order") }
+            return true
+        }
+        Task { @MainActor in
+            guard action.order.revision == gridOrderStore.revision, action.order.scope.hasValidPath(allow: unlocked),
+                  target.hasValidPath(allow: unlocked) else { return }
+            let reply = try? await BackgroundRuntimeBridge.request("library.folder.undoMove", [
+                "group": action.group, "count": action.count, "source": action.order.scope.storageKey,
+                "destination": target.storageKey
+            ])
+            guard reply?["restored"] as? Bool == true else { NSSound.beep(); return }
+            // 等待期间排序可能被同步或用户改动，恢复归属不等于可以覆盖新排序。
+            if libraryUndo == nil { gridOrderStore.restore(action.order) }
+            try? await BackgroundRuntimeBridge.refreshLibrarySnapshot()
+        }
+        return true
     }
 
     private var currentMediaItems: [AnyMediaItem] {
@@ -2592,9 +2938,14 @@ struct MyLibraryContentView: View {
     /// 所以按下「已选中」的卡片时它会先被反选、从 `selectedItems` 掉出去；
     /// 负载若只认 `selectedItems`，「编辑 → 全选 → 拖拽」就退化成只拖一张。
     private func dragPayload(for itemID: String) -> String {
-        let availableIDs = Set(currentItemIDs)
-        var movingIDs = Array(selectedItems.lazy.filter { availableIDs.contains($0) })
-        if availableIDs.contains(itemID), !movingIDs.contains(itemID) {
+        let index: LibraryGridIndex
+        switch selectedContentType {
+        case .wallpaper: index = wallpaperGrid.index
+        case .video: index = mediaGrid.index
+        case .anime: index = LibraryGridIndex(currentItemIDs)
+        }
+        var movingIDs = Array(selectedItems.lazy.filter { index.positions[$0] != nil })
+        if index.positions[itemID] != nil, !selectedItems.contains(itemID) {
             movingIDs.append(itemID)
         }
         guard movingIDs.count > 1 else { return "waifux:item:\(itemID)" }
@@ -2650,6 +3001,9 @@ struct MyLibraryContentView: View {
     /// - Parameter targetID: 插入到该 entry 之前；传 nil 表示插入到末尾。
     @discardableResult
     private func handleGridReorderDrop(_ payloads: [String], before targetID: String?) -> Bool {
+        guard gridSession.isActive, isEditing, selectedContentType != .anime, libraryPathAccessible else { return false }
+        let page = selectedContentType == .wallpaper ? wallpaperGrid.page : mediaGrid.page
+        guard page.scope == currentGridOrderScope.storageKey, page.query == trimmedLibrarySearchQuery else { return false }
         let orderedItemIDs = currentItemIDs
         let payloadIDs = Set(payloads.flatMap(parseDropPayload))
         // 按网格里的现有先后排列（负载里是按字符串排序的），多选拖动后保持原相对顺序。
@@ -2681,18 +3035,16 @@ struct MyLibraryContentView: View {
 
         let revisionBefore = gridOrderStore.revision
         expectedLocalGridOrderRevision = revisionBefore + 1
-        gridOrderStore.reorder(
-            moving: movingIDs,
-            before: effectiveTargetID,
-            availableIDs: orderedItemIDs,
-            scope: currentGridOrderScope
-        )
-        guard gridOrderStore.revision != revisionBefore else {
+        let full = selectedContentType == .wallpaper ? wallpaperGrid.order : mediaGrid.order
+        let revision = selectedContentType == .wallpaper ? wallpaperGrid.orderRevision : mediaGrid.orderRevision
+        guard let order = gridOrderStore.replaceVisible(orderedItemIDs, with: nextOrder, in: full,
+                                                        scope: currentGridOrderScope, revision: revision) else {
             expectedLocalGridOrderRevision = -1
             return false
         }
-        // 顺序在 body 里由 orderedGridEntries 实时套用，不需要重建列表；
-        // 网格按 itemIdentifier 发现换序，用移动动画把卡片滑到新位置。
+        libraryUndo = LibraryUndo(order: order, destination: nil, group: "", count: 0)
+        // 本地 revision 已认领，只更新当前混排快照，不重建搜索索引和封面。
+        if selectedContentType == .wallpaper { rebuildWallpaperGrid() } else { rebuildMediaGrid() }
         gridReloadToken &+= 1
         hoveredInsertionID = nil
         return true
@@ -2725,15 +3077,13 @@ struct MyLibraryContentView: View {
     private func resumeLibraryPrefetchAfterScroll() {
         switch selectedContentType {
         case .wallpaper:
-            let entries = orderedWallpaperGridItems
             guard let id = libraryScrollRuntimeState.lastWallpaperItemID,
-                  let index = entries.firstIndex(where: { $0.id == id }) else { return }
-            preloadNearbyWallpapers(in: entries, at: index)
+                  let index = wallpaperGrid.index.positions[id] else { return }
+            preloadNearbyWallpapers(in: wallpaperGrid.entries, at: index)
         case .video:
-            let entries = orderedMediaGridItems
             guard let id = libraryScrollRuntimeState.lastMediaItemID,
-                  let index = entries.firstIndex(where: { $0.id == id }) else { return }
-            preloadNearbyMedia(in: entries, at: index)
+                  let index = mediaGrid.index.positions[id] else { return }
+            preloadNearbyMedia(in: mediaGrid.entries, at: index)
         case .anime:
             guard let id = libraryScrollRuntimeState.lastAnimeItemID,
                   let index = animeIDIndexCache[id] else { return }
@@ -2787,49 +3137,45 @@ struct MyLibraryContentView: View {
         guard !LibraryScrollHoverGate.shared.isScrolling,
               entries.indices.contains(index) else { return }
         let bucket = prefetchBucket(for: index)
-        guard lastWallpaperPrefetchBucket != bucket else { return }
-        lastWallpaperPrefetchBucket = bucket
+        guard libraryScrollRuntimeState.lastWallpaperPrefetchBucket != bucket else { return }
+        libraryScrollRuntimeState.lastWallpaperPrefetchBucket = bucket
 
         // 与 LibraryWallpaperGridCell.coverImageOptions 同尺寸（384pt@2x = 768px），
         // 预热产物 processor identifier 必须与正式加载逐字一致才命中。
         let targetSize = CGSize(width: 384, height: 384)
         let range = prefetchRange(around: index, totalCount: entries.count)
-        // 优先本机 SSD 列表缩略图 / 站点 thumb，绝不 prefetch 外置原图路径
-        let urls = range
-            .filter { $0 != index }
-            .compactMap { idx -> URL? in
-                guard case .item(let entry) = entries[idx] else { return nil }
-                if let local = entry.localFileURL,
-                   LocalImageThumbnailCache.isRasterImageFile(local),
-                   let cached = LocalImageThumbnailCache.shared.cachedThumbnailURLIfExists(forLocalFile: local) {
-                    return cached
-                }
-                return entry.wallpaper.thumbURL ?? entry.wallpaper.smallThumbURL
-            }
-
-        ForegroundPrefetchManager.shared.stop(namespace: wallpaperPrefetchNamespace)
-        ForegroundPrefetchManager.shared.start(
-            urls: urls,
-            options: [
-                .processor(DownsamplingImageProcessor(size: targetSize)),
-                .targetCache(LibraryCoverImageCache.imageCache)
-            ],
-            namespace: wallpaperPrefetchNamespace
-        )
-
-        // 后台为附近静图生成 SSD 缩略图；滚动中不启动，滚停后由卡片 ensure 补齐
-        let nearbyLocals = range.compactMap { idx -> URL? in
+        // 仅捕获附近候选，不让预取任务持有整个条目数组。先给滚停悬停反馈，再串行查 SSD。
+        let nearby = range.compactMap { idx -> (local: URL?, remote: URL?, visible: Bool)? in
             guard case .item(let entry) = entries[idx] else { return nil }
-            return entry.localFileURL
+            return (entry.localFileURL, entry.wallpaper.thumbURL ?? entry.wallpaper.smallThumbURL, idx == index)
         }
-            .filter { LocalImageThumbnailCache.isRasterImageFile($0) }
-        if !nearbyLocals.isEmpty {
-            Task { @MainActor in
-                guard !LibraryScrollHoverGate.shared.isScrolling else { return }
-                for url in nearbyLocals.prefix(8) {
-                    if LibraryScrollHoverGate.shared.isScrolling { return }
-                    _ = await LocalImageThumbnailCache.shared.ensureThumbnail(forLocalFile: url)
+        let page = wallpaperGrid.page
+        libraryScrollRuntimeState.wallpaperPrefetchTask?.cancel()
+        ForegroundPrefetchManager.shared.stop(namespace: wallpaperPrefetchNamespace)
+        libraryScrollRuntimeState.wallpaperPrefetchTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(45))
+            var urls: [URL] = []
+            var missing: [URL] = []
+            for candidate in nearby {
+                guard !Task.isCancelled, !LibraryScrollHoverGate.shared.isScrolling else { return }
+                var url = candidate.remote
+                if let local = candidate.local, LocalImageThumbnailCache.isRasterImageFile(local) {
+                    if let cached = await LocalImageThumbnailCache.shared.checkedListThumbnail(forLocalFile: local) {
+                        url = cached
+                    } else { missing.append(local) }
                 }
+                if !candidate.visible, let url { urls.append(url) }
+            }
+            guard !Task.isCancelled, !LibraryScrollHoverGate.shared.isScrolling,
+                  gridSession.isActive, selectedContentType == .wallpaper, wallpaperGrid.page == page,
+                  libraryPageAccessible else { return }
+            ForegroundPrefetchManager.shared.start(urls: urls, options: [
+                .processor(DownsamplingImageProcessor(size: targetSize)), .targetCache(LibraryCoverImageCache.imageCache)
+            ], namespace: wallpaperPrefetchNamespace)
+            for url in missing.prefix(8) {
+                guard !Task.isCancelled, !LibraryScrollHoverGate.shared.isScrolling,
+                      wallpaperGrid.page == page, libraryPageAccessible else { return }
+                _ = await LocalImageThumbnailCache.shared.ensureThumbnail(forLocalFile: url)
             }
         }
     }
@@ -2840,8 +3186,8 @@ struct MyLibraryContentView: View {
         guard !LibraryScrollHoverGate.shared.isScrolling,
               entries.indices.contains(index) else { return }
         let bucket = prefetchBucket(for: index)
-        guard lastMediaPrefetchBucket != bucket else { return }
-        lastMediaPrefetchBucket = bucket
+        guard libraryScrollRuntimeState.lastMediaPrefetchBucket != bucket else { return }
+        libraryScrollRuntimeState.lastMediaPrefetchBucket = bucket
 
         // 与 LibraryMediaGridCell.loadCoverCandidate 同尺寸（384pt@2x = 768px）：
         // 预热与正式加载的 processor identifier 必须逐字一致，否则预热产物不命中。
@@ -2874,8 +3220,8 @@ struct MyLibraryContentView: View {
         guard !LibraryScrollHoverGate.shared.isScrolling,
               currentAnimeItems.indices.contains(index) else { return }
         let bucket = prefetchBucket(for: index)
-        guard lastAnimePrefetchBucket != bucket else { return }
-        lastAnimePrefetchBucket = bucket
+        guard libraryScrollRuntimeState.lastAnimePrefetchBucket != bucket else { return }
+        libraryScrollRuntimeState.lastAnimePrefetchBucket = bucket
 
         // 384pt@2x = 768px，与库内其余封面管线同档（Retina 上 512px 偏糊）。
         let targetSize = CGSize(width: 384, height: 384)
@@ -2959,19 +3305,23 @@ struct MyLibraryContentView: View {
         scheduleWallpaperFolderPreviewWarmup(targets: warmupTargets)
     }
 
-    /// 壁纸夹叠图：优先本机 SSD 列表小图 / 本地文件，再远程 thumb（避免夹外永远糊远程图）。
+    /// 壁纸夹叠图：最多 4 张，优先本机 SSD 列表小图 / 本地 GIF，再远程 thumb（避免夹外永远糊远程图）。
     private static func wallpaperFolderPreviewURLs(
         from wallpapers: [Wallpaper],
         localPathByID: [String: URL]
     ) -> (urls: [URL], warmup: [(local: URL?, remote: URL?)]) {
         var urls: [URL] = []
         var warmup: [(local: URL?, remote: URL?)] = []
-        urls.reserveCapacity(3)
-        for wallpaper in wallpapers.prefix(3) {
+        urls.reserveCapacity(4)
+        for wallpaper in wallpapers.prefix(4) {
             let local = localPathByID[wallpaper.id]
                 ?? WallpaperLibraryService.shared.localFileURLIfAvailable(for: wallpaper)
             let remote = wallpaper.thumbURL ?? wallpaper.smallThumbURL
             if let local, local.isFileURL {
+                if LocalImageThumbnailCache.isGIFFile(local) {
+                    urls.append(local)
+                    continue
+                }
                 if LocalImageThumbnailCache.isRasterImageFile(local),
                    let cached = LocalImageThumbnailCache.shared.cachedThumbnailURLIfExists(forLocalFile: local) {
                     urls.append(cached)
@@ -2998,18 +3348,20 @@ struct MyLibraryContentView: View {
         }
         guard !needWarmup.isEmpty else { return }
 
-        folderPreviewWarmupTask?.cancel()
-        folderPreviewWarmupTask = Task { @MainActor in
+        wallpaperFolderPreviewWarmupTask?.cancel()
+        wallpaperFolderPreviewWarmupTask = Task { @MainActor in
             var any = false
-            for url in needWarmup.prefix(12) {
+            let batch = Array(needWarmup.prefix(64))
+            for (index, url) in batch.enumerated() {
                 guard !Task.isCancelled else { return }
                 if await LocalImageThumbnailCache.shared.ensureThumbnail(forLocalFile: url) != nil {
                     any = true
                 }
+                if any, ((index + 1) % 4 == 0 || index == batch.count - 1) {
+                    any = false
+                    refreshWallpaperFolderDisplayWithoutWarmup()
+                }
             }
-            guard any, !Task.isCancelled else { return }
-            // 小图落盘后重算夹外预览，替换远程糊图
-            refreshWallpaperFolderDisplayWithoutWarmup()
         }
     }
 
@@ -3061,12 +3413,14 @@ struct MyLibraryContentView: View {
         let folders = currentMediaFolders
         guard !folders.isEmpty else {
             mediaFolderDisplay = [:]
+            mediaFolderPreviewItemIDs = []
             return
         }
 
         // ⚡ O(N) 预分组；收藏/下载各自只读对应记录
         var next: [String: FolderDisplayInfo] = [:]
         var warmupItems: [(item: MediaItem, local: URL?)] = []
+        var previewIDs = Set<String>()
 
         if selectedSubTab == .favorites {
             var favoriteByFolder: [String: [MediaFavoriteRecord]] = [:]
@@ -3077,7 +3431,8 @@ struct MyLibraryContentView: View {
             for folder in folders {
                 let items = favoriteByFolder[folder.id, default: []].map(\.item)
                 // 收藏也可能已下载：尽量解析本地路径，夹外才能用抽帧
-                let previewURLs: [URL] = items.prefix(3).map { item in
+                let previewURLs: [URL] = items.prefix(4).map { item in
+                    previewIDs.insert(item.id)
                     let local = MediaLibraryService.shared.localFileURLIfAvailable(for: item)
                     if let local { warmupItems.append((item, local)) }
                     return item.libraryFolderThumbnailURL(localFileURL: local)
@@ -3103,7 +3458,8 @@ struct MyLibraryContentView: View {
                     items.append(r.item)
                     localPaths[r.item.id] = URL(fileURLWithPath: r.localFilePath)
                 }
-                let previewURLs = items.prefix(3).map { item -> URL in
+                let previewURLs = items.prefix(4).map { item -> URL in
+                    previewIDs.insert(item.id)
                     let local = localPaths[item.id]
                     warmupItems.append((item, local))
                     return item.libraryFolderThumbnailURL(localFileURL: local)
@@ -3114,6 +3470,7 @@ struct MyLibraryContentView: View {
                 )
             }
         }
+        mediaFolderPreviewItemIDs = previewIDs
         // 变化才写状态 + 递增 token（同 refreshWallpaperFolderDisplay，防无差别重配闪动）
         if next != mediaFolderDisplay {
             mediaFolderDisplay = next
@@ -3122,24 +3479,25 @@ struct MyLibraryContentView: View {
         scheduleMediaFolderPreviewWarmup(targets: warmupItems)
     }
 
-    /// 夹外叠图：后台为前若干项生成列表抽帧/静图小图，完成后刷新 display。
+    /// 夹外叠图：后台为前若干项生成/解析高清列表封面，分批刷新 display，无需等全部完成。
     private func scheduleMediaFolderPreviewWarmup(targets: [(item: MediaItem, local: URL?)]) {
         guard !targets.isEmpty else { return }
-        // 去重，限制总量，避免一次对整库外置卡抽帧
         var seen = Set<String>()
-        let unique = targets.filter { seen.insert($0.item.id).inserted }.prefix(18)
+        let unique = Array(targets.filter { seen.insert($0.item.id).inserted }.prefix(64))
 
-        folderPreviewWarmupTask?.cancel()
-        folderPreviewWarmupTask = Task { @MainActor in
+        mediaFolderPreviewWarmupTask?.cancel()
+        mediaFolderPreviewWarmupTask = Task { @MainActor in
             var any = false
-            for entry in unique {
+            for (index, entry) in unique.enumerated() {
                 guard !Task.isCancelled else { return }
                 if await entry.item.ensureFolderPreviewCache(localFileURL: entry.local) {
                     any = true
                 }
+                if any, ((index + 1) % 4 == 0 || index == unique.count - 1) {
+                    any = false
+                    refreshMediaFolderDisplayWithoutWarmup()
+                }
             }
-            guard any, !Task.isCancelled else { return }
-            refreshMediaFolderDisplayWithoutWarmup()
         }
     }
 
@@ -3147,9 +3505,11 @@ struct MyLibraryContentView: View {
         let folders = currentMediaFolders
         guard !folders.isEmpty else {
             mediaFolderDisplay = [:]
+            mediaFolderPreviewItemIDs = []
             return
         }
         var next: [String: FolderDisplayInfo] = [:]
+        var previewIDs = Set<String>()
         if selectedSubTab == .favorites {
             var favoriteByFolder: [String: [MediaFavoriteRecord]] = [:]
             for r in MediaLibraryService.shared.favoriteRecords where r.isActive {
@@ -3158,8 +3518,9 @@ struct MyLibraryContentView: View {
             }
             for folder in folders {
                 let items = favoriteByFolder[folder.id, default: []].map(\.item)
-                let previewURLs = items.prefix(3).map { item in
-                    item.libraryFolderThumbnailURL(
+                let previewURLs = items.prefix(4).map { item -> URL in
+                    previewIDs.insert(item.id)
+                    return item.libraryFolderThumbnailURL(
                         localFileURL: MediaLibraryService.shared.localFileURLIfAvailable(for: item)
                     )
                 }
@@ -3181,12 +3542,14 @@ struct MyLibraryContentView: View {
                     items.append(r.item)
                     localPaths[r.item.id] = URL(fileURLWithPath: r.localFilePath)
                 }
-                let previewURLs = items.prefix(3).map {
-                    $0.libraryFolderThumbnailURL(localFileURL: localPaths[$0.id])
+                let previewURLs = items.prefix(4).map { item -> URL in
+                    previewIDs.insert(item.id)
+                    return item.libraryFolderThumbnailURL(localFileURL: localPaths[item.id])
                 }
                 next[folder.id] = FolderDisplayInfo(previewURLs: previewURLs, itemCount: items.count)
             }
         }
+        mediaFolderPreviewItemIDs = previewIDs
         if next != mediaFolderDisplay {
             mediaFolderDisplay = next
             gridReloadToken &+= 1
@@ -3254,10 +3617,11 @@ struct MyLibraryContentView: View {
                 )
             },
             cellClass: LibraryAnimeGridCell.self,
-            gridSpacing: 12,
+            gridSpacing: config.spacing,
             onSelect: { idx in
                 guard idx < items.count else { return }
-                handleAnimeTap(items[idx].searchResult)
+                if isEditing { toggleSelection(items[idx].id) }
+                else { handleAnimeTap(items[idx].searchResult) }
             },
             onSelectionSource: { idx, source in
                 guard !editing, !isEditing, isVisible, selectedContentType == .anime,
@@ -3276,7 +3640,6 @@ struct MyLibraryContentView: View {
                 handleLibraryScroll(offset)
             },
             onReachBottom: {},
-            scrollToTopToken: gridScrollToTopToken,
             restoreScrollToken: libraryScrollRestoreToken,
             restoreScrollOffset: savedLibraryScrollOffset,
             reloadToken: gridReloadToken,
@@ -3289,7 +3652,8 @@ struct MyLibraryContentView: View {
             contentInsets: NSEdgeInsets(top: 0, left: 0, bottom: 80, right: 0),
             pasteboardWriterForItem: nil,
             onValidateReorderDrop: nil,
-            onPerformReorderDrop: nil
+            onPerformReorderDrop: nil,
+            library: libraryPresentation(LibraryGridIndex(items.map(\.id)))
         )
     }
 
@@ -3318,7 +3682,7 @@ struct MyLibraryContentView: View {
                 )
             },
             cellClass: LibraryAnimeGridCell.self,
-            gridSpacing: 12,
+            gridSpacing: config.spacing,
             onSelect: { idx in
                 guard idx < items.count else { return }
                 handleAnimeTap(items[idx])
@@ -3344,7 +3708,6 @@ struct MyLibraryContentView: View {
                 handleLibraryScroll(offset)
             },
             onReachBottom: {},
-            scrollToTopToken: gridScrollToTopToken,
             restoreScrollToken: libraryScrollRestoreToken,
             restoreScrollOffset: savedLibraryScrollOffset,
             reloadToken: gridReloadToken,
@@ -3362,7 +3725,8 @@ struct MyLibraryContentView: View {
             // 动漫收藏的顺序不经过 gridOrderStore（currentAnimeItems 不套用排序），
             // 落点只会写进媒体作用域、界面毫无变化。不接排序落点，避免「看着能放、放了没反应」。
             onValidateReorderDrop: nil,
-            onPerformReorderDrop: nil
+            onPerformReorderDrop: nil,
+            library: libraryPresentation(LibraryGridIndex(items.map(\.id)))
         )
     }
 
@@ -3375,7 +3739,7 @@ struct MyLibraryContentView: View {
 
     /// 下载 tab：按番剧聚合的缓存组
     private var currentAnimeDownloadItems: [AnimeDownloadGroupItem] {
-        let groups = AnimeDownloadStore.shared.animeGroups
+        let groups = animeDownloadGroups ?? animeDownloadStore.animeGroups
         guard hasActiveLibrarySearch else { return groups }
         let query = trimmedLibrarySearchQuery
         return groups.filter { matchesLibrarySearch(for: $0.searchResult, query: query) }
@@ -3387,18 +3751,19 @@ struct MyLibraryContentView: View {
     @State private var syncProfileInput: String = ""
 
     private var syncProfileSheet: some View {
-        VStack(spacing: 20) {
+        let darkColors = ThemeColors(isDarkMode: true)
+        return VStack(spacing: 20) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 32))
                 .foregroundStyle(Color.accentColor)
 
             Text(t("同步 Steam 订阅"))
                 .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(darkColors.textPrimary)
 
             Text(t("请输入你的 Steam 社区档案 ID（64位数字ID 或 自定义URL）\n例如：76561198113134000 或 customurl"))
                 .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(darkColors.textSecondary)
                 .multilineTextAlignment(.center)
                 .lineSpacing(4)
 
@@ -3416,7 +3781,7 @@ struct MyLibraryContentView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(darkColors.textSecondary)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
                 .background(
@@ -3425,7 +3790,7 @@ struct MyLibraryContentView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                        .stroke(darkColors.borderDefault, lineWidth: 1)
                 )
 
                 Button(t("保存并继续")) {
@@ -3453,22 +3818,32 @@ struct MyLibraryContentView: View {
         }
         .padding(30)
         .frame(width: 400)
-        .liquidGlassSurface(.prominent, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .liquidGlassSurface(
+            .prominent,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.32), radius: 28, y: 12)
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - 同步订阅 - 选择列表 Sheet
 
     private var syncSelectionSheet: some View {
-        VStack(spacing: 0) {
+        let darkColors = ThemeColors(isDarkMode: true)
+        return VStack(spacing: 0) {
             // 标题区
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t("选择要同步的订阅"))
                         .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(darkColors.textPrimary)
                     Text(String(format: t("subscriptions.pending"), syncSubscribedItems.count))
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(darkColors.textSecondary)
                 }
                 Spacer()
                 Button(t("select.all")) {
@@ -3489,7 +3864,7 @@ struct MyLibraryContentView: View {
             .padding(.bottom, 12)
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(darkColors.borderDefault)
 
             if syncIsLoadingList {
                 Spacer()
@@ -3498,7 +3873,7 @@ struct MyLibraryContentView: View {
                         .controlSize(.small)
                     Text(t("正在获取订阅列表..."))
                         .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(darkColors.textSecondary)
                 }
                 Spacer()
             } else if syncSubscribedItems.isEmpty {
@@ -3509,7 +3884,7 @@ struct MyLibraryContentView: View {
                         .foregroundStyle(.green.opacity(0.7))
                     Text(t("所有订阅已同步完成"))
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(darkColors.textPrimary.opacity(0.84))
                 }
                 Spacer()
             } else {
@@ -3518,7 +3893,7 @@ struct MyLibraryContentView: View {
                         ForEach(syncSubscribedItems) { item in
                             syncSelectionRow(item: item)
                             Divider()
-                                .background(Color.white.opacity(0.05))
+                                .background(darkColors.borderDefault)
                                 .padding(.leading, 60)
                         }
                     }
@@ -3527,13 +3902,13 @@ struct MyLibraryContentView: View {
             }
 
             Divider()
-                .background(Color.white.opacity(0.1))
+                .background(darkColors.borderDefault)
 
             // 底部确认区
             HStack {
                 Text(String(format: t("selected.count"), syncSelectedIDs.count))
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(darkColors.textSecondary)
 
                 Spacer()
 
@@ -3544,7 +3919,7 @@ struct MyLibraryContentView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(darkColors.textSecondary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .background(
@@ -3553,7 +3928,7 @@ struct MyLibraryContentView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                        .stroke(darkColors.borderDefault, lineWidth: 1)
                 )
 
                 Button {
@@ -3572,7 +3947,7 @@ struct MyLibraryContentView: View {
                         Text(String(format: t("downloads.confirmCount"), syncSelectedIDs.count))
                             .font(.system(size: 13, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(syncSelectedIDs.isEmpty ? darkColors.textSecondary : .white)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
                     .background(
@@ -3597,11 +3972,21 @@ struct MyLibraryContentView: View {
         }
         .frame(width: 520, height: 480)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .liquidGlassSurface(.prominent, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .liquidGlassSurface(
+            .prominent,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(0.32), radius: 28, y: 12)
+        .environment(\.colorScheme, .dark)
     }
 
     private func syncSelectionRow(item: WorkshopWallpaper) -> some View {
-        Button {
+        let darkColors = ThemeColors(isDarkMode: true)
+        return Button {
             if syncSelectedIDs.contains(item.id) {
                 syncSelectedIDs.remove(item.id)
             } else {
@@ -3614,7 +3999,7 @@ struct MyLibraryContentView: View {
                     .font(.system(size: 18))
                     .foregroundStyle(syncSelectedIDs.contains(item.id)
                                      ? Color.accentColor
-                                     : .white.opacity(0.3))
+                                     : Color.white.opacity(0.3))
 
                 // 预览图（使用 Kingfisher 缓存，避免滚动时重复加载）
                 KFImage(item.previewURL)
@@ -3628,13 +4013,13 @@ struct MyLibraryContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                            .stroke(darkColors.borderDefault, lineWidth: 1)
                     )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.9))
+                        .foregroundStyle(darkColors.textPrimary.opacity(0.92))
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         Text(item.type.rawValue.capitalized)
@@ -3647,7 +4032,7 @@ struct MyLibraryContentView: View {
                         if let subs = item.subscriptions {
                             Text(String(format: t("subscriptions.formatted"), formatStat(subs)))
                                 .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.4))
+                                .foregroundStyle(darkColors.textTertiary)
                         }
                     }
                 }
@@ -3660,9 +4045,7 @@ struct MyLibraryContentView: View {
         }
         .buttonStyle(.plain)
         .pointingHandCursor()
-        .background(
-            Color.white.opacity(syncSelectedIDs.contains(item.id) ? 0.04 : 0)
-        )
+        .background(Color.white.opacity(syncSelectedIDs.contains(item.id) ? 0.04 : 0))
     }
 
     private func formatStat(_ count: Int) -> String {
@@ -3696,11 +4079,11 @@ struct MyLibraryContentView: View {
         case .wallpaper:
             // 只允许在已进入某个文件夹时添加；根目录没有目标 folderID
             if let folderID = currentWallpaperFolderID {
-                moveWallpapersToFolder(ids: ids, folderID: folderID)
+                moveWallpapersToFolder(ids: ids, folderID: folderID, fromRoot: true)
             }
         case .video:
             if let folderID = currentMediaFolderID {
-                moveMediasToFolder(ids: ids, folderID: folderID)
+                moveMediasToFolder(ids: ids, folderID: folderID, fromRoot: true)
             }
         case .anime:
             break
@@ -3709,84 +4092,84 @@ struct MyLibraryContentView: View {
     }
 
     private var librarySearchControl: some View {
-        HStack(spacing: 0) {
-            if isLibrarySearchExpanded {
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
-
-                    TextField(t("search.placeholder"), text: $librarySearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .focused($isLibrarySearchFocused)
-                        .onSubmit {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                isLibrarySearchExpanded = false
-                            }
-                        }
-                        .onExitCommand {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                isLibrarySearchExpanded = false
-                            }
-                        }
-
-                    if !librarySearchQuery.isEmpty {
-                        Button {
-                            librarySearchQuery = ""
-                            // 清空后自动收起
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                isLibrarySearchExpanded = false
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                        .buttonStyle(.plain)
-                    }
+        HStack(spacing: 9) {
+            Button { isLibrarySearchFocused = true } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .accessibilityLabel(t("library.search"))
+            TextField(t("library.search"), text: $librarySearchQuery)
+                .textFieldStyle(.plain)
+                .focused($isLibrarySearchFocused)
+                .onSubmit { isLibrarySearchFocused = false }
+                .onExitCommand {
+                    if librarySearchQuery.isEmpty { isLibrarySearchFocused = false }
+                    else { librarySearchQuery = "" }
                 }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: 240)
-                .frame(height: 42)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+            if librarySearchQuery.isEmpty {
+                Text("⌘F").font(.callout).foregroundStyle(.secondary)
             } else {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isLibrarySearchExpanded = true
-                        isLibrarySearchFocused = true
-                    }
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.88))
-                        .frame(width: 42, height: 42)
-                }
-                .buttonStyle(.plain)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                Button { librarySearchQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .accessibilityLabel(t("clear"))
             }
         }
-        .liquidGlassSurface(.regular, in: Capsule(style: .continuous), lightweight: true)
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(Color.white.opacity(0.15), lineWidth: 0.5)
+        .buttonStyle(.plain)
+        .font(.system(size: 14))
+        .foregroundStyle(themeColors.textPrimary.opacity(0.88))
+        .padding(.horizontal, 13)
+        .frame(minWidth: 160, idealWidth: 260, maxWidth: 320, minHeight: 36)
+        .background(
+            reduceTransparency
+                ? (isLightMode ? Color(hex: "E8EBF0") : Color(hex: "2A2C35"))
+                : (isLightMode ? Color.black.opacity(0.05) : Color.white.opacity(0.055)),
+            in: Capsule()
         )
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-        .clipped()
-        .animation(.easeInOut(duration: 0.25), value: isLibrarySearchExpanded)
+        .overlay(
+            Capsule().strokeBorder(
+                isLibrarySearchFocused
+                    ? activeLibraryTint
+                    : (isLightMode ? Color.black.opacity(0.10) : Color.white.opacity(0.09)),
+                lineWidth: 1
+            )
+        )
         .guideAnchor(.librarySearchControl)
-        .onChange(of: isLibrarySearchFocused) { _, focused in
-            if !focused {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isLibrarySearchExpanded = false
+    }
+
+    private var creationMenu: some View {
+        Menu {
+            Button { showNewFolderSheet = true } label: {
+                Label(t("new.folder"), systemImage: "folder.badge.plus")
+            }
+            if selectedSubTab == .downloads {
+                Button { startImport() } label: {
+                    Label(t("import"), systemImage: "square.and.arrow.down")
                 }
             }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(themeColors.textPrimary.opacity(0.88))
+                .frame(width: 36, height: 36)
         }
+        .modifier(LibraryMenuStyleCompat())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(selectedSubTab == .downloads ? t("new.folder") + " · " + t("import") : t("new.folder"))
+        .accessibilityLabel(t("add"))
     }
 
     private func libraryToolbarActions(tint: Color) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
+            if selectedContentType == .wallpaper {
+                wallpaperRatioPicker(color: tint)
+                Divider().frame(height: 18)
+            }
+            if selectedContentType != .anime {
+                if selectedSubTab == .downloads {
+                    creationMenu.guideAnchor(.libraryImportButton)
+                } else {
+                    creationMenu
+                }
+            }
             // 编辑模式下：全选 + 删除 放在完成左边
             if isEditing {
                 let totalCount = selectableItemCount
@@ -3796,17 +4179,14 @@ struct MyLibraryContentView: View {
                 } label: {
                     Text(selectedItems.count == totalCount ? t("deselect.all") : t("select.all"))
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(themeColors.textPrimary.opacity(0.88))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .frame(height: 36)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(.regularMaterial)
-                                .opacity(0.5)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                            isLightMode
+                                ? Color.black.opacity(0.06)
+                                : Color.white.opacity(0.085),
+                            in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
@@ -3824,15 +4204,8 @@ struct MyLibraryContentView: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.red.opacity(0.7))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.red.opacity(0.4), lineWidth: 1)
-                    )
+                    .frame(height: 36)
+                    .background(.red.opacity(0.72), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
@@ -3840,104 +4213,69 @@ struct MyLibraryContentView: View {
                 .opacity(selectedItems.isEmpty ? 0.5 : 1)
             }
 
-            toolbarCapsuleButton(
-                title: isEditing ? t("done") : t("edit"),
-                systemImage: isEditing ? "checkmark.circle.fill" : "checkmark.circle",
-                tint: tint,
-                prominence: isEditing ? .primary : .secondary
-            ) {
-                withAnimation {
-                    isEditing.toggle()
-                    selectedItems.removeAll()
-                }
+            Button {
+                isEditing.toggle()
+                selectedItems.removeAll()
+            } label: {
+                Text(isEditing ? t("done") : t("library.select"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(themeColors.textPrimary.opacity(0.92))
+                    .padding(.horizontal, 18).frame(height: 36)
+                    .background(
+                        isEditing
+                            ? tint.opacity(0.29)
+                            : (isLightMode ? Color.black.opacity(0.06) : Color.white.opacity(0.085)),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            isLightMode ? Color.black.opacity(0.10) : Color.white.opacity(0.09),
+                            lineWidth: 0.75
+                        )
+                    )
             }
+            .buttonStyle(.plain).pointingHandCursor()
             .guideAnchor(.libraryEditButton)
-
-            if selectedContentType != .anime {
-                toolbarCapsuleButton(
-                    title: t("new.folder"),
-                    systemImage: "folder.badge.plus",
-                    tint: tint,
-                    prominence: .secondary
-                ) {
-                    showNewFolderSheet = true
-                }
-
-                // 统一导入按钮（仅下载标签下显示）
-                if selectedSubTab == .downloads {
-                    toolbarCapsuleButton(
-                        title: t("import"),
-                        systemImage: "square.and.arrow.down",
-                        tint: tint,
-                        prominence: .primary
-                    ) {
-                        startImport()
-                    }
-                    .guideAnchor(.libraryImportButton)
-                }
-            }
-
             libraryUtilityMenu(tint: tint)
         }
     }
 
     private var subTabDropdown: some View {
         Menu {
-            ForEach(SubTab.allCases, id: \.self) { tab in
-                Button(tab.title) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        selectedSubTab = tab
-                        isEditing = false
-                        selectedItems.removeAll()
-                    }
-                }
-            }
+            Picker(t("my.media.library"), selection: $selectedSubTab) {
+                ForEach(SubTab.allCases, id: \.self) { tab in Text(tab.title).tag(tab) }
+            }.pickerStyle(.inline).labelsHidden()
         } label: {
-            Text(selectedSubTab.title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.95))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .liquidGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 8, style: .continuous), lightweight: true)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                )
+            menuTitle(selectedSubTab == .downloads ? t("library.downloaded") : selectedSubTab.title)
+                .foregroundStyle(themeColors.textPrimary.opacity(0.88))
         }
         .modifier(LibraryMenuStyleCompat())
-        .fixedSize(horizontal: true, vertical: false)
-        .pointingHandCursor()
+        .menuIndicator(.hidden).fixedSize().pointingHandCursor()
+    }
+
+    private func menuTitle(_ title: String, icon: String? = nil) -> some View {
+        HStack(spacing: 7) {
+            if let icon { Image(systemName: icon).font(.system(size: 15)) }
+            Text(title).font(.system(size: 14, weight: .medium))
+            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+        }.frame(height: 36).contentShape(Rectangle())
     }
 
     private func wallpaperRatioPicker(color: Color) -> some View {
-        HStack(spacing: 0) {
-            ForEach(WallpaperRatioFilter.allCases, id: \.self) { filter in
-                Button {
-                    wallpaperRatioFilter = filter
-                    isEditing = false
-                    selectedItems.removeAll()
-                } label: {
-                    Text(filter.title)
-                        .font(.system(size: 12, weight: activeRatioFilter == filter ? .semibold : .medium))
-                        .foregroundStyle(activeRatioFilter == filter ? .white : .white.opacity(0.7))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(activeRatioFilter == filter ? color.opacity(0.35) : Color.clear)
-                        )
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
-            }
+        Menu {
+            Picker(t("filters"), selection: Binding(get: { wallpaperRatioFilter }, set: { filter in
+                wallpaperRatioFilter = filter
+                isEditing = false
+                selectedItems.removeAll()
+            })) {
+                ForEach(WallpaperRatioFilter.allCases, id: \.self) { filter in Text(filter.title).tag(filter) }
+            }.pickerStyle(.inline).labelsHidden()
+        } label: {
+            menuTitle(activeRatioFilter == .all ? t("filters") : activeRatioFilter.title, icon: "slider.horizontal.3")
+                .foregroundStyle(activeRatioFilter == .all ? themeColors.textPrimary.opacity(0.88) : color)
         }
-        .padding(.horizontal, 2)
-        .padding(.vertical, 2)
-        .liquidGlassSurface(.regular, in: RoundedRectangle(cornerRadius: 8, style: .continuous), lightweight: true)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
-        )
+        .modifier(LibraryMenuStyleCompat())
+        .menuIndicator(.hidden).fixedSize().pointingHandCursor()
     }
 
     @ViewBuilder
@@ -3945,8 +4283,14 @@ struct MyLibraryContentView: View {
         let hasMenuItems = selectedSubTab == .downloads
         && (selectedContentType == .wallpaper || selectedContentType == .video)
 
-        if hasMenuItems {
+        if hasMenuItems || currentUndo != nil {
             Menu {
+                if currentUndo != nil {
+                    Button { undoLibraryChange() } label: {
+                        Label(t("library.undo") + "  ⌘Z", systemImage: "arrow.uturn.backward")
+                    }
+                    if hasMenuItems { Divider() }
+                }
                 if selectedSubTab == .downloads {
                     switch selectedContentType {
                     case .wallpaper:
@@ -3993,16 +4337,18 @@ struct MyLibraryContentView: View {
                     }
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                Image(systemName: "ellipsis")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(themeColors.textPrimary.opacity(0.84))
                     .frame(width: 36, height: 36)
                     .liquidGlassSurface(.regular, in: Circle(), lightweight: true)
                     .overlay(
                         Circle()
-                            .stroke(Color.white.opacity(0.1), lineWidth: 0.5)
+                            .stroke(isLightMode ? Color.black.opacity(0.10) : Color.white.opacity(0.1), lineWidth: 0.5)
                     )
             }
+            .menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel(t("guide.library.more.title"))
             .guideAnchor(.libraryMoreMenuButton)
             .modifier(LibraryMenuStyleCompat())
             .pointingHandCursor()
@@ -4022,133 +4368,61 @@ struct MyLibraryContentView: View {
         }
     }
 
-    private enum ToolbarButtonProminence {
-        case primary
-        case secondary
-    }
-
-    private func toolbarCapsuleButton(
-        title: String,
-        systemImage: String,
-        tint: Color,
-        prominence: ToolbarButtonProminence,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 12, weight: .semibold))
-
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background {
-                Group {
-                    if prominence == .primary {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(tint.opacity(0.3))
-                    } else {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(.regularMaterial)
-                            .opacity(0.5)
-                    }
-                }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(prominence == .primary ? tint.opacity(0.24) : Color.white.opacity(0.15), lineWidth: 1)
-                )
-            }
-        }
-        .buttonStyle(.plain)
-        .pointingHandCursor()
-    }
-
     // MARK: - 文件夹面包屑
     @ViewBuilder
     private func folderBreadcrumb(
-        folderStack: [String],
-        isInFolder: Bool,
-        onBack: @escaping () -> Void,
-        onRoot: @escaping () -> Void,
-        onAdd: @escaping () -> Void
+        folderStack: [String], currentID: String?, type: LibraryFolder.FolderContentType,
+        onBack: @escaping () -> Void, onRoot: @escaping () -> Void, onAdd: @escaping () -> Void
     ) -> some View {
-        if isInFolder {
-            HStack(spacing: 6) {
-                Button(action: onRoot) {
-                    Image(systemName: "house")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
-
-                if !folderStack.isEmpty {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.white.opacity(0.3))
-
-                    Text("...")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.5))
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.white.opacity(0.3))
-                }
-
-                Button(action: onBack) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.left")
-                            .font(.system(size: 10))
-                        Text(t("back"))
-                            .font(.system(size: 12, weight: .medium))
+        if let currentID {
+            let path = folderStack + [currentID]
+            HStack(spacing: 10) {
+                Button(action: onBack) { Image(systemName: "chevron.left").frame(width: 24, height: 24) }
+                    .help(t("back")).accessibilityLabel(t("back"))
+                Button(action: onRoot) { Label(t("my.media.library"), systemImage: "folder").lineLimit(1) }
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 10) {
+                            ForEach(path, id: \.self) { id in
+                                if let folder = folderStore.folder(withID: id, contentType: type) {
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                    Button { returnToAncestor(id, type: type, stack: folderStack) } label: {
+                                        Text(folder.name).lineLimit(1).truncationMode(.middle)
+                                            .frame(maxWidth: 240).help(folder.name)
+                                    }
+                                    .fontWeight(id == currentID ? .semibold : .regular)
+                                    .foregroundStyle(
+                                        themeColors.textPrimary.opacity(id == currentID ? 1 : 0.68)
+                                    )
+                                    .allowsHitTesting(id != currentID).id(id)
+                                }
+                            }
+                        }.frame(height: 26)
                     }
-                    .foregroundStyle(.white.opacity(0.7))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(.regularMaterial)
-                            .opacity(0.4)
-                    )
+                    .scrollIndicators(.hidden).frame(height: 26)
+                    .onChange(of: currentID, initial: true) { _, id in proxy.scrollTo(id, anchor: .trailing) }
                 }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
-
-                Spacer()
-
-                Button(action: onAdd) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(t("add"))
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(.white.opacity(0.92))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(.regularMaterial)
-                            .opacity(0.5)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .pointingHandCursor()
+                Button(action: onAdd) { Label(t("add"), systemImage: "plus").fixedSize() }
             }
-            .padding(.horizontal, 4)
+            .font(.system(size: 14)).foregroundStyle(themeColors.textSecondary)
+            .buttonStyle(.plain).padding(.horizontal, 6)
         }
     }
 
-    // MARK: - 首屏加载占位
+    private func returnToAncestor(_ id: String, type: LibraryFolder.FolderContentType, stack: [String]) {
+        guard let index = stack.firstIndex(of: id),
+              libraryCardTransitionContentIsUnlocked(folderID: id, contentType: type) else { return }
+        let prefix = Array(stack.prefix(through: index))
+        if type == .wallpaper {
+            wallpaperFolderStack = prefix
+            popWallpaperFolder()
+        } else {
+            mediaFolderStack = prefix
+            popMediaFolder()
+        }
+    }
 
+    // MARK: - Loading
     /// 与真实网格同列数、同卡片比例的骨架；数据到位替换成网格时不跳版。
     private func libraryGridLoadingPlaceholder(config: LibraryGridConfig) -> some View {
         let cardHeight = config.cardWidth
@@ -4174,22 +4448,22 @@ struct MyLibraryContentView: View {
 
             Text(title)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(themeColors.textPrimary.opacity(0.88))
 
             Text(subtitle)
                 .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.5))
+                .foregroundStyle(themeColors.textSecondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, minHeight: 160)
         .padding(24)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.03))
+                .fill(isLightMode ? Color.white.opacity(0.70) : Color.white.opacity(0.03))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                .stroke(themeColors.borderDefault, lineWidth: 1)
         )
     }
 
@@ -4216,12 +4490,15 @@ struct MyLibraryContentView: View {
             toggleSelection(wallpaper.id)
         } else {
             savedLibraryScrollOffset = libraryScrollRuntimeState.currentOffset
-            wallpaperContext = wallpaperItems.map(\.wallpaper)
+            wallpaperContext = wallpaperGrid.orderedItems.map(\.wallpaper)
             selectedWallpaper = wallpaper
         }
     }
 
-    private func handleFolderTap(_ folder: LibraryFolder) {
+    private func handleFolderTap(_ presented: LibraryFolder) {
+        guard let folder = folderStore.folder(withID: presented.id, contentType: presented.contentType),
+              libraryPathAccessible, folder.parentFolderID == activeFolderPath.last,
+              folder.collection == (selectedSubTab == .favorites ? .favorites : .downloads) else { return }
         if isEditing {
             toggleSelection("folder_\(folder.id)")
             return
@@ -4234,7 +4511,10 @@ struct MyLibraryContentView: View {
                 Task { @MainActor in
                     let reason = String(format: t("folder.unlockReason"), folder.name)
                     let success = await lockService.unlockFolder(folderID: folder.id, reason: reason)
-                    if success {
+                    if success, gridSession.isActive, !isEditing, libraryPathAccessible,
+                       validLibraryPath(activeFolderPath + [folder.id], type: folder.contentType),
+                       (selectedContentType == .wallpaper && folder.contentType == .wallpaper ||
+                        selectedContentType == .video && folder.contentType == .media) {
                         navigateToFolder(folder)
                     }
                 }
@@ -4246,6 +4526,7 @@ struct MyLibraryContentView: View {
     }
 
     private func navigateToFolder(_ folder: LibraryFolder) {
+        guard validLibraryPath(activeFolderPath + [folder.id], type: folder.contentType) else { return }
         switch folder.contentType {
         case .wallpaper:
             navigateToWallpaperFolder(folder.id)
@@ -4259,7 +4540,7 @@ struct MyLibraryContentView: View {
             toggleSelection(item.id)
         } else {
             savedLibraryScrollOffset = libraryScrollRuntimeState.currentOffset
-            mediaContext = mediaItems.map(\.mediaItem)
+            mediaContext = mediaGrid.orderedItems.map(\.mediaItem)
             selectedMedia = item
         }
     }
@@ -4294,15 +4575,16 @@ struct MyLibraryContentView: View {
     private var currentItemIDs: [String] {
         switch selectedContentType {
         case .wallpaper:
-            return orderedWallpaperGridItems.map(\.id)
+            return wallpaperGrid.index.ids
         case .video:
-            return orderedMediaGridItems.map(\.id)
+            return mediaGrid.index.ids
         case .anime:
             return selectedSubTab == .downloads ? currentAnimeDownloadItems.map(\.id) : currentAnimeItems.map(\.id)
         }
     }
 
     private func deleteSelectedItems() {
+        libraryUndo = nil
         let removedOrderIDs = selectedItems
         // 分离文件夹 ID 和普通项目 ID
         let folderIDs = selectedItems.filter { $0.hasPrefix("folder_") }
@@ -4381,6 +4663,7 @@ struct MyLibraryContentView: View {
     }
 
     private func deleteWallpaperItem(_ item: AnyWallpaperItem) {
+        libraryUndo = nil
         if selectedSubTab == .favorites {
             viewModel.removeWallpaperFavorites(withIDs: [item.id])
         } else {
@@ -4391,6 +4674,7 @@ struct MyLibraryContentView: View {
     }
 
     private func deleteMediaItem(_ item: AnyMediaItem) {
+        libraryUndo = nil
         if selectedSubTab == .favorites {
             mediaViewModel.removeFavorites(withIDs: [item.id])
         } else if MediaLibraryService.shared.downloadRecord(for: item.id) != nil {
@@ -4431,6 +4715,7 @@ struct MyLibraryContentView: View {
 
     /// 删除文件夹及其所有内容（包括子文件夹中的项目）
     private func deleteFolderWithContents(folderID: String, contentType: LibraryFolder.FolderContentType) {
+        libraryUndo = nil
         // 收集该文件夹及所有子文件夹的 ID
         var allFolderIDs = [folderID]
         func collectSubfolders(_ parentID: String) {
@@ -4698,12 +4983,12 @@ struct MyLibraryContentView: View {
         let contentWidth: CGFloat
         let gridItems: [GridItem]
 
-        init(contentWidth: CGFloat) {
+        init(contentWidth: CGFloat, adjustment: Int) {
             self.contentWidth = contentWidth
-            self.columnCount = contentWidth > 1200 ? 4 : (contentWidth > 800 ? 3 : 2)
-            self.spacing = 16
+            self.columnCount = LibraryGridDensity.columns(width: contentWidth, adjustment: adjustment, anime: false)
+            self.spacing = 9
             let totalSpacing = spacing * CGFloat(columnCount - 1)
-            self.cardWidth = floor((contentWidth - totalSpacing) / CGFloat(columnCount))
+            self.cardWidth = max(1, floor((contentWidth - totalSpacing) / CGFloat(columnCount)))
             self.gridItems = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: columnCount)
         }
     }
@@ -4733,12 +5018,12 @@ struct MyLibraryContentView: View {
         let contentWidth: CGFloat
         let gridItems: [GridItem]
 
-        init(contentWidth: CGFloat) {
+        init(contentWidth: CGFloat, adjustment: Int) {
             self.spacing = 12
             self.contentWidth = contentWidth
-            self.columnCount = contentWidth > 1200 ? 5 : (contentWidth > 800 ? 4 : 3)
+            self.columnCount = LibraryGridDensity.columns(width: contentWidth, adjustment: adjustment, anime: true)
             let totalSpacing = spacing * CGFloat(columnCount - 1)
-            self.cardWidth = floor((contentWidth - totalSpacing) / CGFloat(columnCount))
+            self.cardWidth = max(1, floor((contentWidth - totalSpacing) / CGFloat(columnCount)))
             self.gridItems = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: columnCount)
         }
     }
@@ -4986,6 +5271,127 @@ struct MyLibraryContentView: View {
 
 }
 
+// MARK: - 快速查看（高清请求随预览关闭而取消）
+private struct LibraryQuickCover: View {
+    let source: CardTransitionSource
+    let localURL: URL?
+    let session: LibraryGridSession
+    let closing: Bool
+    let requestClose: () -> Void
+    let didClose: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.mainTopBarContentPadding) private var topBarPadding
+    @State private var detail: NSImage?
+    @State private var expanded = false
+    @State private var origin: CGRect?
+    @State private var revision = 0
+
+    /// 背景中的 LibraryWindowAnchor 位于库中心，不使用屏幕或整个窗口的大小来猜侧栏偏移。
+    private func relativeCover(returning: Bool) -> CGRect? {
+        guard !reduceMotion, let host = session.hostView, let window = host.window, window === source.window,
+              let anchor = returning ? source.returnAnchor(in: window) : source.anchor, anchor.isUsable else { return nil }
+        let raw = host.convert(anchor.frameInWindow, from: nil)
+        let rect = localURL != nil && source.image.size.height > source.image.size.width
+            ? AVMakeRect(aspectRatio: source.image.size, insideRect: raw) : raw
+        return CGRect(x: rect.minX - host.bounds.midX,
+                      y: host.isFlipped ? rect.minY - host.bounds.midY : host.bounds.midY - rect.maxY,
+                      width: rect.width, height: rect.height)
+    }
+
+    private func updatePresentation(closing: Bool) {
+        revision &+= 1
+        let token = revision
+        if closing {
+            origin = relativeCover(returning: true)
+        } else if revision == 1 {
+            origin = relativeCover(returning: false)
+        }
+        let animation: Animation = origin == nil || reduceMotion
+            ? .easeOut(duration: 0.12)
+            : .spring(duration: closing ? 0.18 : 0.24, bounce: 0)
+        withAnimation(animation, completionCriteria: .removed) {
+            expanded = !closing
+        } completion: {
+            if closing, revision == token, !expanded { didClose() }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { viewport in
+            let image = detail ?? source.image
+            let horizontalInset: CGFloat = 56
+            let topInset = max(44, topBarPadding + 12)
+            let bottomInset: CGFloat = 32
+            let area = CGSize(
+                width: max(1, viewport.size.width - horizontalInset * 2),
+                height: max(1, viewport.size.height - topInset - bottomInset)
+            )
+            let expandedOffsetY = (topInset - bottomInset) * 0.5
+            let fit = AVMakeRect(aspectRatio: image.size, insideRect: CGRect(origin: .zero, size: area))
+            // 第一帧就具备来源几何；不能等 onChange 后才从全尺寸改为小图。
+            let start = revision == 0 ? relativeCover(returning: false) : origin
+            let collapsed = !expanded && !reduceMotion ? start : nil
+            let size = collapsed?.size ?? fit.size
+            let sourceRadius = source.anchor.cornerRadius > 0
+                ? source.anchor.cornerRadius
+                : LibraryGridCellMetrics.cornerRadius
+            let expandedRadius = min(18, max(sourceRadius, min(fit.width, fit.height) * 0.08))
+            let cornerRadius = min(collapsed == nil ? expandedRadius : sourceRadius,
+                                   min(size.width, size.height) * 0.5)
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            ZStack {
+                Color.black.opacity(expanded ? 0.76 : 0)
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipShape(shape)
+                    .overlay(
+                        shape
+                            .strokeBorder(Color.white.opacity(expanded ? 0.16 : 0), lineWidth: 1)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(expanded ? 0.45 : 0),
+                        radius: expanded ? 28 : 0,
+                        y: expanded ? 12 : 0
+                    )
+                    .scaleEffect(!expanded && collapsed == nil ? 0.96 : 1)
+                    .offset(x: collapsed?.midX ?? 0, y: collapsed?.midY ?? expandedOffsetY)
+                    .opacity(expanded || collapsed != nil ? 1 : 0)
+            }
+            .frame(width: viewport.size.width, height: viewport.size.height)
+            .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture(perform: requestClose)
+            .overlay(alignment: .topTrailing) {
+                Button(action: requestClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 32, height: 32)
+                        .liquidGlassSurface(.prominent, tint: Color.black.opacity(0.28), in: Circle())
+                        .environment(\.colorScheme, .dark)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, topBarPadding + 10)
+                .padding(.trailing, 14)
+                .accessibilityLabel(t("menubar.quick.close"))
+                .opacity(expanded ? 1 : 0)
+            }
+            .task(id: localURL) {
+                guard let localURL else { return }
+                let result = await WallpaperTransitionImageLoader.load(url: localURL,
+                    viewportSize: area, displayScale: displayScale, itemID: source.itemID)
+                guard !Task.isCancelled, let result else { return }
+                withAnimation(.easeOut(duration: 0.12)) { detail = result }
+            }
+        }
+        .onChange(of: closing, initial: true) { _, value in updatePresentation(closing: value) }
+    }
+}
+
 // MARK: - 库视图氛围背景（独立观察 ArcBackgroundSettings）
 /// 从 MyLibraryContentView 下沉而来：自行观察 ArcBackgroundSettings，
 /// 外观设置（点阵/噪点/颗粒度）变化时只重建本背景，不触发整个库视图 body 重算。
@@ -4994,15 +5400,24 @@ private struct LibraryAtmosphereBackground: View {
     @ObservedObject private var arcSettings = ArcBackgroundSettings.shared
 
     var body: some View {
-        ArcAtmosphereBackground(
-            tint: tint,
-            referenceImage: nil,
-            isLightMode: false,
-            dotGridOpacity: arcSettings.dotGridOpacity,
-            useNoise: arcSettings.useNoiseTexture,
-            grainIntensity: arcSettings.grainIntensity,
-            lightweight: true
-        )
+        if arcSettings.compactMode {
+            arcSettings.compactBackground
+        } else {
+            ArcAtmosphereBackground(
+                tint: tint,
+                referenceImage: nil,
+                isLightMode: arcSettings.isLightMode,
+                dotGridOpacity: arcSettings.dotGridOpacity,
+                useNoise: arcSettings.useNoiseTexture,
+                grainIntensity: arcSettings.grainIntensity,
+                lightweight: true
+            )
+            .overlay(
+                arcSettings.isLightMode
+                    ? Color.white.opacity(0.32)
+                    : Color(hex: "181B25").opacity(0.45)
+            )
+        }
     }
 }
 
@@ -5011,78 +5426,86 @@ struct ContentTypePicker: View {
     @Binding var selected: ContentType
 
     @Namespace private var selectionNamespace
+    @Environment(\.themeColors) private var colors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var hoveredType: ContentType?
 
     var body: some View {
         HStack(spacing: 6) {
             ForEach(ContentType.allCases, id: \.self) { type in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        selected = type
-                    }
+                    selected = type
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: type.icon)
                             .font(.system(size: 13, weight: .semibold))
 
-                        Text(type.displayName)
+                        Text(type == .anime ? type.displayName : t(type == .wallpaper ? "library.wallpaperTab" : "library.media"))
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .foregroundStyle(labelColor(for: type))
-                    .frame(minWidth: 86, minHeight: 32)
+                    .frame(minWidth: 76, minHeight: 30)
                     .padding(.horizontal, 10)
                     .background {
                         if selected == type {
                             selectedTypeGlass
                         } else if hoveredType == type {
                             Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.1))
+                                .fill(colors.controlFillHover)
                         }
                     }
                 }
                 .buttonStyle(.plain)
+                .help(type.displayName)
+                .accessibilityAddTraits(selected == type ? .isSelected : [])
                 .contentShape(Capsule(style: .continuous))
                 .onHover { hovering in
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.12)) {
                         hoveredType = hovering ? type : (hoveredType == type ? nil : hoveredType)
                     }
                 }
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .liquidGlassSurface(.regular, in: Capsule(style: .continuous))
+        .padding(3)
+        .background(
+            reduceTransparency
+                ? (colors.isDarkMode ? Color(hex: "2A2C35") : Color(hex: "E6E9EF"))
+                : colors.controlFill,
+            in: Capsule()
+        )
+        .overlay(Capsule().strokeBorder(colors.borderSubtle, lineWidth: 0.75))
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1), value: selected)
     }
 
     private func labelColor(for type: ContentType) -> Color {
         if selected == type {
-            return .white.opacity(0.96)
+            return colors.isDarkMode ? .white.opacity(0.96) : Color(hex: "9D174D")
         }
         if hoveredType == type {
-            return .white.opacity(0.86)
+            return colors.textPrimary.opacity(0.9)
         }
-        return .white.opacity(0.72)
+        return colors.textSecondary
     }
 
     @ViewBuilder
     private var selectedTypeGlass: some View {
         Capsule(style: .continuous)
-            .fill(Color.white.opacity(0.12))
+            .fill(Color(hex: "DE829A").opacity(reduceTransparency ? 0.48 : (colors.isDarkMode ? 0.26 : 0.20)))
             .overlay(
                 Capsule(style: .continuous)
                     .stroke(
                         LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.34),
-                                Color.white.opacity(0.08)
-                            ],
+                            colors: colors.isDarkMode
+                                ? [Color.white.opacity(0.19), Color.white.opacity(0.035)]
+                                : [Color(hex: "DE829A").opacity(0.45), Color(hex: "DE829A").opacity(0.18)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
                         lineWidth: 0.8
                     )
             )
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+            .shadow(color: colors.shadowColor.opacity(0.4), radius: 4, y: 2)
             .matchedGeometryEffect(id: "libraryContentTypeGlass", in: selectionNamespace)
     }
 }
@@ -5099,6 +5522,8 @@ struct AnimeLibraryCard: View {
     @State private var isHovered = false
     @State private var progressText: String? = nil
     @State private var progressValue: Double? = nil
+    @Environment(\.themeColors) private var themeColors
+    @Environment(\.arcIsLightMode) private var isLightMode
 
     /// 竖版封面（10:14 比例）
     private var imageHeight: CGFloat {
@@ -5207,12 +5632,17 @@ struct AnimeLibraryCard: View {
             .frame(width: cardWidth, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(Color(hex: "1A1D24").opacity(0.6))
+                    .fill(isLightMode ? Color.white.opacity(0.92) : Color(hex: "1A1D24").opacity(0.6))
             )
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.white.opacity(isHovered ? 0.18 : 0.08), lineWidth: isHovered ? 1.5 : 1)
+                    .stroke(
+                        isLightMode
+                            ? Color.black.opacity(isHovered ? 0.16 : 0.08)
+                            : Color.white.opacity(isHovered ? 0.18 : 0.08),
+                        lineWidth: isHovered ? 1.5 : 1
+                    )
             )
         }
         .buttonStyle(.plain)
@@ -5236,7 +5666,7 @@ struct AnimeLibraryCard: View {
                 // 标题
                 Text(anime.title)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.95))
+                    .foregroundStyle(themeColors.textPrimary.opacity(0.95))
                     .lineLimit(1)
 
                 // 进度 / 集数信息
@@ -5244,10 +5674,10 @@ struct AnimeLibraryCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 8, weight: .regular))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(themeColors.textSecondary.opacity(0.75))
                         Text(progressText)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(themeColors.textSecondary)
                             .lineLimit(1)
                     }
                 } else if let episode = anime.latestEpisode?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -5255,10 +5685,10 @@ struct AnimeLibraryCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 8, weight: .regular))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(themeColors.textSecondary.opacity(0.75))
                         Text(episode)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(themeColors.textSecondary)
                             .lineLimit(1)
                     }
                 }
@@ -5268,7 +5698,7 @@ struct AnimeLibraryCard: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             RoundedRectangle(cornerRadius: 2)
-                                .fill(.white.opacity(0.15))
+                                .fill(isLightMode ? Color.black.opacity(0.12) : .white.opacity(0.15))
                                 .frame(height: 3)
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(LiquidGlassColors.tertiaryBlue.opacity(0.8))
@@ -5430,6 +5860,35 @@ private struct AnyMediaItem: Identifiable {
 
         // 远程封面等：保持探测（站点可能返回 GIF 但后缀不是 .gif）
         return true
+    }
+}
+
+private struct LibrarySnapshot<Item: Identifiable> where Item.ID == String {
+    let page: LibraryGridPage
+    let orderRevision: Int
+    let folders: [LibraryFolder]
+    let containsLockedFolder: Bool
+    let allItemIDs: [String]
+    let order: [String]
+    let entries: [LibraryGridEntry<Item>]
+    let index: LibraryGridIndex
+    let orderedItems: [Item]
+
+    init(items: [Item] = [], folders: [LibraryFolder] = [], allItemIDs: [String] = [], order: [String] = [],
+         page: LibraryGridPage = LibraryGridPage(), orderRevision: Int = 0) {
+        self.page = page
+        self.orderRevision = orderRevision
+        self.folders = folders
+        containsLockedFolder = folders.contains(where: \.isLocked)
+        self.allItemIDs = allItemIDs
+        self.order = order
+        var byID = [String: LibraryGridEntry<Item>]()
+        byID.reserveCapacity(items.count + folders.count)
+        for folder in folders { byID["folder_" + folder.id] = .folder(folder) }
+        for item in items { byID[item.id] = .item(item) }
+        entries = order.compactMap { byID.removeValue(forKey: $0) }
+        index = LibraryGridIndex(entries.map(\.id))
+        orderedItems = entries.compactMap { if case .item(let item) = $0 { return item }; return nil }
     }
 }
 

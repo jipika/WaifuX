@@ -1,6 +1,144 @@
 import SwiftUI
 import AppKit
 
+/// 同一份有序 ID 同时服务于拖放、视口恢复与键盘定位，不在视图更新时重扫。
+final class LibraryGridIndex {
+    let ids: [String]
+    let positions: [String: Int]
+
+    init(_ ids: [String]) {
+        self.ids = ids
+        positions = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func range(from anchor: String?, to target: String) -> Set<String> {
+        guard let end = positions[target] else { return [] }
+        let start = anchor.flatMap { positions[$0] } ?? end
+        return Set(ids[min(start, end)...max(start, end)])
+    }
+
+    func destination(from focus: String?, firstVisible: Int, delta: Int) -> Int? {
+        guard !ids.isEmpty else { return nil }
+        let proposed = focus.flatMap { positions[$0] }.map { $0 + delta } ?? firstVisible
+        return min(ids.count - 1, max(0, proposed))
+    }
+}
+
+struct LibraryGridDensity {
+    private static func baseline(width: CGFloat, anime: Bool) -> Int {
+        anime ? (width > 1200 ? 5 : (width > 800 ? 4 : 3))
+              : (width >= 1024 ? 4 : (width >= 750 ? 3 : 2))
+    }
+
+    /// 缩窗后原偏移可能已超出容量。由实际列数倒推下一档，反向捏合不必先消耗越界档位。
+    static func nextAdjustment(width: CGFloat, current: Int, delta: Int, anime: Bool) -> Int? {
+        let desired = current + delta
+        let adjustment = desired - baseline(width: width, anime: anime)
+        guard (-3...3).contains(adjustment),
+              columns(width: width, adjustment: adjustment, anime: anime) == desired else { return nil }
+        return adjustment
+    }
+
+    static func columns(width: CGFloat, adjustment: Int, anime: Bool) -> Int {
+        let spacing: CGFloat = anime ? 12 : 9
+        let minimum: CGFloat = anime ? 130 : 172
+        let capacity = max(1, Int((width + spacing) / (minimum + spacing)))
+        return min(capacity, max(1, baseline(width: width, anime: anime) + adjustment))
+    }
+}
+
+struct LibraryGridPage: Hashable {
+    var scope = ""
+    var filter = ""
+    var query = ""
+}
+
+/// 手指位移只参与合成，不出版面状态；只有松手才用短程速度预测选择目标列数。
+struct LibraryPinch {
+    let columns: Int
+    let limits: ClosedRange<Int>
+    let pivot: CGPoint
+    private(set) var travel: CGFloat = 0
+    private(set) var velocity: CGFloat = 0
+    private(set) var sampledAt: TimeInterval = 0
+
+    mutating func sample(_ delta: CGFloat, at time: TimeInterval) {
+        guard delta.isFinite, time.isFinite else { return }
+        let dt = time - sampledAt
+        if sampledAt > 0, dt > 0, dt < 0.08 {
+            let speed = min(3, max(-3, delta / dt))
+            velocity = speed * 0.55 + (speed * velocity < 0 ? 0 : velocity * 0.45)
+        } else { velocity = 0 }
+        sampledAt = time
+        // 饱和时不积累越界量，反向立即跟手。
+        let lower = -CGFloat(limits.upperBound - columns) * 0.20 - 0.10
+        let upper = CGFloat(columns - limits.lowerBound) * 0.20 + 0.10
+        travel = min(upper, max(lower, travel + delta))
+    }
+
+    func destination(at time: TimeInterval) -> Int {
+        let projected = time - sampledAt < 0.08 ? velocity * 0.024 : 0
+        let steps = Int(((travel + projected) / 0.20).rounded())
+        return min(limits.upperBound, max(limits.lowerBound, columns - steps))
+    }
+
+    var scale: CGFloat {
+        let atEdge = travel > 0 ? columns == limits.lowerBound : columns == limits.upperBound
+        let span: CGFloat = atEdge ? 0.055 : (travel < 0 ? 0.29 : 0.76)
+        return 1 + span * tanh(travel / span)
+    }
+
+    func magnified(_ rect: CGRect, scale: CGFloat) -> CGRect {
+        let x: CGFloat = pivot.x + (rect.origin.x - pivot.x) * scale
+        let y: CGFloat = pivot.y + (rect.origin.y - pivot.y) * scale
+        let size = CGSize(width: rect.size.width * scale, height: rect.size.height * scale)
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+    }
+}
+
+struct LibraryGridAnchor {
+    let id: String
+    let distance: CGFloat
+    let offset: CGFloat
+
+    func target(in index: LibraryGridIndex, origin: (Int) -> CGFloat?) -> CGFloat {
+        guard let position = index.positions[id], let y = origin(position) else { return offset }
+        return max(0, y + distance)
+    }
+}
+
+@MainActor
+final class LibraryGridSession {
+    weak var coordinator: ExploreGridCoordinator?
+    weak var hostView: NSView?
+    var isActive = false
+    var anchors: [LibraryGridPage: LibraryGridAnchor] = [:]
+    var paths: [String: [String]] = [:]
+}
+
+/// 空库没有 NSCollectionView，仍须将 ⌘F 限定在库所在的实际窗口。
+struct LibraryWindowAnchor: NSViewRepresentable {
+    let session: LibraryGridSession
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        session.hostView = view
+        return view
+    }
+    func updateNSView(_ nsView: NSView, context: Context) { session.hostView = nsView }
+}
+
+struct LibraryGridPresentation {
+    let index: LibraryGridIndex
+    let selection: Set<String>
+    let page: LibraryGridPage
+    let session: LibraryGridSession
+    let acceptsInput: () -> Bool
+    let select: (Set<String>, Bool, Bool) -> Void
+    let densityLimits: (CGFloat) -> ClosedRange<Int>
+    let allowsPinch: () -> Bool
+    let changeDensity: (Int) -> Bool
+}
+
 /// 通用 NSCollectionView 桥接容器
 /// 将 NSCollectionView + Cell 复用接入 SwiftUI，替换 LazyVGrid 实现 60fps 滚动
 struct ExploreGridContainer: NSViewRepresentable {
@@ -87,6 +225,7 @@ struct ExploreGridContainer: NSViewRepresentable {
     /// Escape 键回调。NSCollectionView 抢占 first responder 后 SwiftUI 的
     /// onKeyPress 不再收到事件，这里从 NSScrollView.keyDown 兜底转发。
     var onEscape: (() -> Void)? = nil
+    var library: LibraryGridPresentation? = nil
 
     func makeNSView(context: Context) -> NSScrollView {
         AppLogger.throttled(.error, .general, key: "tabtrace.grid.makeNSView", interval: 2,
@@ -110,7 +249,21 @@ struct ExploreGridContainer: NSViewRepresentable {
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.visibility", interval: 2,
                 "[TabTrace] 5.grid visibility | visible=\(isVisible ? 1 : 0) items=\(itemCount()) width=\(Int(layoutWidth))")
         }
+        let restoreLibrary = library.map { state in
+            isVisible && (state.session.coordinator !== coordinator || visibilityChanged || columnCountChanged
+                || previousParent.library?.page != state.page || restoreScrollToken != coordinator.lastRestoreScrollToken)
+        } ?? false
+        if library != nil, restoreLibrary || visibilityChanged { coordinator.captureLibraryAnchor() }
         coordinator.parent = self
+        if library != nil || previousParent.library != nil {
+            coordinator.syncLibraryZoom(from: previousParent, geometryChanged: layoutWidthChanged ||
+                hoverAllowanceChanged || contentInsetsChanged || cellClassChanged || visibilityChanged)
+        }
+        if isVisible { library?.session.coordinator = coordinator }
+        if let library, previousParent.library?.page != library.page || visibilityChanged ||
+            previousParent.library?.index !== library.index {
+            coordinator.syncLibraryFocus(reset: previousParent.library?.page != library.page || !isVisible)
+        }
         coordinator.syncHeaderCollapseStateFromParent()
         coordinator.syncGridSpacingIfNeeded(gridSpacing)
         coordinator.syncReorderDropRegistrationIfNeeded()
@@ -167,7 +320,7 @@ struct ExploreGridContainer: NSViewRepresentable {
             coordinator.reloadData()
         } else if newCount != coordinator.lastItemCount {
             let oldCount = coordinator.lastItemCount
-            let isAppendOnly = cellClassForItem == nil
+            let isAppendOnly = library == nil && cellClassForItem == nil
                 && !reloadRequested
                 && coordinator.isAppendOnlyPrefixPreserved(oldCount: oldCount, newCount: newCount)
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload", interval: 2,
@@ -180,6 +333,9 @@ struct ExploreGridContainer: NSViewRepresentable {
             } else {
                 coordinator.reloadData()
             }
+        } else if let library, let previous = previousParent.library,
+                  library.index === previous.index, !reloadRequested {
+            coordinator.refreshLibrarySelection(previous: previous.selection, current: library)
         } else if coordinator.reconcileItemOrderIfNeeded() {
             // 已按 ID 顺序差异安排了移动动画或整屏重配，动画结束会顺带重配可见 cell。
         } else if coordinator.hasContentFingerprintChanged(count: newCount) {
@@ -187,20 +343,23 @@ struct ExploreGridContainer: NSViewRepresentable {
             AppLogger.throttled(.error, .general, key: "tabtrace.grid.reload", interval: 2,
                 "[TabTrace] 6.grid reload | reason=fingerprint items=\(newCount)")
             coordinator.reloadData()
-        } else if reloadRequested {
+        } else if reloadRequested || (library != nil && library?.index.ids != previousParent.library?.index.ids) {
             coordinator.refreshVisibleItems()
+        } else if let library, let previous = previousParent.library {
+            coordinator.refreshLibrarySelection(previous: previous.selection, current: library)
         }
 
         coordinator.lastReloadToken = reloadToken
 
-        if scrollToTopToken != coordinator.lastScrollToTopToken {
+        if restoreLibrary { coordinator.scheduleLibraryRestore() }
+        if library == nil, scrollToTopToken != coordinator.lastScrollToTopToken {
             coordinator.lastScrollToTopToken = scrollToTopToken
             coordinator.scrollToTop()
         }
 
         if restoreScrollToken != coordinator.lastRestoreScrollToken {
             coordinator.lastRestoreScrollToken = restoreScrollToken
-            coordinator.restoreScrollOffset(restoreScrollOffset)
+            if library == nil { coordinator.restoreScrollOffset(restoreScrollOffset) }
         }
 
         if externalScrollDownToken != coordinator.lastExternalScrollDownToken {

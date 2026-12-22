@@ -53,6 +53,17 @@ private actor LocalImageThumbnailGenerationCoordinator {
     }
 }
 
+/// 与慢卷生成队列分离，避免已有小图被两张大图的解码阻塞。
+private actor LibraryThumbnailProbe {
+    static let shared = LibraryThumbnailProbe()
+
+    func usable(_ url: URL, above minimum: Int) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let bytes = attributes[.size] as? NSNumber else { return false }
+        return bytes.intValue > minimum
+    }
+}
+
 /// 「我的库」静图列表缩略图缓存。
 ///
 /// 外置卡/U 盘上的原图常为数 MB～数十 MB；若卡片直接 `KFImage(localFullFile)`，
@@ -66,6 +77,7 @@ final class LocalImageThumbnailCache {
     private let cacheDirectory: URL
     /// 同步存在性缓存：key = path_md5，value = 缓存文件是否可用
     private let existenceCache = NSCache<NSString, NSNumber>()
+    private var probes: [URL: Task<Bool, Never>] = [:]
 
     /// 列表封面目标边长。512px 在 Retina 网格卡上实测偏糊（用户 2026-10-27 反馈），
     /// 提到 768 对齐 GIF 中间帧链；尺寸编进缓存文件名，旧 512px 产物自然失效。
@@ -89,6 +101,28 @@ final class LocalImageThumbnailCache {
     }
 
     // MARK: - Public
+
+    /// 卡片和预取共享同一个未完成的探测，主线程不访问文件属性。
+    func checkedListThumbnail(forLocalFile sourceURL: URL) async -> URL? {
+        guard Self.isRasterImageFile(sourceURL), !Task.isCancelled else { return nil }
+        let path = sourceURL.standardizedFileURL.path
+        let out = cacheFileURL(forPathKey: path)
+        let probe: Task<Bool, Never>
+        if let pending = probes[out] {
+            probe = pending
+        } else {
+            probe = Task { [minUsableBytes] in
+                await LibraryThumbnailProbe.shared.usable(out, above: minUsableBytes)
+            }
+            probes[out] = probe
+        }
+        let usable = await probe.value
+        if probes[out] == probe {
+            probes[out] = nil
+            existenceCache.setObject(NSNumber(value: usable), forKey: path.md5 as NSString)
+        }
+        return usable && !probe.isCancelled && !Task.isCancelled ? out : nil
+    }
 
     /// 是否适合走本缓存（本地**静图**文件；GIF 返回 false，避免压成 JPEG 后无法 hover 播放）。
     nonisolated static func isRasterImageFile(_ url: URL) -> Bool {
@@ -150,10 +184,8 @@ final class LocalImageThumbnailCache {
         guard sourceURL.isFileURL, Self.isRasterImageFile(sourceURL) else { return nil }
         let pathKey = sourceURL.standardizedFileURL.path
         let out = cacheFileURL(forPathKey: pathKey)
-        if isUsableCachedImage(at: out) {
-            existenceCache.setObject(NSNumber(value: true), forKey: pathKey.md5 as NSString)
-            return out
-        }
+        if let ready = await checkedListThumbnail(forLocalFile: sourceURL) { return ready }
+        guard !Task.isCancelled else { return nil }
 
         let maxPixel = maxPixelSize
         let quality = jpegQuality
@@ -166,6 +198,7 @@ final class LocalImageThumbnailCache {
             )
         }
         guard let url = generated else { return nil }
+        probes.removeValue(forKey: out)?.cancel()
         existenceCache.setObject(NSNumber(value: true), forKey: pathKey.md5 as NSString)
         FileExistenceCache.shared.markExisting(atPath: url.path)
         return url
@@ -175,6 +208,7 @@ final class LocalImageThumbnailCache {
         guard sourceURL.isFileURL else { return }
         let pathKey = sourceURL.standardizedFileURL.path
         let out = cacheFileURL(forPathKey: pathKey)
+        probes.removeValue(forKey: out)?.cancel()
         try? fileManager.removeItem(at: out)
         existenceCache.removeObject(forKey: pathKey.md5 as NSString)
     }
@@ -190,8 +224,7 @@ final class LocalImageThumbnailCache {
     }
 
     private func isUsableCachedImage(at url: URL) -> Bool {
-        guard fileManager.fileExists(atPath: url.path),
-              let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
               let sz = attrs[.size] as? NSNumber,
               sz.intValue > minUsableBytes else {
             return false

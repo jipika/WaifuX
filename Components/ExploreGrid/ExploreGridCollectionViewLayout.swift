@@ -1,5 +1,28 @@
 import AppKit
 
+/// 库的每一页（包括混排的文件夹）使用同一种尺寸。坐标仍使用原瀑布流的取整和间距，
+/// 但只按请求范围创建 attributes，不为切换列数构建、排序整本图库。
+struct LibraryGridRows {
+    let count: Int
+    let columns: Int
+    let first: CGRect
+    let stride: CGSize
+
+    func frame(_ index: Int) -> CGRect {
+        first.offsetBy(dx: CGFloat(index % columns) * stride.width,
+                       dy: CGFloat(index / columns) * stride.height)
+    }
+
+    func candidates(in rect: CGRect) -> Range<Int> {
+        guard count > 0, !rect.isEmpty, stride.height > 0 else { return 0..<0 }
+        let lastRow = CGFloat((count - 1) / columns)
+        // 在换算为 Int 前限位，兼容 AppKit 的超大探测矩形。
+        let lower = min(lastRow, max(0, floor((rect.minY - first.maxY) / stride.height)))
+        let upper = min(lastRow, max(0, floor((rect.maxY - first.minY) / stride.height)))
+        return Int(lower) * columns ..< min(count, (Int(upper) + 1) * columns)
+    }
+}
+
 /// 网格布局代理协议
 @MainActor
 protocol ExploreGridCollectionViewLayoutDelegate: AnyObject {
@@ -26,9 +49,13 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
     private var columnEndY: [CGFloat] = []
     private var lastPreparedColumnCount: Int = 0
     var preferredColumnCount: Int?
+    var usesLibraryRows = false {
+        didSet { if oldValue != usesLibraryRows { needsCacheRebuild = true } }
+    }
+    private var libraryRows: LibraryGridRows?
 
     var cachedItemCount: Int {
-        cache.count
+        libraryRows?.count ?? cache.count
     }
 
     var preparedWidth: CGFloat {
@@ -79,6 +106,7 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
         let hoverAllowance = max(0, hoverExpansionAllowance)
 
         guard totalWidth > 0 else {
+            libraryRows = nil
             cache.removeAll()
             attributesByMinY.removeAll()
             contentHeight = 0
@@ -94,6 +122,7 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
               itemCount != lastPreparedItemCount ||
               hoverChanged else { return }
 
+        libraryRows = nil
         if let fixedCardSize {
             rebuildFixedGridCache(
                 fixedCardSize: fixedCardSize,
@@ -111,6 +140,27 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
         )
         let cardWidth = max(1, rawCardWidth)
         let itemWidth = cardWidth + hoverAllowance * 2
+
+        if usesLibraryRows {
+            let ratio = itemCount > 0 ? delegate.collectionView(collectionView,
+                aspectRatioForItemAt: IndexPath(item: 0, section: 0)) : 1
+            let height = round(cardWidth / (ratio > 0 ? ratio : 1))
+            let rows = LibraryGridRows(count: itemCount, columns: columnCount,
+                first: CGRect(x: contentInsets.left, y: contentInsets.top,
+                              width: itemWidth, height: height + hoverAllowance * 2),
+                stride: CGSize(width: cardWidth + columnSpacing, height: height + rowSpacing))
+            libraryRows = rows
+            cache.removeAll()
+            attributesByMinY.removeAll()
+            columnEndY.removeAll()
+            contentHeight = (itemCount > 0 ? rows.frame(itemCount - 1).maxY : 0) + contentInsets.bottom
+            lastPreparedColumnCount = columnCount
+            lastPreparedWidth = totalWidth
+            lastPreparedItemCount = itemCount
+            lastPreparedHoverAllowance = hoverAllowance
+            needsCacheRebuild = false
+            return
+        }
 
         // 每列的 x 偏移
         var xOffset: [CGFloat] = []
@@ -372,6 +422,15 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
 
     override func layoutAttributesForElements(in rect: NSRect) -> [NSCollectionViewLayoutAttributes] {
         rebuildCacheIfNeeded()
+        if let libraryRows {
+            return libraryRows.candidates(in: rect).compactMap { item in
+                let frame = libraryRows.frame(item)
+                guard frame.intersects(rect) else { return nil }
+                let attr = NSCollectionViewLayoutAttributes(forItemWith: IndexPath(item: item, section: 0))
+                attr.frame = frame
+                return attr
+            }
+        }
         guard !attributesByMinY.isEmpty else { return [] }
 
         var visibleAttributes: [NSCollectionViewLayoutAttributes] = []
@@ -412,6 +471,12 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
 
     override func layoutAttributesForItem(at indexPath: IndexPath) -> NSCollectionViewLayoutAttributes? {
         rebuildCacheIfNeeded()
+        if let libraryRows {
+            guard indexPath.section == 0, (0..<libraryRows.count).contains(indexPath.item) else { return nil }
+            let attr = NSCollectionViewLayoutAttributes(forItemWith: indexPath)
+            attr.frame = libraryRows.frame(indexPath.item)
+            return attr
+        }
         guard indexPath.item < cache.count else { return nil }
         return cache[indexPath.item]
     }
@@ -429,7 +494,7 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
     /// drop 永远不会发生 —— 表现为卡片能拖起来、松手毫无反应。
     override func layoutAttributesForDropTarget(at pointInCollectionView: NSPoint) -> NSCollectionViewLayoutAttributes? {
         rebuildCacheIfNeeded()
-        guard !cache.isEmpty else { return nil }
+        guard cachedItemCount > 0 else { return nil }
         let item = insertionIndex(for: pointInCollectionView)
         let attributes = NSCollectionViewLayoutAttributes(
             forInterItemGapBefore: IndexPath(item: item, section: 0)
@@ -443,7 +508,7 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
     /// collection view 用这个 frame 绘制内置的 inter-item gap 指示器。
     override func layoutAttributesForInterItemGap(before indexPath: IndexPath) -> NSCollectionViewLayoutAttributes? {
         rebuildCacheIfNeeded()
-        guard !cache.isEmpty else { return nil }
+        guard cachedItemCount > 0 else { return nil }
         let attributes = NSCollectionViewLayoutAttributes(forInterItemGapBefore: indexPath)
         attributes.frame = insertionIndicatorFrame(before: indexPath.item)
         return attributes
@@ -453,7 +518,7 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
     /// 点落在所有卡片下方（网格空白/底部留白）→ 追加到末尾；
     /// 其余情况取视口内最近的一张做左右半判定。
     private func insertionIndex(for point: NSPoint) -> Int {
-        let itemCount = cache.count
+        let itemCount = cachedItemCount
         guard let collectionView else { return itemCount }
         // 只扫视口附近：bounds 是整个文档高度，大库 hover 每帧都会遍历全部 item 的布局属性。
         let visible = collectionView.visibleRect
@@ -490,8 +555,8 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
         let verticalInset: CGFloat = 6
 
         let cardFrame: NSRect
-        if item < cache.count {
-            cardFrame = cache[item].frame
+        if item < cachedItemCount {
+            cardFrame = libraryRows?.frame(item) ?? cache[item].frame
             return NSRect(
                 x: cardFrame.minX - thickness - 2,
                 y: cardFrame.minY + verticalInset,
@@ -501,12 +566,12 @@ final class ExploreGridCollectionViewLayout: NSCollectionViewLayout {
         }
 
         // 追加到末尾：贴最后一张卡片右缘（瀑布流里最后一张所在列就是新卡片会落下的列）
-        guard let last = cache.last else { return .zero }
+        guard let last = libraryRows?.frame(cachedItemCount - 1) ?? cache.last?.frame else { return .zero }
         return NSRect(
-            x: last.frame.maxX + 2,
-            y: last.frame.minY + verticalInset,
+            x: last.maxX + 2,
+            y: last.minY + verticalInset,
             width: thickness,
-            height: max(1, last.frame.height - verticalInset * 2)
+            height: max(1, last.height - verticalInset * 2)
         )
     }
 
