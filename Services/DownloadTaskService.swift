@@ -41,6 +41,46 @@ private actor DownloadTaskStorage {
     }
 }
 
+/// 下载快照版本号门控：同一 Helper 会话内单调递增（拦截重复与晚到的旧快照），
+/// 断连重连或 Helper 进程重启切换会话后允许版本号重新从 0/1 开始计数。
+struct DownloadSnapshotVersionGate {
+    private(set) var lastSessionID: UInt64?
+    private(set) var lastHelperPID: Int32?
+    private(set) var lastRevision: UInt64?
+
+    func shouldApply(
+        sessionID: UInt64?,
+        helperPID: Int32?,
+        revision: UInt64?,
+        hasPayload: Bool
+    ) -> Bool {
+        guard hasPayload else { return false }
+        let isSameSession: Bool
+        if sessionID != nil || lastSessionID != nil {
+            isSameSession = (sessionID == lastSessionID)
+                && (helperPID == nil || lastHelperPID == nil || helperPID == lastHelperPID)
+        } else if helperPID != nil || lastHelperPID != nil {
+            isSameSession = (helperPID == lastHelperPID)
+        } else {
+            isSameSession = true
+        }
+        if isSameSession, let revision, let lastRevision, revision <= lastRevision {
+            return false
+        }
+        return true
+    }
+
+    mutating func recordApplied(
+        sessionID: UInt64?,
+        helperPID: Int32?,
+        revision: UInt64?
+    ) {
+        lastSessionID = sessionID
+        lastHelperPID = helperPID
+        lastRevision = revision
+    }
+}
+
 @MainActor
 class DownloadTaskService: ObservableObject {
     static let shared = DownloadTaskService()
@@ -65,7 +105,7 @@ class DownloadTaskService: ObservableObject {
     private var suppressedToastTaskIDs = Set<String>()
     /// UI 根据快照中的等待状态派生登录提示；重复快照不能反复弹窗。
     private var waitingForSteamLoginTaskIDs = Set<String>()
-    private var lastAppliedSnapshotRevision: UInt64?
+    private var snapshotVersionGate = DownloadSnapshotVersionGate()
 
     /// 裁剪历史终态任务：保留全部非终态任务（进行中/等待/暂停），终态任务按更新时间降序截断。
     nonisolated static func pruneRetainedTasks(
@@ -97,15 +137,25 @@ class DownloadTaskService: ObservableObject {
     private init() {
         if BackgroundRuntimeRole.isRemoteUI {
             BackgroundRuntimeBridge.observe { [weak self] snapshot in
+                let incomingSessionID = (snapshot["downloadsSessionID"] as? NSNumber)?.uint64Value
+                let incomingHelperPID = (snapshot["pid"] as? NSNumber)?.int32Value
                 let incomingRevision = (snapshot["downloadsRevision"] as? NSNumber)?.uint64Value
-                if let incomingRevision, incomingRevision == self?.lastAppliedSnapshotRevision {
+                let payload = snapshot["downloads"] as? Data
+                guard self?.snapshotVersionGate.shouldApply(
+                    sessionID: incomingSessionID,
+                    helperPID: incomingHelperPID,
+                    revision: incomingRevision,
+                    hasPayload: payload != nil
+                ) == true else {
                     return
                 }
-                guard let bytes = snapshot["downloads"] as? Data,
+                guard let bytes = payload,
                       let tasks = try? JSONDecoder().decode([DownloadTask].self, from: bytes) else { return }
-                if let incomingRevision {
-                    self?.lastAppliedSnapshotRevision = incomingRevision
-                }
+                self?.snapshotVersionGate.recordApplied(
+                    sessionID: incomingSessionID,
+                    helperPID: incomingHelperPID,
+                    revision: incomingRevision
+                )
                 self?.applyBackgroundTasks(tasks)
             }
         }

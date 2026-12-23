@@ -2989,10 +2989,6 @@ struct MediaDetailSheet: View {
                         .preferredColorScheme(.dark)
                         .environment(\.colorScheme, .dark)
                         .guideAnchor(.detailMorePopover)
-                        .onAppear {
-                            // 二级弹层打开即提示（WaifuX GuideKit）
-                            GuideEngine.shared.noteSheetOpened(GuideTours.detailMoreOptions)
-                        }
                 }
 
                 dividerLine

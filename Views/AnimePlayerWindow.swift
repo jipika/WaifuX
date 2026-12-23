@@ -250,17 +250,33 @@ private struct PlayerSection: View {
                 }
             }
 
-            // 自定义标题栏（播放器左上角，不遮挡主要内容）
-            if !isPlayerFullscreen {
-                VStack(spacing: 0) {
-                    HStack {
+            // 自定义标题栏 + 本地缓存播放标识（播放器顶部，不遮挡主要内容）
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    if !isPlayerFullscreen {
                         PlayerCustomTitleBar(animeId: viewModel.anime.id, title: viewModel.anime.title)
+                    } else {
                         Spacer()
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
-                    Spacer()
+
+                    if let localRecord = viewModel.activeLocalRecord {
+                        LocalPlaybackSourceBadge(
+                            record: localRecord,
+                            matchKind: viewModel.activeLocalMatchKind,
+                            canSwitchToOnline: viewModel.canSwitchLocalToOnline,
+                            onSwitchToOnline: {
+                                Task { await viewModel.playCurrentEpisodeOnline() }
+                            }
+                        )
+                        .fixedSize(horizontal: true, vertical: false)
+                        .opacity(isPlayerFullscreen && !isControlBarVisible ? 0 : 1)
+                        .allowsHitTesting(!isPlayerFullscreen || isControlBarVisible)
+                        .animation(.easeOut(duration: 0.25), value: isControlBarVisible)
+                    }
                 }
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
+                Spacer()
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -1128,6 +1144,65 @@ private struct PlayerCustomTitleBar: View {
     }
 }
 
+// MARK: - 本地缓存播放提示胶囊（含一键改播在线）
+private struct LocalPlaybackSourceBadge: View {
+    let record: AnimeDownloadRecord
+    let matchKind: AnimeDownloadStore.LocalCacheMatchKind?
+    let canSwitchToOnline: Bool
+    let onSwitchToOnline: () -> Void
+    @State private var isSwitchHovered = false
+
+    private var labelText: String {
+        if matchKind == .crossSource, !record.sourceName.isEmpty {
+            return String(format: t("anime.player.localCacheFromSource"), record.sourceName)
+        }
+        return t("anime.player.localCacheBadge")
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(Color(hex: "34D399"))
+                    .frame(width: 6, height: 6)
+                Text(labelText)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, canSwitchToOnline ? 2 : 10)
+            .help(String(format: t("anime.download.cachedOtherSource"), record.sourceName))
+
+            if canSwitchToOnline {
+                Rectangle()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: 1, height: 11)
+                    .accessibilityHidden(true)
+
+                Button(action: onSwitchToOnline) {
+                    Text(t("anime.player.switchToOnline"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(isSwitchHovered ? 1.0 : 0.84))
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(isSwitchHovered ? 0.14 : 0))
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .padding(.trailing, 3)
+                .onHover { isSwitchHovered = $0 }
+                .help(t("anime.player.switchToOnline.help"))
+            }
+        }
+        .frame(height: 28)
+        .liquidGlassSurface(.regular, in: Capsule(style: .continuous))
+    }
+}
+
 // MARK: - 视频信息头部（B站风格）
 private struct VideoInfoHeader: View {
     @ObservedObject var viewModel: AnimeDetailViewModel
@@ -1344,7 +1419,7 @@ private struct LocalEpisodesView: View {
     @ObservedObject private var downloadEngine = AnimeDownloadEngine.shared
 
     private var records: [AnimeDownloadRecord] {
-        downloadStore.records(forAnime: viewModel.anime.id)
+        downloadStore.records(forAnime: viewModel.anime.id, animeTitle: viewModel.anime.title)
     }
 
     private var activeTasks: [AnimeDownloadEngine.TaskState] {
@@ -1378,7 +1453,7 @@ private struct LocalEpisodesView: View {
                         LocalEpisodeRow(
                             record: record,
                             viewModel: viewModel,
-                            isPlaying: viewModel.currentEpisode?.id == record.episodeId
+                            isPlaying: viewModel.isPlayingLocalRecord(record)
                         )
                     }
 
@@ -2070,12 +2145,29 @@ private struct EpisodeRow: View {
 
     /// 是否正在播放当前剧集
     private var isPlaying: Bool {
-        viewModel.currentEpisode?.id == episode.id && viewModel.currentSourceID == sourceId
+        viewModel.isPlayingEpisode(episode, in: sourceId)
     }
 
-    /// 已缓存（记录存在且文件可用）
-    private var isCached: Bool {
-        downloadStore.isDownloaded(episodeId: episode.id, sourceId: sourceId)
+    /// 本地缓存匹配结果（同源精确 → 同源换线路 → 跨源同集）
+    private var localCacheMatch: AnimeDownloadStore.LocalCacheMatch? {
+        downloadStore.bestAvailableRecord(
+            animeId: viewModel.anime.id,
+            animeTitle: viewModel.anime.title,
+            episodeId: episode.id,
+            episodeNumber: episode.episodeNumber,
+            sourceId: sourceId
+        )
+    }
+
+    /// 当前源当前线路已精确缓存
+    private var isExactCached: Bool {
+        localCacheMatch?.kind == .exact
+    }
+
+    /// 命中其他线路或其他源的本地缓存（用于行内提示，同时保留当前源下载按钮）
+    private var fallbackLocalRecord: AnimeDownloadRecord? {
+        guard let match = localCacheMatch, match.kind != .exact else { return nil }
+        return match.record
     }
 
     /// 下载任务状态（排队/下载中/完成/失败）
@@ -2149,6 +2241,14 @@ private struct EpisodeRow: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color(hex: "00AEEC"))
                     }
+                } else if let localRecord = fallbackLocalRecord {
+                    Text(t("player.local"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color(hex: "34D399"))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: "34D399").opacity(0.14), in: Capsule(style: .continuous))
+                        .help(String(format: t("anime.download.cachedOtherSource"), localRecord.sourceName))
                 }
             }
             .padding(.vertical, 10)
@@ -2171,7 +2271,7 @@ private struct EpisodeRow: View {
         let recordID = AnimeDownloadRecord.recordID(ruleId: sourceId, episodeId: episode.id)
         let resolving = viewModel.resolvingDownloads.contains(recordID)
         let error = viewModel.downloadErrors[recordID] ?? downloadState?.errorMessage
-        if isCached || downloadState?.isCompleted == true {
+        if isExactCached || downloadState?.isCompleted == true {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(Color(hex: "34D399"))
                 .help(t("anime.download.cached"))

@@ -67,6 +67,7 @@ final class BackgroundAgentRuntime {
     private var migrationProgress: MigrationProgress?
     private var libraryRevision: UInt64 = 0
     private var lastPublishedDownloadsRevision: UInt64?
+    private var activeDownloadsSnapshotMode: DownloadsSnapshotMode = .broadcast
     private var cachedDownloadsPayload: (revision: UInt64, data: Data)?
     private var lastPublishedSnapshotData: Data?
     private var lastLibraryMove: LibraryMoveReceipt?
@@ -334,6 +335,23 @@ final class BackgroundAgentRuntime {
             }
         }
     }
+    enum DownloadsSnapshotMode {
+        /// 始终包含完整 downloads（如 subscribe 首帧），不提前推进广播游标。
+        case full
+        /// 推送通道：相对上次广播有变化时包含完整 downloads 并推进广播游标，否则省略。
+        case broadcast
+        /// RPC 回复通道：仅在该版本尚未由广播通道发出时附带完整 downloads，绝不推进广播游标，
+        /// 避免乱序、超时或被取消的 RPC 静默吞掉后续广播的完整载荷。
+        case reply
+    }
+
+    func snapshot(downloadsMode: DownloadsSnapshotMode) -> Data {
+        let previousMode = activeDownloadsSnapshotMode
+        activeDownloadsSnapshotMode = downloadsMode
+        defer { activeDownloadsSnapshotMode = previousMode }
+        return snapshot()
+    }
+
     func snapshot() -> Data {
         let performanceStart = ProcessInfo.processInfo.systemUptime
         var snapshotBytes = 0
@@ -360,9 +378,17 @@ final class BackgroundAgentRuntime {
             values["libraryRevision"] = NSNumber(value: libraryRevision)
             values["bakes"] = (try? JSONEncoder().encode(SceneOfflineBakeProgressTracker.shared.entries)) ?? Data()
             values["optimization"] = VideoOptimizationQueueService.shared.backgroundSnapshot()
+            let downloadsMode = activeDownloadsSnapshotMode
             let downloadsRev = DownloadTaskService.shared.snapshotRevision
             values["downloadsRevision"] = NSNumber(value: downloadsRev)
-            if lastPublishedDownloadsRevision != downloadsRev {
+            let shouldIncludeDownloads: Bool
+            switch downloadsMode {
+            case .full:
+                shouldIncludeDownloads = true
+            case .broadcast, .reply:
+                shouldIncludeDownloads = (lastPublishedDownloadsRevision != downloadsRev)
+            }
+            if shouldIncludeDownloads {
                 let encodedDownloads: Data
                 if let cached = cachedDownloadsPayload, cached.revision == downloadsRev {
                     encodedDownloads = cached.data
@@ -371,7 +397,9 @@ final class BackgroundAgentRuntime {
                     cachedDownloadsPayload = (revision: downloadsRev, data: encodedDownloads)
                 }
                 values["downloads"] = encodedDownloads
-                lastPublishedDownloadsRevision = downloadsRev
+                if downloadsMode == .broadcast {
+                    lastPublishedDownloadsRevision = downloadsRev
+                }
             }
             values["cloud"] = CloudSyncService.shared.backgroundSnapshot()
             values["current"] = CurrentWallpaperService.shared.activeURLByScreenID.mapValues(\.absoluteString)
@@ -463,7 +491,7 @@ final class BackgroundAgentRuntime {
                 guard command.protocolVersion == BackgroundAgentWire.protocolVersion else { throw CocoaError(.coderInvalidValue) }
                 let a = AgentArguments(values: try BackgroundPropertyList.decode(command.arguments))
                 var result = try await execute(command.operation, a)
-                result["snapshot"] = snapshot()
+                result["snapshot"] = snapshot(downloadsMode: .reply)
                 reply = BackgroundAgentReply(requestID: command.requestID, result: try BackgroundPropertyList.encode(result), error: nil)
             } catch {
                 reply = BackgroundAgentReply(requestID: command.requestID, result: nil, error: error.localizedDescription)

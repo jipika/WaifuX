@@ -553,17 +553,23 @@ struct ContentView: View {
         }
         .onChange(of: detailPath) { _, path in
             AppResponsivenessMonitor.noteDetailDepth(path.count)
-            // 详情页功能导览（WaifuX GuideKit）：只有壁纸/媒体详情有导览锚点。
-            // 动漫/漫画详情不触发——否则四步锚点全缺空跑一轮，还把 detail 导览
-            // 记成已看，压掉之后首次打开壁纸详情的自动播放。
+            // 详情页操作指引（WaifuX GuideKit）：只有壁纸/媒体详情触发；
+            // 退出详情立刻取消未决预约或收起当前详情导览，动漫/漫画不触发也不记完成。
+            let isSupported: Bool
             if let top = path.last {
                 switch top {
                 case .wallpaper, .media:
-                    GuideEngine.shared.noteDetailOpened()
+                    isSupported = true
                 case .anime, .manga:
-                    break
+                    isSupported = false
                 }
+            } else {
+                isSupported = false
             }
+            GuideEngine.shared.noteDetailVisibilityChanged(
+                isPresented: !path.isEmpty,
+                isSupportedRoute: isSupported
+            )
         }
         // 必须位于详情页 NavigationStack 的外层，已有详情页显示时也要能收到替换请求。
         .onReceive(NotificationCenter.default.publisher(for: .openCurrentWallpaperDetail)) { _ in
@@ -765,11 +771,18 @@ struct ContentView: View {
             }
             .onAppear {
                 consumePendingLibraryTabRequest()
-                // 首启/版本更新后的功能导览自动播放（WaifuX GuideKit）
-                GuideEngine.shared.noteTabActivated(navigationState.selectedTab, isInitial: true)
+                // 首次进入页面自动播放操作指引（WaifuX GuideKit）
+                GuideEngine.shared.noteTabActivated(
+                    navigationState.selectedTab,
+                    isInitial: true,
+                    isDetailPresented: !detailPath.isEmpty
+                )
             }
             .onChange(of: navigationState.selectedTab) { _, tab in
-                GuideEngine.shared.noteTabActivated(tab)
+                GuideEngine.shared.noteTabActivated(
+                    tab,
+                    isDetailPresented: !detailPath.isEmpty
+                )
             }
             .onReceive(NotificationCenter.default.publisher(for: .switchToLibraryTab)) { _ in
                 MainNavigationRequestStore.clearLibraryTabRequest()

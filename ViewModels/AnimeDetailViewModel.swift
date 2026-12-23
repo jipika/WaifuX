@@ -93,6 +93,17 @@ class AnimeDetailViewModel: ObservableObject {
     }
 
     @Published private(set) var currentSourceID: String?
+    /// 当前正在播放的本地缓存记录（仅本地播放时非 nil）。
+    @Published private(set) var activeLocalRecord: AnimeDownloadRecord?
+    /// 当前本地缓存的命中方式（同源精确 / 同源换线路 / 跨源）。
+    @Published private(set) var activeLocalMatchKind: AnimeDownloadStore.LocalCacheMatchKind?
+    /// 选集页触发本地播放时记录的原始在线上下文，用于一键「改播在线」及续播选集列表下一集。
+    struct OnlinePlaybackOrigin {
+        let episode: AnimeDetail.AnimeEpisodeItem
+        let sourceID: String
+        let roadID: String?
+    }
+    @Published private(set) var localPlaybackOnlineOrigin: OnlinePlaybackOrigin?
     @Published private(set) var resolvingDownloads = Set<String>()
     @Published private(set) var downloadErrors: [String: String] = [:]
     private let playbackExtractor = AnimeVideoExtractor()
@@ -899,10 +910,22 @@ class AnimeDetailViewModel: ObservableObject {
 
     func playNextEpisode() async {
         guard let current = currentEpisode else { return }
+        // 从「选集」页命中本地缓存起播时，按当前选集列表顺序续播（下一集有缓存同样自动走本地，无缓存则播在线）。
+        if let origin = localPlaybackOnlineOrigin,
+           let index = sourceResults.firstIndex(where: { $0.id == origin.sourceID }) {
+            let episodes = sourceResults[index].roads.first(where: { $0.id == origin.roadID })?.episodes
+                ?? sourceResults[index].detail?.episodes ?? []
+            if let next = episodes.filter({ $0.episodeNumber > current.episodeNumber }).min(by: { $0.episodeNumber < $1.episodeNumber }) {
+                await playEpisode(next, from: index)
+                return
+            }
+        }
         if currentPlayURL?.isFileURL == true {
-            let records = AnimeDownloadStore.shared.records.values.filter {
-                $0.animeId == anime.id && $0.sourceId == currentSourceID && $0.fileExists && $0.episodeNumber > current.episodeNumber
-            }.sorted { $0.episodeNumber < $1.episodeNumber }
+            let records = AnimeDownloadStore.shared.availableRecords(
+                forAnime: anime.id,
+                animeTitle: anime.title,
+                preferredSourceId: currentSourceID
+            ).filter { $0.episodeNumber > current.episodeNumber }
             if let next = records.first { playLocalEpisode(next) }
             return
         }
@@ -915,10 +938,19 @@ class AnimeDetailViewModel: ObservableObject {
 
     private var hasNextEpisode: Bool {
         guard let current = currentEpisode else { return false }
-        if currentPlayURL?.isFileURL == true {
-            return AnimeDownloadStore.shared.records.values.contains {
-                $0.animeId == anime.id && $0.sourceId == currentSourceID && $0.fileExists && $0.episodeNumber > current.episodeNumber
+        if let origin = localPlaybackOnlineOrigin,
+           let source = sourceResults.first(where: { $0.id == origin.sourceID }) {
+            let episodes = source.roads.first(where: { $0.id == origin.roadID })?.episodes ?? source.detail?.episodes ?? []
+            if episodes.contains(where: { $0.episodeNumber > current.episodeNumber }) {
+                return true
             }
+        }
+        if currentPlayURL?.isFileURL == true {
+            return AnimeDownloadStore.shared.availableRecords(
+                forAnime: anime.id,
+                animeTitle: anime.title,
+                preferredSourceId: currentSourceID
+            ).contains { $0.episodeNumber > current.episodeNumber }
         }
         guard let source = sourceResults.first(where: { $0.id == currentSourceID }) else { return false }
         return (source.roads.first(where: { $0.id == currentRoadID }) ?? source.detail)?.episodes.contains {
@@ -941,10 +973,33 @@ class AnimeDetailViewModel: ObservableObject {
         return true
     }
 
-    func playEpisode(_ episode: AnimeDetail.AnimeEpisodeItem, from sourceIndex: Int, isRecovery: Bool = false) async {
+    func playEpisode(
+        _ episode: AnimeDetail.AnimeEpisodeItem,
+        from sourceIndex: Int,
+        isRecovery: Bool = false,
+        preferLocalCache: Bool = true,
+        explicitStartTime: TimeInterval? = nil
+    ) async {
         guard sourceResults.indices.contains(sourceIndex) else { return }
         let rule = sourceResults[sourceIndex].rule
-        let resumeTime = isRecovery ? (recoveryStartTime ?? currentTime) : nil
+        let roadID = sourceResults[sourceIndex].roads.first(where: { $0.episodes.contains(where: { $0.id == episode.id }) })?.id
+
+        // 有本地缓存（同源精确 / 同源换线路 / 跨源同集）时优先直接播放本地文件，跳过在线解析。
+        if preferLocalCache, !isRecovery,
+           let match = AnimeDownloadStore.shared.bestAvailableRecord(
+               animeId: anime.id,
+               animeTitle: anime.title,
+               episodeId: episode.id,
+               episodeNumber: episode.episodeNumber,
+               sourceId: rule.id
+           ) {
+            let origin = OnlinePlaybackOrigin(episode: episode, sourceID: rule.id, roadID: roadID)
+            if playLocalEpisode(match.record, matchKind: match.kind, onlineOrigin: origin, selectedSourceIndexOverride: sourceIndex) {
+                return
+            }
+        }
+
+        let resumeTime = explicitStartTime ?? (isRecovery ? (recoveryStartTime ?? currentTime) : nil)
         stopPlayback()
         if !isRecovery {
             automaticRecoveryCount = 0
@@ -953,7 +1008,7 @@ class AnimeDetailViewModel: ObservableObject {
             attemptedSourceIDs.removeAll()
         }
         attemptedSourceIDs.insert(rule.id)
-        currentRoadID = sourceResults[sourceIndex].roads.first(where: { $0.episodes.contains(where: { $0.id == episode.id }) })?.id
+        currentRoadID = roadID
         if let currentRoadID { attemptedRoadIDs.insert(currentRoadID) }
         recoveryStartTime = resumeTime
         let requestID = playbackRequestID
@@ -1103,18 +1158,75 @@ class AnimeDetailViewModel: ObservableObject {
 
     // MARK: - 本地缓存（下载）
 
-    /// 该集是否有可用本地缓存
-    func hasLocalCache(for episodeId: String, sourceId: String) -> Bool {
-        AnimeDownloadStore.shared.isDownloaded(episodeId: episodeId, sourceId: sourceId)
+    /// 该集是否有可用本地缓存（含跨源匹配）
+    func hasLocalCache(for episodeId: String, sourceId: String, episodeNumber: Int = 0) -> Bool {
+        AnimeDownloadStore.shared.bestAvailableRecord(
+            animeId: anime.id,
+            animeTitle: anime.title,
+            episodeId: episodeId,
+            episodeNumber: episodeNumber,
+            sourceId: sourceId
+        ) != nil
     }
 
-    /// 播放本地缓存的剧集（「本地」tab 与选集列表缓存标记共用）
-    func playLocalEpisode(_ record: AnimeDownloadRecord) {
+    /// 当前是否可以从本地缓存一键切换为在线播放（仅选集页触发本地播放且原源仍在列表中时）
+    var canSwitchLocalToOnline: Bool {
+        guard activeLocalRecord != nil, let origin = localPlaybackOnlineOrigin else { return false }
+        return sourceResults.contains { $0.id == origin.sourceID }
+    }
+
+    /// 忽略本地缓存，改为在线播放当前选集（保留当前播放位置）
+    func playCurrentEpisodeOnline() async {
+        guard let origin = localPlaybackOnlineOrigin,
+              let sourceIndex = sourceResults.firstIndex(where: { $0.id == origin.sourceID }) else { return }
+        let resumePosition: TimeInterval? = hasPlaybackPosition
+            ? currentTime
+            : (currentStartTime > 0 ? currentStartTime : nil)
+        await playEpisode(
+            origin.episode,
+            from: sourceIndex,
+            isRecovery: false,
+            preferLocalCache: false,
+            explicitStartTime: resumePosition
+        )
+    }
+
+    /// 选集行是否正在播放（兼容同源与跨源命中本地缓存）
+    func isPlayingEpisode(_ episode: AnimeDetail.AnimeEpisodeItem, in sourceId: String) -> Bool {
+        if let origin = localPlaybackOnlineOrigin, activeLocalRecord != nil {
+            return origin.sourceID == sourceId && origin.episode.id == episode.id
+        }
+        if let record = activeLocalRecord {
+            guard record.sourceId == sourceId else { return false }
+            return record.episodeId == episode.id
+                || (record.episodeNumber > 0 && record.episodeNumber == episode.episodeNumber)
+        }
+        return currentEpisode?.id == episode.id && currentSourceID == sourceId
+    }
+
+    /// 本地缓存行是否正在播放
+    func isPlayingLocalRecord(_ record: AnimeDownloadRecord) -> Bool {
+        if let activeLocalRecord {
+            return activeLocalRecord.id == record.id
+        }
+        return currentEpisode?.id == record.episodeId && currentPlayURL?.isFileURL == true
+    }
+
+    /// 播放本地缓存的剧集（「本地」tab 与选集列表自动命中共用）
+    @discardableResult
+    func playLocalEpisode(
+        _ record: AnimeDownloadRecord,
+        matchKind: AnimeDownloadStore.LocalCacheMatchKind? = nil,
+        onlineOrigin: OnlinePlaybackOrigin? = nil,
+        selectedSourceIndexOverride: Int? = nil
+    ) -> Bool {
         guard FileManager.default.fileExists(atPath: record.localFilePath) else {
-            // 缓存文件被外部清理：移除失效记录并提示
+            // 缓存文件被外部清理：移除失效记录；若来自选集页则交回在线播放兜底，不直接报错。
             AnimeDownloadStore.shared.removeRecord(id: record.id, deleteFile: false)
-            videoError = t("本地缓存文件已失效，请重新下载")
-            return
+            if onlineOrigin == nil {
+                videoError = t("本地缓存文件已失效，请重新下载")
+            }
+            return false
         }
 
         stopPlayback()
@@ -1122,11 +1234,17 @@ class AnimeDetailViewModel: ObservableObject {
         // 构造与在线播放等价的 episode 项，让进度跟踪/弹幕/下一集逻辑正常工作
         let episode = AnimeDetail.AnimeEpisodeItem(
             id: record.episodeId,
-            name: record.episodeName,
+            name: record.episodeName ?? onlineOrigin?.episode.name,
             episodeNumber: record.episodeNumber,
             url: record.originalURL ?? "",
             thumbnailURL: nil
         )
+        activeLocalRecord = record
+        activeLocalMatchKind = matchKind
+        localPlaybackOnlineOrigin = onlineOrigin
+        if let selectedSourceIndexOverride, sourceResults.indices.contains(selectedSourceIndexOverride) {
+            selectedSourceIndex = selectedSourceIndexOverride
+        }
         currentEpisode = episode
         currentSourceID = record.sourceId
         currentHTTPHeaders = [:]
@@ -1135,13 +1253,20 @@ class AnimeDetailViewModel: ObservableObject {
         videoError = nil
         videoSources = [VideoSource(quality: "Local", url: record.localFilePath, type: "mp4", label: record.sourceName)]
 
-        // 恢复播放进度（进度键与在线播放一致：sourceId_episodeId）
+        // 恢复播放进度：同时查看缓存原源与当前选集源的进度，取最近一次有效进度
+        var progressCandidates: [PlaybackProgress] = []
+        if let localSaved = PlaybackProgressCache.shared.getProgress(sourceId: record.sourceId, episodeId: record.episodeId) {
+            progressCandidates.append(localSaved)
+        }
+        if let origin = onlineOrigin,
+           (origin.sourceID != record.sourceId || origin.episode.id != record.episodeId),
+           let originSaved = PlaybackProgressCache.shared.getProgress(sourceId: origin.sourceID, episodeId: origin.episode.id) {
+            progressCandidates.append(originSaved)
+        }
         var startTime: TimeInterval = 0
-        if let saved = PlaybackProgressCache.shared.getProgress(
-            sourceId: record.sourceId,
-            episodeId: record.episodeId
-        ), saved.currentTime > 10,
-           saved.currentTime < (saved.duration > 0 ? saved.duration * 0.9 : .infinity) {
+        if let saved = progressCandidates
+            .filter({ $0.currentTime > 10 && $0.currentTime < ($0.duration > 0 ? $0.duration * 0.9 : .infinity) })
+            .max(by: { $0.lastPlayedAt < $1.lastPlayedAt }) {
             startTime = saved.currentTime
         }
 
@@ -1161,6 +1286,7 @@ class AnimeDetailViewModel: ObservableObject {
         )
 
         loadDanmaku(for: episode)
+        return true
     }
 
     func downloadEpisodes(_ episodes: [AnimeDetail.AnimeEpisodeItem], from sourceIndex: Int) {
@@ -1422,6 +1548,9 @@ class AnimeDetailViewModel: ObservableObject {
         isLoadingVideo = false
         currentSourceID = nil
         currentRoadID = nil
+        activeLocalRecord = nil
+        activeLocalMatchKind = nil
+        localPlaybackOnlineOrigin = nil
         readyForSync = false
         pendingRemoteSeek = nil
         seekRequest = nil

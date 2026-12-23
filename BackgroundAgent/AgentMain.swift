@@ -63,7 +63,7 @@ private final class AgentEndpoint: NSObject, BackgroundAgentXPC, @unchecked Send
         Task { @MainActor in
             InteractionPerformanceLog.record(.helperCommandQueue, since: enqueuedAt, metadata: ["rpc": "subscribe"])
             BackgroundAgentRuntime.shared.subscribe(connection)
-            reply(BackgroundAgentRuntime.shared.snapshot() as NSData)
+            reply(BackgroundAgentRuntime.shared.snapshot(downloadsMode: .full) as NSData)
         }
     }
 }

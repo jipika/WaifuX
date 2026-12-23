@@ -145,6 +145,48 @@ final class AnimeDownloadStore: ObservableObject {
 
     // MARK: - 查询
 
+    enum LocalCacheMatchKind: Equatable {
+        /// 同源同集精确命中
+        case exact
+        /// 同源换线路或页面地址刷新，按集数命中
+        case sameSourceEpisodeNumber
+        /// 跨源按同番同集数命中
+        case crossSource
+    }
+
+    struct LocalCacheMatch: Equatable {
+        let record: AnimeDownloadRecord
+        let kind: LocalCacheMatchKind
+    }
+
+    private static func normalizedAnimeID(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("bangumi_") {
+            return String(trimmed.dropFirst("bangumi_".count))
+        }
+        return trimmed
+    }
+
+    private static func normalizedTitle(_ title: String) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    func matchesAnime(_ record: AnimeDownloadRecord, animeId: String, animeTitle: String? = nil) -> Bool {
+        if record.animeId == animeId { return true }
+        let lhs = Self.normalizedAnimeID(record.animeId)
+        let rhs = Self.normalizedAnimeID(animeId)
+        if !lhs.isEmpty, lhs == rhs { return true }
+        // 两者都是不同的数字 Bangumi 条目 ID 时视为不同番剧/季，不做标题兜底。
+        if Int(lhs) != nil, Int(rhs) != nil { return false }
+        if let animeTitle {
+            let targetTitle = Self.normalizedTitle(animeTitle)
+            if !targetTitle.isEmpty, Self.normalizedTitle(record.animeTitle) == targetTitle {
+                return true
+            }
+        }
+        return false
+    }
+
     func record(for episodeId: String, sourceId: String) -> AnimeDownloadRecord? {
         if let exact = records[AnimeDownloadRecord.recordID(ruleId: sourceId, episodeId: episodeId)] { return exact }
         let identity = AnimeDownloadTaskDescriptor.identity(sourceID: sourceId, episodeID: episodeId)
@@ -157,15 +199,75 @@ final class AnimeDownloadStore: ObservableObject {
         return record
     }
 
+    /// 查找某集可用的本地缓存：
+    /// 1) 同源精确命中（sourceId + episodeId / taskIdentity）
+    /// 2) 同源同集数（换线路或页面地址签名变化时）
+    /// 3) 跨源同番同集数（换源后仍可自动复用本地缓存，多份时优先最新下载）
+    func bestAvailableRecord(
+        animeId: String,
+        animeTitle: String? = nil,
+        episodeId: String,
+        episodeNumber: Int,
+        sourceId: String
+    ) -> LocalCacheMatch? {
+        if let exact = availableRecord(for: episodeId, sourceId: sourceId) {
+            return LocalCacheMatch(record: exact, kind: .exact)
+        }
+        guard episodeNumber > 0 else { return nil }
+        if let sameSource = records.values
+            .filter({
+                $0.sourceId == sourceId &&
+                $0.episodeNumber == episodeNumber &&
+                matchesAnime($0, animeId: animeId, animeTitle: animeTitle) &&
+                $0.fileExists
+            })
+            .max(by: { $0.downloadedAt < $1.downloadedAt }) {
+            return LocalCacheMatch(record: sameSource, kind: .sameSourceEpisodeNumber)
+        }
+        if let crossSource = records.values
+            .filter({
+                $0.episodeNumber == episodeNumber &&
+                matchesAnime($0, animeId: animeId, animeTitle: animeTitle) &&
+                $0.fileExists
+            })
+            .max(by: { $0.downloadedAt < $1.downloadedAt }) {
+            return LocalCacheMatch(record: crossSource, kind: .crossSource)
+        }
+        return nil
+    }
+
     func isDownloaded(episodeId: String, sourceId: String) -> Bool {
         availableRecord(for: episodeId, sourceId: sourceId) != nil
     }
 
     /// 某部番的全部下载记录（跨源），按集数升序
-    func records(forAnime animeId: String) -> [AnimeDownloadRecord] {
+    func records(forAnime animeId: String, animeTitle: String? = nil) -> [AnimeDownloadRecord] {
         records.values
-            .filter { $0.animeId == animeId }
-            .sorted { $0.episodeNumber < $1.episodeNumber }
+            .filter { matchesAnime($0, animeId: animeId, animeTitle: animeTitle) }
+            .sorted {
+                if $0.episodeNumber != $1.episodeNumber { return $0.episodeNumber < $1.episodeNumber }
+                return $0.downloadedAt > $1.downloadedAt
+            }
+    }
+
+    /// 某部番可用的本地缓存（按集数去重；同集优先指定源，其次最新下载）
+    func availableRecords(
+        forAnime animeId: String,
+        animeTitle: String? = nil,
+        preferredSourceId: String? = nil
+    ) -> [AnimeDownloadRecord] {
+        let valid = records.values.filter {
+            matchesAnime($0, animeId: animeId, animeTitle: animeTitle) && $0.fileExists
+        }
+        let grouped = Dictionary(grouping: valid) { $0.episodeNumber }
+        return grouped.keys.sorted().compactMap { epNumber in
+            guard let candidates = grouped[epNumber] else { return nil }
+            if let preferredSourceId,
+               let preferred = candidates.filter({ $0.sourceId == preferredSourceId }).max(by: { $0.downloadedAt < $1.downloadedAt }) {
+                return preferred
+            }
+            return candidates.max { $0.downloadedAt < $1.downloadedAt }
+        }
     }
 
     /// 某部番有多少集已缓存

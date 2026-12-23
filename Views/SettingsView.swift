@@ -330,9 +330,12 @@ struct SettingsView: View {
                     .allowsHitTesting(false)
             }
         )
-        .onAppear {
-            // 打开设置页首次播放总览导览（WaifuX GuideKit）
-            GuideEngine.shared.noteSheetOpened(GuideTours.settingsOverview)
+        .onDisappear {
+            GuideEngine.shared.cancelPendingAutoplay(tourID: GuideTours.lockscreen.id)
+            GuideEngine.shared.dismissActiveTourIfMatching([
+                GuideTours.settingsOverview.id,
+                GuideTours.lockscreen.id
+            ])
         }
     }
 }
@@ -812,17 +815,24 @@ private struct GeneralSettingsTab: View {
                         subtitle: t("dynamicLockScreenDesc"),
                         showDivider: true
                     ) {
-                        MacToggle(isOn: $viewModel.dynamicLockScreenEnabled)
+                        MacToggle(
+                            isOn: Binding(
+                                get: { viewModel.dynamicLockScreenEnabled },
+                                set: { newValue in
+                                    let wasOff = !viewModel.dynamicLockScreenEnabled
+                                    viewModel.dynamicLockScreenEnabled = newValue
+                                    if wasOff && newValue && viewModel.dynamicLockScreenEnabled {
+                                        viewModel.refreshLockScreenSelectionStatus()
+                                        GuideEngine.shared.noteSheetOpened(
+                                            GuideTours.lockscreen,
+                                            requiredAnchor: .lockscreenStatusRow
+                                        )
+                                    }
+                                }
+                            )
+                        )
                     }
                     .guideAnchor(.lockscreenToggle)
-                    .onChange(of: viewModel.dynamicLockScreenEnabled) { _, enabled in
-                        // 第一次打开开关时播教程：目标行必然可见，
-                        // 也不会和设置总览抢播放令牌（WaifuX GuideKit）。
-                        if enabled {
-                            viewModel.refreshLockScreenSelectionStatus()
-                            GuideEngine.shared.noteSheetOpened(GuideTours.lockscreen)
-                        }
-                    }
 
                     MacSettingsRow(
                         title: t("lockScreenSelectionStatus"),

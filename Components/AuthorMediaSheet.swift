@@ -109,8 +109,6 @@ struct AuthorMediaSheet: View {
             withAnimation(.spring(response: 0.40, dampingFraction: 0.85, blendDuration: 0)) {
                 isVisible = true
             }
-            // 二级弹层打开即提示（WaifuX GuideKit）
-            GuideEngine.shared.noteSheetOpened(GuideTours.authorSheet)
         }
     }
 

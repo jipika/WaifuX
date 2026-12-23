@@ -157,6 +157,8 @@ struct GuideOverlayView: View {
             step: step,
             stepIndex: engine.stepIndex,
             stepCount: engine.stepCount,
+            canGoPrevious: engine.canGoPrevious,
+            isLastStep: engine.isOnLastResolvableStep,
             width: width,
             arrow: arrow,
             onPrevious: { engine.previous() },
@@ -177,14 +179,14 @@ struct GuideCardView: View {
     let step: GuideStep
     let stepIndex: Int
     let stepCount: Int
+    let canGoPrevious: Bool
+    let isLastStep: Bool
     let width: CGFloat
     let arrow: GuideCardArrow
     let onPrevious: () -> Void
     let onNext: () -> Void
     let onSkip: () -> Void
     @Environment(\.themeColors) private var colors
-
-    private var isLastStep: Bool { stepIndex >= stepCount - 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -229,7 +231,7 @@ struct GuideCardView: View {
 
             // 按钮行
             HStack(spacing: 10) {
-                if stepIndex > 0 {
+                if canGoPrevious {
                     guideButton(title: t("guide.prev"), filled: false) { onPrevious() }
                 }
                 Spacer()

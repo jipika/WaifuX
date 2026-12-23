@@ -15,6 +15,8 @@ final class GuideEngine: ObservableObject {
     // MARK: 状态
     @Published private(set) var activeTour: GuideTour?
     @Published private(set) var stepIndex: Int = 0
+    @Published private(set) var canGoPrevious: Bool = false
+    @Published private(set) var isOnLastResolvableStep: Bool = false
     /// 遮罩窗口本地坐标（y 向下）。nil = 无锚点居中文字卡。
     @Published private(set) var currentHole: CGRect?
     /// 遮罩窗口本地的可用区（screen.visibleFrame：剔除菜单栏与 Dock）。
@@ -40,104 +42,178 @@ final class GuideEngine: ObservableObject {
     private var recordProgressOnFinish = true
     private let progressStore = GuideProgressStore()
     private var currentTab: MainTab = .home
+    private var isDetailPresented = false
     private var pendingAutoplayToken = UUID()
+    private var pendingAutoplayTourID: String?
+    private var visitedIndices: [Int] = []
+    private var didDisplayAnyStep = false
 
     // MARK: - 触达层入口
 
+    /// 取消未开始的自动播放预约。tourID 为 nil 时取消任意预约。
+    func cancelPendingAutoplay(tourID: String? = nil) {
+        if let tourID, pendingAutoplayTourID != tourID { return }
+        pendingAutoplayToken = UUID()
+        pendingAutoplayTourID = nil
+    }
+
+    /// 页面/窗口关闭时，若对应导览正在播，立即收起且不记为已完成。
+    func dismissActiveTourIfMatching(_ tourIDs: Set<String>) {
+        guard let active = activeTour, tourIDs.contains(active.id) else { return }
+        end(markCompleted: false)
+    }
+
+    /// 打开顶栏「?」操作指引弹窗时调用，避免未决自动导览盖在弹窗上面。
+    func noteHelpPopoverOpened() {
+        cancelPendingAutoplay()
+    }
+
     /// ContentView 在 onAppear（isInitial: true，延迟更久等首帧/数据）与 tab 切换时调用。
     /// 每次调用都会取消未决的自动播放，再按需为当前 tab 重新调度——
-    /// 保证「延迟期间切走 tab」不会在错误页面上开播。
-    func noteTabActivated(_ tab: MainTab, isInitial: Bool = false) {
+    /// 保证「延迟期间切走 tab / 打开详情 / 切去设置窗」都不会在错页面开播。
+    func noteTabActivated(_ tab: MainTab, isInitial: Bool = false, isDetailPresented: Bool = false) {
         currentTab = tab
-        pendingAutoplayToken = UUID()
+        self.isDetailPresented = isDetailPresented
+        cancelPendingAutoplay()
+        guard !isTourActive, !isDetailPresented else { return }
+        guard let tour = GuideTours.tour(for: tab) else { return }
+        let delay: TimeInterval = isInitial ? 1.5 : 0.8
+        scheduleAutoplay(tour, delay: delay) { [weak self] in
+            guard let self else { return false }
+            guard self.currentTab == tab, !self.isDetailPresented else { return false }
+            return self.isMainWindowReadyForAutoplay()
+        }
+    }
+
+    /// 详情路由变化时调用（ContentView 监听 detailPath）。
+    /// - 退出详情：立刻取消未决 detail 预约，并收起正在播的 detail 导览。
+    /// - 进入壁纸/动态详情：取消未决 tab 预约，延迟预约 detail 导览。
+    /// - 进入动漫/漫画详情：仅取消未决 tab 预约，不触发 detail 导览也不记完成。
+    func noteDetailVisibilityChanged(isPresented: Bool, isSupportedRoute: Bool) {
+        let wasPresented = isDetailPresented
+        isDetailPresented = isPresented
+
+        if !isPresented {
+            cancelPendingAutoplay(tourID: GuideTours.detail.id)
+            dismissActiveTourIfMatching([GuideTours.detail.id])
+            return
+        }
+
+        cancelPendingAutoplay()
+        guard isSupportedRoute, !wasPresented else { return }
+        scheduleAutoplay(GuideTours.detail, delay: 1.0) { [weak self] in
+            guard let self else { return false }
+            guard self.isDetailPresented else { return false }
+            return self.isMainWindowReadyForAutoplay()
+        }
+    }
+
+    /// 独立窗口/特定功能触发入口（如用户手动开启「动态锁屏」开关）。
+    /// 与主窗口自动播放共享令牌，且在开播前校验宿主窗口仍可见。
+    func noteSheetOpened(_ tour: GuideTour, requiredAnchor: GuideAnchorID? = nil) {
+        cancelPendingAutoplay()
+        scheduleAutoplay(tour, delay: 0.6) {
+            guard NSApp.isActive else { return false }
+            if let anchor = requiredAnchor {
+                guard let window = GuideAnchorRegistry.shared.window(for: anchor),
+                      window.isVisible, !window.isMiniaturized else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// 设置页底部「操作指引」按钮等入口：手动重播指定 tour（不写完成状态）。
+    func replay(_ tour: GuideTour) {
+        cancelPendingAutoplay()
+        guard !isTourActive else { return }
+        start(tour, recordProgress: false)
+    }
+
+    /// 「?」操作指引弹窗等入口手动重播（不写完成状态）。
+    func replayTour(for tab: MainTab) {
+        cancelPendingAutoplay()
         guard !isTourActive else { return }
         guard let tour = GuideTours.tour(for: tab) else { return }
+        start(tour, recordProgress: false)
+    }
+
+    // MARK: - 自动播放调度与条件检查
+
+    private func scheduleAutoplay(
+        _ tour: GuideTour,
+        delay: TimeInterval,
+        shouldStart: @escaping @MainActor () -> Bool
+    ) {
+        guard !isTourActive else { return }
         guard progressStore.needsAutoplay(tour) else { return }
-        let token = pendingAutoplayToken
-        let delay: TimeInterval = isInitial ? 1.5 : 0.8
+        let token = UUID()
+        pendingAutoplayToken = token
+        pendingAutoplayTourID = tour.id
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 guard token == self.pendingAutoplayToken else { return }
+                self.pendingAutoplayTourID = nil
                 guard !self.isTourActive else { return }
                 guard self.progressStore.needsAutoplay(tour) else { return }
+                guard shouldStart() else { return }
                 self.start(tour, recordProgress: true)
             }
         }
     }
 
-    /// 详情浮层打开时调用（ContentView 在路由变为 wallpaper/media 时触发；
-    /// 动漫/漫画详情没有导览锚点，不触发也不记完成）。
-    /// 与 tab 自动播放共享 token：打开详情会取消未决的 tab 播放。
-    func noteDetailOpened() {
-        pendingAutoplayToken = UUID()
-        guard !isTourActive else { return }
-        let tour = GuideTours.detail
-        guard progressStore.needsAutoplay(tour) else { return }
-        let token = pendingAutoplayToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard token == self.pendingAutoplayToken else { return }
-                guard !self.isTourActive else { return }
-                guard self.progressStore.needsAutoplay(tour) else { return }
-                self.start(tour, recordProgress: true)
-            }
+    /// 确认 App 在前台、主窗口可见且没有被设置窗/弹窗盖住。
+    private func isMainWindowReadyForAutoplay() -> Bool {
+        guard NSApp.isActive else { return false }
+        guard let main = NSApp.mainWindow, main.isVisible, !main.isMiniaturized else {
+            return false
         }
-    }
-
-    /// 二级弹层（popover / 滑出面板）打开时的触发入口。
-    /// 与 tab/detail 自动播放共享 token：新弹层会取消未决的旧播放。
-    func noteSheetOpened(_ tour: GuideTour) {
-        pendingAutoplayToken = UUID()
-        guard !isTourActive else { return }
-        guard progressStore.needsAutoplay(tour) else { return }
-        let token = pendingAutoplayToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                guard token == self.pendingAutoplayToken else { return }
-                guard !self.isTourActive else { return }
-                guard self.progressStore.needsAutoplay(tour) else { return }
-                self.start(tour, recordProgress: true)
-            }
+        if let key = NSApp.keyWindow, key !== main, !isOverlayWindow(key) {
+            return false
         }
-    }
-
-    /// 设置页底部「功能导览」按钮等入口：手动重播指定 tour（不写完成状态）。
-    func replay(_ tour: GuideTour) {
-        guard !isTourActive else { return }
-        start(tour, recordProgress: false)
-    }
-
-    /// 「?」帮助弹窗等入口手动重播（不写完成状态）。
-    func replayTour(for tab: MainTab) {
-        guard !isTourActive else { return }
-        guard let tour = GuideTours.tour(for: tab) else { return }
-        start(tour, recordProgress: false)
+        return true
     }
 
     // MARK: - 状态机
 
     private func start(_ tour: GuideTour, recordProgress: Bool) {
         guard !isTourActive else { return }
-        // 锚点可能在独立窗口（设置窗/popover）：遮罩必须落在首步锚点所在屏，
-        // 否则设置窗拖到副屏时全部步骤会被「不在遮罩屏内」跳过。
-        let anchorScreen = tour.steps.first?.anchor.flatMap {
-            GuideAnchorRegistry.shared.window(for: $0)?.screen
-        }
-        guard let window = NSApp.mainWindow ?? NSApp.keyWindow,
-              let screen = anchorScreen ?? window.screen ?? NSScreen.main else {
+        // 锚点可能在独立窗口（如设置窗）：取第一个已登记且可见锚点所在的屏。
+        let anchorScreen = tour.steps.compactMap(\.anchor).compactMap { anchor -> NSScreen? in
+            guard let window = GuideAnchorRegistry.shared.window(for: anchor),
+                  window.isVisible else { return nil }
+            return window.screen
+        }.first
+        guard let fallbackWindow = NSApp.mainWindow ?? NSApp.keyWindow,
+              let screen = anchorScreen ?? fallbackWindow.screen ?? NSScreen.main else {
             AppLogger.error(.general, "[GuideKit] no host window/screen, tour \(tour.id) aborted")
             return
         }
 
+        // 启动前预检：若导览包含带锚点的步骤，至少要有一个锚点在当前屏可解析；
+        // 避免页面已关闭或内容未就绪时，闪黑幕或把居中卡错弹到别的页面上。
+        let anchoredSteps = tour.steps.compactMap(\.anchor)
+        if !anchoredSteps.isEmpty {
+            let hasAnyResolvableAnchor = anchoredSteps.contains {
+                resolveHole($0, on: screen) != nil
+            }
+            guard hasAnyResolvableAnchor else {
+                AppLogger.info(.general, "[GuideKit] tour \(tour.id) skipped preflight: no anchor ready")
+                return
+            }
+        }
+
         activeTour = tour
         stepIndex = 0
+        visitedIndices = []
+        didDisplayAnyStep = false
+        canGoPrevious = false
+        isOnLastResolvableStep = false
         recordProgressOnFinish = recordProgress
         hostScreen = screen
         computeUsableRect()
-        // 运行时可观察判据：usableRect 应小于整屏（剔除了菜单栏与 Dock）
         if let screen = hostScreen, let usable = usableRect {
             AppLogger.info(.general, "[GuideKit] tour \(tour.id) screen=\(screen.frame) usable=\(usable)")
         }
@@ -155,7 +231,7 @@ final class GuideEngine: ObservableObject {
     private func showStep(at index: Int) {
         guard let tour = activeTour else { return }
         guard tour.steps.indices.contains(index) else {
-            end(markCompleted: true)
+            end(markCompleted: didDisplayAnyStep)
             return
         }
         stepIndex = index
@@ -164,19 +240,46 @@ final class GuideEngine: ObservableObject {
 
         guard let anchor = step.anchor else {
             // 无锚点：居中文字卡
+            didDisplayAnyStep = true
+            recordVisited(index)
             currentHole = nil
             return
         }
 
         if let hole = resolveHole(anchor) {
+            didDisplayAnyStep = true
+            recordVisited(index)
             withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                 currentHole = hole
             }
         } else {
-            // 锚点缺失（数据未加载/面板未出现）：跳过该步，不中断导览
-            AppLogger.error(.general, "[GuideKit] anchor \(anchor) missing, skip step \(index) of \(tour.id)")
+            // 锚点缺失（条件控件未显示）：跳过该步，不中断导览
+            AppLogger.info(.general, "[GuideKit] anchor \(anchor) missing, skip step \(index) of \(tour.id)")
             showStep(at: index + 1)
         }
+    }
+
+    private func recordVisited(_ index: Int) {
+        if visitedIndices.last != index {
+            visitedIndices.append(index)
+        }
+        canGoPrevious = visitedIndices.count > 1
+        if let tour = activeTour {
+            isOnLastResolvableStep = !hasNextResolvableStep(after: index, in: tour)
+        } else {
+            isOnLastResolvableStep = true
+        }
+    }
+
+    private func hasNextResolvableStep(after index: Int, in tour: GuideTour) -> Bool {
+        guard let screen = hostScreen else { return false }
+        let nextStart = index + 1
+        guard nextStart < tour.steps.count else { return false }
+        for candidate in tour.steps[nextStart...] {
+            guard let anchor = candidate.anchor else { return true }
+            if resolveHole(anchor, on: screen) != nil { return true }
+        }
+        return false
     }
 
     /// 可用区（visibleFrame）换算成遮罩窗本地矩形。
@@ -194,8 +297,7 @@ final class GuideEngine: ObservableObject {
         )
     }
 
-    /// 遮罩层级自适应：锚点在 popover（.popUpMenu=101）等独立浮层窗口时，
-    /// 把遮罩抬到该层级之上，否则挖洞和气泡会被浮层压在后面。
+    /// 遮罩层级自适应：锚点在独立浮层窗口时，把遮罩抬到该层级之上。
     private func updateOverlayLevel(for step: GuideStep) {
         guard let overlay = overlayWindow else { return }
         var target = NSWindow.Level.modalPanel
@@ -209,9 +311,12 @@ final class GuideEngine: ObservableObject {
     /// 解析锚点为遮罩窗本地矩形；菜单栏兜底锚点在这里特殊处理。
     private func resolveHole(_ anchor: GuideAnchorID) -> CGRect? {
         guard let screen = hostScreen else { return nil }
+        return resolveHole(anchor, on: screen)
+    }
+
+    private func resolveHole(_ anchor: GuideAnchorID, on screen: NSScreen) -> CGRect? {
         if anchor == .menubarStatusItem {
             // 兜底区域：主屏菜单栏右侧（状态项+时钟一带）。
-            // XPC 真值升级点：Helper 上报 statusItem.button.window.frame 后优先使用。
             let f = screen.frame
             let global = CGRect(x: f.maxX - 330, y: f.maxY - 26, width: 220, height: 24)
             return CGRect(
@@ -230,8 +335,36 @@ final class GuideEngine: ObservableObject {
     }
 
     func previous() {
-        guard isTourActive, stepIndex > 0 else { return }
-        showStep(at: stepIndex - 1)
+        guard isTourActive, let tour = activeTour, visitedIndices.count > 1 else { return }
+        // 弹出当前步，回退到最近一个仍然可显示的已访问步骤
+        visitedIndices.removeLast()
+        while let targetIndex = visitedIndices.last {
+            guard tour.steps.indices.contains(targetIndex) else {
+                visitedIndices.removeLast()
+                continue
+            }
+            let step = tour.steps[targetIndex]
+            if let anchor = step.anchor {
+                if let hole = resolveHole(anchor) {
+                    stepIndex = targetIndex
+                    updateOverlayLevel(for: step)
+                    canGoPrevious = visitedIndices.count > 1
+                    isOnLastResolvableStep = !hasNextResolvableStep(after: targetIndex, in: tour)
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                        currentHole = hole
+                    }
+                    return
+                }
+                visitedIndices.removeLast()
+            } else {
+                stepIndex = targetIndex
+                updateOverlayLevel(for: step)
+                canGoPrevious = visitedIndices.count > 1
+                isOnLastResolvableStep = !hasNextResolvableStep(after: targetIndex, in: tour)
+                currentHole = nil
+                return
+            }
+        }
     }
 
     /// 遮罩点击（洞外）= 下一步；最后一步 = 完成。
@@ -282,6 +415,10 @@ final class GuideEngine: ObservableObject {
     private func teardown() {
         activeTour = nil
         currentHole = nil
+        visitedIndices.removeAll()
+        didDisplayAnyStep = false
+        canGoPrevious = false
+        isOnLastResolvableStep = false
         if let monitor = keyboardMonitor {
             NSEvent.removeMonitor(monitor)
             keyboardMonitor = nil
@@ -315,8 +452,6 @@ final class GuideEngine: ObservableObject {
         }
         switch event.keyCode {
         case 53: // Esc：结束整段导览
-            // 作者滑出面板是详情页自己的弹层：Esc 先交给详情视图关面板，
-            // 与详情页「弹窗优先、逐层关闭」的 Esc 语义一致。
             if authorSheetIsOpen { return false }
             end(markCompleted: true)
             return true
@@ -368,16 +503,14 @@ final class GuideEngine: ObservableObject {
 
 // MARK: - 完成状态持久化
 // UserDefaults 单 key JSON：{ "<tourID>": "<seenAppVersion>#<contentVersion>" }。
-// 重播条件 = App 版本跨过 3 个补丁版本，或 tour 的 contentVersion 高于已看值
-// （内容修订 bump contentVersion 即可定向重播该 tour）。
+// 自动播放条件：从未看过，或该 tour 的 contentVersion 高于已看版本。
+// 不再按 App 小版本号周期性全量重播；需要再次查看时可从顶栏「?」手动重播。
 // 注意：只在触发/收尾时惰性读写（GuideEngine 是懒加载单例，不在 init 里碰 UserDefaults）。
 
 struct GuideProgressStore {
     private let defaults: UserDefaults
     private let key = "guide.progress.v2"
     private let legacyKey = "guide.progress.v1"
-    /// 每 3 个补丁版本（VERSION 最后一段）重播一次。
-    private static let replayVersionGap = 3
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -388,24 +521,11 @@ struct GuideProgressStore {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
-    /// 距离上次观看是否已跨过 3 个补丁版本（跨大版本同样重播）。
-    private static func gapReached(from seen: String, to current: String) -> Bool {
-        let a = seen.split(separator: ".").compactMap { Int($0) }
-        let b = current.split(separator: ".").compactMap { Int($0) }
-        guard a.count >= 2, b.count >= 2 else { return true }
-        if a[0] != b[0] || a[1] != b[1] { return true }
-        let seenPatch = a.count >= 3 ? a[2] : 0
-        let currentPatch = b.count >= 3 ? b[2] : 0
-        return currentPatch - seenPatch >= replayVersionGap
-    }
-
     private func load() -> [String: String] {
         if let data = defaults.data(forKey: key),
            let map = try? JSONDecoder().decode([String: String].self, from: data) {
             return map
         }
-        // 迁移 v1（值是 contentVersion Int）：有记录即视为已在当前版本看过，
-        // 之后每 3 个补丁版本再弹。
         guard let legacy = defaults.data(forKey: legacyKey),
               let old = try? JSONDecoder().decode([String: Int].self, from: legacy) else { return [:] }
         var migrated: [String: String] = [:]
@@ -422,7 +542,7 @@ struct GuideProgressStore {
     }
 
     /// 存储值 = "<seenAppVersion>#<contentVersion>"；旧值无 "#" 时 contentVersion 记 0，
-    /// 因此把某 tour 的 contentVersion bump 到 ≥1 就能让存量用户重播一次。
+    /// 因此把某 tour 的 contentVersion bump 到更高值就能让存量用户定向重播一次。
     private static func splitRecord(_ raw: String) -> (version: String, content: Int) {
         guard let hash = raw.lastIndex(of: "#") else { return (raw, 0) }
         let version = String(raw[..<hash])
@@ -433,8 +553,7 @@ struct GuideProgressStore {
     func needsAutoplay(_ tour: GuideTour) -> Bool {
         guard let seen = load()[tour.id] else { return true }
         let record = Self.splitRecord(seen)
-        if tour.contentVersion > record.content { return true }
-        return Self.gapReached(from: record.version, to: Self.currentVersion)
+        return tour.contentVersion > record.content
     }
 
     func markCompleted(_ tour: GuideTour) {
@@ -443,7 +562,7 @@ struct GuideProgressStore {
         save(map)
     }
 
-    /// Phase 3 设置页「全部重置」入口。
+    /// 设置页「全部重置」预留入口。
     func resetAll() {
         defaults.removeObject(forKey: key)
     }

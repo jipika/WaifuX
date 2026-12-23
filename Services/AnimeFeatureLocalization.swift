@@ -111,6 +111,11 @@ enum AnimeFeatureLocalization {
         "anime.player.switchRoad": Entry("切换播放线路", "Switch Playback Route", "再生経路を切り替え", "Cambiar ruta de reproducción"),
         "anime.player.diagnostics": Entry("播放诊断", "Playback Diagnostics", "再生診断", "Diagnóstico de reproducción"),
         "anime.player.road": Entry("播放线路", "Playback Route", "再生経路", "Ruta de reproducción"),
+        "anime.player.localCacheBadge": Entry("本地缓存", "Local Cache", "ローカルキャッシュ", "Caché local"),
+        "anime.player.localCacheFromSource": Entry("本地缓存 · %@", "Local · %@", "ローカル · %@", "Local · %@"),
+        "anime.player.switchToOnline": Entry("播在线", "Stream Online", "オンライン再生", "Ver en línea"),
+        "anime.player.switchToOnline.help": Entry("忽略本地缓存，改为在线播放当前选集", "Ignore local cache and stream the current episode online", "ローカルキャッシュを使わず、このエピソードをオンライン再生", "Ignorar la caché local y reproducir este episodio en línea"),
+        "anime.download.cachedOtherSource": Entry("已有本地缓存（来自 %@），点击优先播本地", "Cached locally from %@; clicking plays local first", "%@ からローカルキャッシュ済み（クリックでローカル優先再生）", "En caché local desde %@; al pulsar se reproducirá primero en local"),
         // Player diagnostics and frame capture errors.
         "媒体服务拒绝了当前网络出口的区域访问，请切换播放线路，或检查当前网络与代理设置。": Entry("媒体服务拒绝了当前网络出口的区域访问，请切换播放线路，或检查当前网络与代理设置。", "The media service denied regional access from your current network. Switch playback routes or check your network and proxy settings.", "メディアサービスが現在のネットワークの地域からのアクセスを拒否しました。再生経路を切り替えるか、ネットワークとプロキシの設定を確認してください。", "El servicio multimedia ha denegado el acceso desde la región de tu conexión actual. Cambia de ruta de reproducción o comprueba la red y el proxy."),
         "媒体服务拒绝访问，可能需要重新验证、播放地址已过期，或当前网络出口受限。请重新解析或切换线路。": Entry("媒体服务拒绝访问，可能需要重新验证、播放地址已过期，或当前网络出口受限。请重新解析或切换线路。", "The media service denied access. Verification may be required, the playback URL may have expired, or your current network may be restricted. Resolve the source again or switch routes.", "メディアサービスにアクセスを拒否されました。再認証が必要か、再生 URL の期限切れ、またはネットワークの制限が考えられます。再解析するか、再生経路を切り替えてください。", "El servicio multimedia ha denegado el acceso. Puede que haga falta verificar de nuevo, que la URL haya caducado o que tu red esté restringida. Resuelve de nuevo la fuente o cambia de ruta."),

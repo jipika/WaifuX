@@ -64,7 +64,8 @@ private enum StudioLockScreenCoverResolver {
         let thumbnailPath: String?
     }
 
-    static func resolve(for screenID: String) -> StudioLockScreenCover? {
+    /// 仅读取推送到该屏锁屏的原尺寸静态图（`WallpaperImages/`），绝不在这里返回低清 `WallpaperCache/thumbnails/` 缩略图。
+    static func resolveFullResImage(for screenID: String) -> StudioLockScreenCover? {
         guard !BackgroundRuntimeRole.isIsolatedTest,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
             return nil
@@ -73,12 +74,9 @@ private enum StudioLockScreenCoverResolver {
         let prefsURL = container.appendingPathComponent(prefsFileName)
         let prefs = (try? Data(contentsOf: prefsURL)).flatMap { try? JSONDecoder().decode(PrefsFile.self, from: $0) }
         let precomposed = prefs?.precomposedImagePaths ?? []
-        let thumbDir = container.appendingPathComponent(AppGroupCacheBudget.thumbnailDirectoryName, isDirectory: true)
 
         if let displayID = UInt32(screenID) {
             let key = "display-\(displayID)"
-
-            // 1. 优先读取推送到该屏锁屏的原尺寸静态图 / 场景 / 网页封面图。
             if let imagePath = prefs?.currentImagePaths?[key], !imagePath.isEmpty,
                fm.fileExists(atPath: imagePath) {
                 return StudioLockScreenCover(
@@ -86,8 +84,37 @@ private enum StudioLockScreenCoverResolver {
                     isPrecomposed: precomposed.contains(imagePath)
                 )
             }
+        }
 
-            // 2. 视频壁纸等走显示器锁屏实例目录里推送的封面图。
+        // 仅在没有分屏记录时回退 legacy 全局静态图。
+        let hasPerDisplayEntries = !(prefs?.currentImagePaths?.isEmpty ?? true)
+            || !(prefs?.currentVideoPaths?.isEmpty ?? true)
+        if !hasPerDisplayEntries,
+           let imagePath = prefs?.currentImagePath, !imagePath.isEmpty,
+           fm.fileExists(atPath: imagePath) {
+            return StudioLockScreenCover(
+                url: URL(fileURLWithPath: imagePath),
+                isPrecomposed: precomposed.contains(imagePath)
+            )
+        }
+
+        return nil
+    }
+
+    /// App Group 里给系统设置壁纸选择器用的低清缩略图（480×270 / 1024×576），只作无高清封面时的兜底。
+    static func resolveFallbackThumbnail(for screenID: String) -> StudioLockScreenCover? {
+        guard !BackgroundRuntimeRole.isIsolatedTest,
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
+            return nil
+        }
+        let fm = FileManager.default
+        let prefsURL = container.appendingPathComponent(prefsFileName)
+        let prefs = (try? Data(contentsOf: prefsURL)).flatMap { try? JSONDecoder().decode(PrefsFile.self, from: $0) }
+        let thumbDir = container.appendingPathComponent(AppGroupCacheBudget.thumbnailDirectoryName, isDirectory: true)
+
+        if let displayID = UInt32(screenID) {
+            let key = "display-\(displayID)"
+
             let instancesURL = container.appendingPathComponent(displayInstancesFileName)
             if let data = try? Data(contentsOf: instancesURL),
                let instances = try? JSONDecoder().decode([DisplayInstance].self, from: data),
@@ -97,7 +124,6 @@ private enum StudioLockScreenCoverResolver {
                 return StudioLockScreenCover(url: URL(fileURLWithPath: thumbPath), isPrecomposed: false)
             }
 
-            // 3. 实例目录尚未落盘时，按该屏推送的视频 ID 找对应缩略图封面。
             if let videoPath = prefs?.currentVideoPaths?[key], !videoPath.isEmpty {
                 let videoID = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
                 let thumbURL = thumbDir.appendingPathComponent("\(videoID).jpg")
@@ -107,27 +133,196 @@ private enum StudioLockScreenCoverResolver {
             }
         }
 
-        // 4. 仅在没有分屏记录时回退 legacy 全局锁屏推送源。
         let hasPerDisplayEntries = !(prefs?.currentImagePaths?.isEmpty ?? true)
             || !(prefs?.currentVideoPaths?.isEmpty ?? true)
-        if !hasPerDisplayEntries {
-            if let imagePath = prefs?.currentImagePath, !imagePath.isEmpty,
-               fm.fileExists(atPath: imagePath) {
-                return StudioLockScreenCover(
-                    url: URL(fileURLWithPath: imagePath),
-                    isPrecomposed: precomposed.contains(imagePath)
-                )
-            }
-            if let videoPath = prefs?.currentVideoPath, !videoPath.isEmpty {
-                let videoID = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
-                let thumbURL = thumbDir.appendingPathComponent("\(videoID).jpg")
-                if fm.fileExists(atPath: thumbURL.path) {
-                    return StudioLockScreenCover(url: thumbURL, isPrecomposed: false)
-                }
+        if !hasPerDisplayEntries,
+           let videoPath = prefs?.currentVideoPath, !videoPath.isEmpty {
+            let videoID = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
+            let thumbURL = thumbDir.appendingPathComponent("\(videoID).jpg")
+            if fm.fileExists(atPath: thumbURL.path) {
+                return StudioLockScreenCover(url: thumbURL, isPrecomposed: false)
             }
         }
 
         return nil
+    }
+}
+
+private enum StudioLibraryHDCoverResolver {
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "webm"]
+
+    struct RecordSnapshot: Sendable {
+        let itemID: String?
+        let localFileURL: URL
+        let primaryBakedVideoURL: URL?
+        let activeTimeVariantID: String?
+        let activeTimeVariantVideoURL: URL?
+        let activeTimeVariantPosterURL: URL?
+        let bakedArtifact: SceneBakeArtifact?
+        let posterURL: URL?
+        let thumbnailURL: URL
+        let context: LibraryThumbnailLookupContext
+    }
+
+    @MainActor
+    static func snapshot(for url: URL) -> RecordSnapshot {
+        let record = matchingDownloadRecord(for: url)
+        let itemID = record?.item.id ?? inferredWorkshopItemID(from: url)
+        let targetVariant: TimeBakeVariant? = {
+            guard let bundle = record?.timeBakeBundle, bundle.isEnabledAndActive else { return nil }
+            return bundle.targetVariant(at: .now)
+        }()
+        let primaryBaked = record?.sceneBakeArtifact.flatMap {
+            $0.videoPath.isEmpty ? nil : URL(fileURLWithPath: $0.videoPath, isDirectory: false)
+        }
+        let variantVideo = targetVariant?.artifact.flatMap {
+            $0.videoPath.isEmpty ? nil : URL(fileURLWithPath: $0.videoPath, isDirectory: false)
+        }
+        let variantPoster = targetVariant?.fullFramePosterURL
+        return RecordSnapshot(
+            itemID: itemID,
+            localFileURL: url,
+            primaryBakedVideoURL: primaryBaked,
+            activeTimeVariantID: targetVariant?.id,
+            activeTimeVariantVideoURL: variantVideo,
+            activeTimeVariantPosterURL: variantPoster,
+            bakedArtifact: targetVariant?.artifact ?? record?.sceneBakeArtifact,
+            posterURL: record?.item.posterURL,
+            thumbnailURL: record?.item.thumbnailURL ?? url,
+            context: VideoThumbnailCache.libraryLookupContext()
+        )
+    }
+
+    /// 精确匹配 localFilePath → 烘焙 MP4（含多时段变体）→ 父子目录最长匹配（Workshop 子目录或工程内视频文件）。
+    @MainActor
+    private static func matchingDownloadRecord(for url: URL) -> MediaDownloadRecord? {
+        guard url.isFileURL else { return nil }
+        if let exact = MediaLibraryService.shared.downloadRecord(forLocalFilePath: url.path) {
+            return exact
+        }
+        let target = url.standardizedFileURL.path
+        let activeRecords = MediaLibraryService.shared.downloadedItems
+
+        if let exactStandardized = activeRecords.first(where: {
+            URL(fileURLWithPath: $0.localFilePath).standardizedFileURL.path == target
+        }) {
+            return exactStandardized
+        }
+
+        if let bakedHit = activeRecords.first(where: { record in
+            if let path = record.sceneBakeArtifact?.videoPath, !path.isEmpty,
+               URL(fileURLWithPath: path).standardizedFileURL.path == target {
+                return true
+            }
+            return record.allProtectedBakeArtifactURLs.contains { $0.standardizedFileURL.path == target }
+        }) {
+            return bakedHit
+        }
+
+        var bestMatch: (record: MediaDownloadRecord, pathLength: Int)?
+        for record in activeRecords {
+            let stored = URL(fileURLWithPath: record.localFilePath).standardizedFileURL.path
+            guard !stored.isEmpty else { continue }
+            if target.hasPrefix(stored + "/") || stored.hasPrefix(target + "/") {
+                if bestMatch == nil || stored.count > bestMatch!.pathLength {
+                    bestMatch = (record, stored.count)
+                }
+            }
+        }
+        return bestMatch?.record
+    }
+
+    private static func inferredWorkshopItemID(from url: URL) -> String? {
+        for component in url.standardizedFileURL.pathComponents.reversed() where component.hasPrefix("workshop_") {
+            let suffix = component.dropFirst("workshop_".count)
+            if !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) {
+                return component
+            }
+        }
+        return nil
+    }
+
+    static func isHighResPosterCandidate(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let name = url.lastPathComponent.lowercased()
+        if name.hasPrefix("list_") { return false }
+        let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+        if stem.hasPrefix("preview") { return false }
+        return true
+    }
+
+    /// 离线/磁盘高清静态抽帧候选，与「我的库」共享 `Covers/` 与 `VideoThumbnails/` 路径规则，但跳过 `list_*` 列表小图。
+    static func resolveCachedHDCoverURLs(for snapshot: RecordSnapshot) -> (images: [URL], videos: [URL]) {
+        let fm = FileManager.default
+        let dirs = [snapshot.context.covers, snapshot.context.videoCache]
+        var images: [URL] = []
+        var seenImages = Set<String>()
+
+        func appendImageIfPresent(_ url: URL?) {
+            guard let url, url.isFileURL else { return }
+            let key = url.standardizedFileURL.path
+            guard seenImages.insert(key).inserted, fm.fileExists(atPath: key) else { return }
+            images.append(url)
+        }
+
+        var videos: [URL] = []
+        var seenVideos = Set<String>()
+        func appendVideoIfPresent(_ url: URL?) {
+            guard let url, url.isFileURL else { return }
+            let key = url.standardizedFileURL.path
+            guard videoExtensions.contains(url.pathExtension.lowercased()),
+                  seenVideos.insert(key).inserted,
+                  fm.fileExists(atPath: key) else { return }
+            videos.append(url)
+        }
+
+        appendVideoIfPresent(snapshot.localFileURL)
+        appendVideoIfPresent(snapshot.activeTimeVariantVideoURL)
+        appendVideoIfPresent(snapshot.primaryBakedVideoURL)
+        if videos.isEmpty, let workshopVideo = MediaItem.resolveLocalVideoFile(from: snapshot.localFileURL) {
+            appendVideoIfPresent(workshopVideo)
+        }
+
+        // 1. 时段变体专属高清抽帧（优先匹配当前时段，不跨时段串图）
+        appendImageIfPresent(snapshot.activeTimeVariantPosterURL)
+        if let itemID = snapshot.itemID {
+            let inferredVariant = snapshot.activeTimeVariantID
+                ?? VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: snapshot.activeTimeVariantVideoURL)
+                ?? VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: snapshot.primaryBakedVideoURL)
+                ?? VideoThumbnailCache.inferredTimeVariantID(fromBakedVideoURL: snapshot.localFileURL)
+            if let variantToken = sanitizedVariantToken(inferredVariant) {
+                let variantName = "scene_bake_\(itemID.md5)_\(variantToken).jpg"
+                for dir in dirs {
+                    appendImageIfPresent(dir.appendingPathComponent(variantName, isDirectory: false))
+                }
+            }
+
+            // 2. Scene / Web 烘焙高清静态封面（Covers/scene_bake_<itemID.md5>.jpg，最高 4K）
+            let bakeName = "scene_bake_\(itemID.md5).jpg"
+            for dir in dirs {
+                appendImageIfPresent(dir.appendingPathComponent(bakeName, isDirectory: false))
+            }
+        }
+
+        // 3. 烘焙视频 / 普通视频的高清抽帧（Covers/poster_wallpaper_<relativeKey.md5>.jpg，最高 4K）
+        let rootPath = snapshot.context.root.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        for video in videos {
+            let path = video.standardizedFileURL.path
+            let relativeKey = path.hasPrefix(rootPrefix) ? "lib:" + String(path.dropFirst(rootPrefix.count)) : path
+            appendImageIfPresent(snapshot.context.covers.appendingPathComponent("poster_wallpaper_\(relativeKey.md5).jpg", isDirectory: false))
+            appendImageIfPresent(snapshot.context.covers.appendingPathComponent("poster_wallpaper_\(path.md5).jpg", isDirectory: false))
+            appendImageIfPresent(snapshot.context.videoCache.appendingPathComponent("poster_wallpaper_\(path.md5).jpg", isDirectory: false))
+        }
+
+        return (images, videos)
+    }
+
+    private static func sanitizedVariantToken(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = String(trimmed.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        return cleaned.isEmpty ? nil : cleaned
     }
 }
 
@@ -184,12 +379,14 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
     @MainActor
     func load(on screen: NSScreen, reusing previous: Frame? = nil) async -> Frame? {
         guard !Task.isCancelled, screen.wallpaperScreenIdentifier == screenID else { return nil }
-        // WaifuX 接管该屏且开启锁屏同步时，优先使用推送给锁屏的封面图，避免回退到方形 Workshop 缩略图。
-        if managed != nil,
-           WaifuXPreferences.shared.object(forKey: "dynamic_lock_screen_enabled") as? Bool ?? true {
+        let lockScreenEnabled = WaifuXPreferences.shared.object(forKey: "dynamic_lock_screen_enabled") as? Bool ?? true
+
+        // 1. WaifuX 接管该屏且开启锁屏同步时，优先读取锁屏原尺寸静态图（WallpaperImages/）。
+        //    若该屏锁屏推送的是视频（含烘焙视频），currentImagePaths 为空，跳过低清缩略图，继续走下方高清抽帧链路。
+        if managed != nil, lockScreenEnabled {
             let id = screenID
             let cover = await Task.detached(priority: .utility) {
-                StudioLockScreenCoverResolver.resolve(for: id)
+                StudioLockScreenCoverResolver.resolveFullResImage(for: id)
             }.value
             if let cover,
                let frame = await decode(cover.url, isPrecomposed: cover.isPrecomposed, reusing: previous) {
@@ -197,20 +394,71 @@ private struct StudioWallpaperRequest: Equatable, Sendable {
             }
         }
         guard !Task.isCancelled else { return nil }
-        if let poster, let frame = await decode(poster, isPrecomposed: false, reusing: previous) { return frame }
-        // 仅在 WaifuX 没有接管该屏时读取系统桌面。接管中的失效路径不能回退到旧壁纸。
+
+        // 2. 仅在 WaifuX 没有接管该屏时读取系统桌面。接管中的失效路径不能回退到旧壁纸。
         guard let url = managed ?? NSWorkspace.shared.desktopImageURL(for: screen), url.isFileURL else { return nil }
         if managed == nil || LocalImageThumbnailCache.isRasterImageFile(url) {
             return await decode(url, isPrecomposed: false, reusing: previous)
         }
+
+        // 3. 原生视频播放器的高清 poster（过滤掉 list_* 小图和 Workshop preview.*）。
+        if let poster, StudioLibraryHDCoverResolver.isHighResPosterCandidate(poster),
+           let frame = await decode(poster, isPrecomposed: false, reusing: previous) {
+            return frame
+        }
         guard !Task.isCancelled else { return nil }
-        let record = MediaLibraryService.shared.downloadRecord(forLocalFilePath: url.path)
+
+        // 4. 复用「我的库」同一套 Covers/ & VideoThumbnails/ 封面存储，但优先取高清抽帧（scene_bake_* / poster_wallpaper_* / scene_realtime_*），不走 768px list_*。
+        let snapshot = StudioLibraryHDCoverResolver.snapshot(for: url)
+        let resolved = await Task.detached(priority: .utility) {
+            StudioLibraryHDCoverResolver.resolveCachedHDCoverURLs(for: snapshot)
+        }.value
+        guard !Task.isCancelled else { return nil }
+
+        for candidate in resolved.images {
+            if let frame = await decode(candidate, isPrecomposed: false, reusing: previous) {
+                return frame
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
+        if let itemID = snapshot.itemID,
+           let realtime = await LibraryThumbnailDiskReader.shared.realtimePoster(itemID: itemID, context: snapshot.context),
+           let frame = await decode(realtime, isPrecomposed: false, reusing: previous) {
+            return frame
+        }
+        guard !Task.isCancelled else { return nil }
+
+        // 5. 本地视频或烘焙视频尚无高清抽帧缓存时，按需抽一张高清静态帧（最高 4K）并落盘复用。
+        if let firstVideo = resolved.videos.first,
+           let generated = await VideoThumbnailCache.shared.posterJPEGFileURL(forLocalVideo: firstVideo),
+           let frame = await decode(generated, isPrecomposed: false, reusing: previous) {
+            return frame
+        }
+        guard !Task.isCancelled else { return nil }
+
+        // 6. 以上高清源都缺失时，再兜底使用锁屏实例缩略图或库列表缩略图。
+        if lockScreenEnabled {
+            let id = screenID
+            let fallbackCover = await Task.detached(priority: .utility) {
+                StudioLockScreenCoverResolver.resolveFallbackThumbnail(for: id)
+            }.value
+            if let fallbackCover,
+               let frame = await decode(fallbackCover.url, isPrecomposed: fallbackCover.isPrecomposed, reusing: previous) {
+                return frame
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+
         let lookup = LibraryThumbnailLookupRequest(
-            itemID: record?.item.id ?? url.path, localFileURL: url,
-            bakedVideoURL: record?.sceneBakeArtifact.map { URL(fileURLWithPath: $0.videoPath) },
-            bakedArtifact: record?.sceneBakeArtifact, posterURL: record?.item.posterURL,
-            thumbnailURL: record?.item.thumbnailURL ?? url,
-            context: VideoThumbnailCache.libraryLookupContext(), isFolderPreview: false
+            itemID: snapshot.itemID ?? url.path,
+            localFileURL: url,
+            bakedVideoURL: snapshot.activeTimeVariantVideoURL ?? snapshot.primaryBakedVideoURL,
+            bakedArtifact: snapshot.bakedArtifact,
+            posterURL: snapshot.posterURL,
+            thumbnailURL: snapshot.thumbnailURL,
+            context: snapshot.context,
+            isFolderPreview: false
         )
         let result = await LibraryThumbnailDiskReader.shared.resolve(lookup, prioritizeVisible: true)
         for candidate in [result.thumbnailURL, result.localGIFURL].compactMap({ $0 }) {
@@ -303,6 +551,8 @@ private struct StudioWallpaper: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in revision &+= 1 }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in revision &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: .sceneOfflineBakeThumbnailDidUpdate)) { _ in revision &+= 1 }
+            .onReceive(NotificationCenter.default.publisher(for: .localMediaPosterDidUpdate)) { _ in revision &+= 1 }
             .task(id: key) { await refresh(key) }
             .allowsHitTesting(false)
             .accessibilityHidden(true)

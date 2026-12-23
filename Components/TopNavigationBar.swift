@@ -30,8 +30,6 @@ struct TopNavigationBar: View {
     @State private var showHelpPopover = false
     private let controlHeight: CGFloat = 34
 
-    private static let lastTutorialVersionKey = "lastShownTutorialVersion"
-
     var body: some View {
         ZStack {
             // 底层：左右按钮各自靠边
@@ -53,18 +51,21 @@ struct TopNavigationBar: View {
                         GuessYouLikeNavButton(action: onGuessYouLike)
                     }
 
-                    // 帮助按钮（操作手册）
+                    // 帮助按钮（操作指引）
                     TopBarCircleButton(icon: "questionmark", size: controlHeight) {
+                        if !showHelpPopover {
+                            GuideEngine.shared.noteHelpPopoverOpened()
+                        }
                         showHelpPopover.toggle()
                     }
                     .guideAnchor(.topBarHelp)
                     .popover(isPresented: $showHelpPopover, arrowEdge: .bottom) {
                         HelpPopoverView(
                             isPresented: $showHelpPopover,
-                            onPlayTour: {
+                            onPlayTour: GuideTours.tour(for: selectedTab) == nil ? nil : {
                                 showHelpPopover = false
                                 let tab = selectedTab
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                                     MainActor.assumeIsolated {
                                         GuideEngine.shared.replayTour(for: tab)
                                     }
@@ -102,22 +103,6 @@ struct TopNavigationBar: View {
         .simultaneousGesture(
             TapGesture(count: 2).onEnded { _ in onZoom() }
         )
-        .onAppear {
-            checkAndShowTutorialOnNewVersion()
-        }
-    }
-
-    /// 新版本首次启动时自动弹出使用教程
-    private func checkAndShowTutorialOnNewVersion() {
-        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        let lastVersion = WaifuXPreferences.shared.string(forKey: Self.lastTutorialVersionKey) ?? ""
-        guard !currentVersion.isEmpty else { return }
-        if currentVersion != lastVersion {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                showHelpPopover = true
-            }
-            WaifuXPreferences.shared.set(currentVersion, forKey: Self.lastTutorialVersionKey)
-        }
     }
 }
 
@@ -431,7 +416,7 @@ private func topBarGlassTint(isHovered: Bool) -> Color {
 
 struct HelpPopoverView: View {
     @Binding var isPresented: Bool
-    let onPlayTour: () -> Void
+    let onPlayTour: (() -> Void)?
     @Environment(\.themeColors) private var colors
 
     var body: some View {
@@ -466,134 +451,90 @@ struct HelpPopoverView: View {
             Divider()
                 .background(colors.divider)
 
-            // 功能导览入口（WaifuX GuideKit）：重新播放当前页面的聚光灯导览
-            Button {
-                onPlayTour()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(t("guide.playTour"))
-                        .font(.system(size: 12.5, weight: .bold))
+            // 本页操作指引重播入口（仅在有导览的页面显示）
+            if let onPlayTour {
+                Button {
+                    onPlayTour()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(t("guide.playTour"))
+                            .font(.system(size: 12.5, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.accentColor.opacity(0.85))
+                    )
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(Color.accentColor.opacity(0.85))
-                )
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
             }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // 第1节：网络与数据源
+                VStack(alignment: .leading, spacing: 12) {
+                    // 1. 常用手势与快捷键
                     tutorialSection(
-                        icon: "globe",
-                        title: t("tutorial.network.title"),
+                        icon: "hand.tap",
+                        title: t("tutorial.shortcuts.title"),
                         lines: [
-                            t("tutorial.network.l1"),
-                            t("tutorial.network.l2"),
-                            t("tutorial.network.l3"),
-                            t("tutorial.network.l5"),
-                            t("tutorial.network.l6"),
-                            t("tutorial.network.l7"),
-                            t("tutorial.network.l8"),
-                            t("tutorial.network.l9")
+                            t("tutorial.shortcuts.l1"),
+                            t("tutorial.shortcuts.l2"),
+                            t("tutorial.shortcuts.l3")
                         ]
                     )
 
-                    // 第2节：壁纸引擎
+                    // 2. 快速换壁纸与找图
                     tutorialSection(
-                        icon: "rectangle.and.text.magnifyingglass",
-                        title: t("tutorial.we.title"),
+                        icon: "sparkles.rectangle.stack",
+                        title: t("tutorial.quickSwitch.title"),
                         lines: [
-                            t("tutorial.we.l1"),
-                            t("tutorial.we.l2"),
-                            t("tutorial.we.l3")
+                            t("tutorial.quickSwitch.l1"),
+                            t("tutorial.quickSwitch.l2"),
+                            t("tutorial.quickSwitch.l3")
                         ]
                     )
 
-                    // 第3节：设置功能
-                    tutorialSection(
-                        icon: "gearshape.2",
-                        title: t("tutorial.settings.title"),
-                        lines: [
-                            t("tutorial.settings.l1"),
-                            t("tutorial.settings.l2"),
-                            t("tutorial.settings.l3"),
-                            t("tutorial.settings.l4"),
-                            t("tutorial.settings.l5"),
-                            t("tutorial.settings.l6"),
-                            t("tutorial.settings.l7")
-                        ]
-                    )
-
-                    // 第4节：我的库与导入
+                    // 3. 整理我的库
                     tutorialSection(
                         icon: "tray.and.arrow.down.fill",
                         title: t("tutorial.library.title"),
                         lines: [
                             t("tutorial.library.l1"),
                             t("tutorial.library.l2"),
-                            t("tutorial.library.l3"),
-                            t("tutorial.library.l4"),
-                            t("tutorial.library.l5"),
-                            t("tutorial.library.l6"),
-                            t("tutorial.library.l7"),
-                            t("tutorial.library.l8"),
-                            t("tutorial.library.l9")
+                            t("tutorial.library.l3")
                         ]
                     )
 
-                    // 第5节：壁纸详情
+                    // 4. 网络与壁纸引擎
                     tutorialSection(
-                        icon: "doc.text.magnifyingglass",
-                        title: t("tutorial.detail.title"),
+                        icon: "globe",
+                        title: t("tutorial.network.title"),
                         lines: [
-                            t("tutorial.detail.l1"),
-                            t("tutorial.detail.l2"),
-                            t("tutorial.detail.l3"),
-                            t("tutorial.detail.l4"),
-                            t("tutorial.detail.l5")
+                            t("tutorial.network.l1"),
+                            t("tutorial.network.l2"),
+                            t("tutorial.network.l3")
                         ]
                     )
 
-                    // 第6节：场景/Web壁纸编辑
-                    tutorialSection(
-                        icon: "pencil.and.outline",
-                        title: t("tutorial.sceneWeb.title"),
-                        lines: [
-                            t("tutorial.sceneWeb.l1"),
-                            t("tutorial.sceneWeb.l2"),
-                            t("tutorial.sceneWeb.l3"),
-                            t("tutorial.sceneWeb.l4"),
-                            t("tutorial.sceneWeb.l5"),
-                            t("tutorial.sceneWeb.l6")
-                        ]
-                    )
-
-                    // 第7节：动态锁屏
+                    // 5. 锁屏与屏保
                     tutorialSection(
                         icon: "lock.display",
                         title: t("tutorial.lockScreen.title"),
                         lines: [
                             t("tutorial.lockScreen.l1"),
-                            t("tutorial.lockScreen.l2"),
-                            t("tutorial.lockScreen.l3"),
-                            t("tutorial.lockScreen.l4"),
-                            t("tutorial.lockScreen.l5"),
-                            t("tutorial.lockScreen.l6")
+                            t("tutorial.lockScreen.l2")
                         ]
                     )
                 }
                 .frame(maxWidth: .infinity)
                 .padding(16)
             }
-            .frame(width: 340, height: 400)
+            .frame(width: 340, height: 380)
 
             // 底部提示
             VStack(spacing: 4) {

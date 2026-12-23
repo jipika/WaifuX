@@ -76,6 +76,61 @@ private final class BackgroundReplyGate: @unchecked Sendable {
     }
 }
 
+/// 客户端侧下载快照归一化缓存：确保 `downloads` 字节始终与其真实 `downloadsRevision` 成对出现，
+/// 同时按连接/Helper 会话隔离版本号、阻止同会话内晚到的旧快照覆盖新状态。
+struct DownloadsSnapshotCache {
+    private(set) var sessionID: UInt64 = 1
+    private(set) var cachedHelperPID: Int32?
+    private(set) var cachedRevision: UInt64?
+    private(set) var cachedPayload: Data?
+
+    mutating func resetForNewSession() {
+        sessionID &+= 1
+        cachedHelperPID = nil
+        cachedRevision = nil
+        cachedPayload = nil
+    }
+
+    mutating func normalize(_ snapshot: inout [String: Any]) {
+        let incomingPID = (snapshot["pid"] as? NSNumber)?.int32Value
+        if let incomingPID, let cachedHelperPID, incomingPID != cachedHelperPID {
+            sessionID &+= 1
+            cachedRevision = nil
+            cachedPayload = nil
+        }
+        if let incomingPID {
+            cachedHelperPID = incomingPID
+        }
+
+        let incomingRevision = (snapshot["downloadsRevision"] as? NSNumber)?.uint64Value
+        if let incomingBytes = snapshot["downloads"] as? Data {
+            if let incomingRevision {
+                if let cachedRevision, incomingRevision < cachedRevision, let cachedPayload {
+                    snapshot["downloads"] = cachedPayload
+                    snapshot["downloadsRevision"] = NSNumber(value: cachedRevision)
+                } else {
+                    cachedPayload = incomingBytes
+                    cachedRevision = incomingRevision
+                }
+            } else {
+                cachedPayload = incomingBytes
+                cachedRevision = nil
+            }
+        } else if let cachedPayload {
+            snapshot["downloads"] = cachedPayload
+            if let cachedRevision {
+                snapshot["downloadsRevision"] = NSNumber(value: cachedRevision)
+            } else {
+                snapshot.removeValue(forKey: "downloadsRevision")
+            }
+        } else {
+            snapshot.removeValue(forKey: "downloadsRevision")
+        }
+
+        snapshot["downloadsSessionID"] = NSNumber(value: sessionID)
+    }
+}
+
 @MainActor
 final class BackgroundAgentClient: ObservableObject {
     static let shared = BackgroundAgentClient()
@@ -113,6 +168,7 @@ final class BackgroundAgentClient: ObservableObject {
     private var libraryFetchTask: Task<Void, Never>?
     private var libraryFetchGeneration: UInt64 = 0
     private var latestSnapshot: [String: Any] = [:]
+    private var downloadsSnapshotCache = DownloadsSnapshotCache()
     private var commandTail: Task<Data, Error>?
     private var bootstrapTask: Task<Void, Error>?
     private var reconnectTask: Task<Void, Never>?
@@ -686,6 +742,7 @@ final class BackgroundAgentClient: ObservableObject {
         let generation = connectionGeneration
         observedHelperStop = false
         resetLibraryFetch()
+        resetDownloadsSnapshotCache()
         connection?.invalidationHandler = nil
         connection?.interruptionHandler = nil
         connection?.invalidate()
@@ -705,6 +762,13 @@ final class BackgroundAgentClient: ObservableObject {
 
     fileprivate func acceptsConnectionGeneration(_ generation: UInt64) -> Bool {
         generation == connectionGeneration
+    }
+
+    private func resetDownloadsSnapshotCache() {
+        downloadsSnapshotCache.resetForNewSession()
+        latestSnapshot.removeValue(forKey: "downloads")
+        latestSnapshot.removeValue(forKey: "downloadsRevision")
+        latestSnapshot.removeValue(forKey: "downloadsSessionID")
     }
 
     private func resetLibraryFetch() {
@@ -986,11 +1050,9 @@ final class BackgroundAgentClient: ObservableObject {
                 }
             }
         }
-        // Helper 侧按 downloadsRevision 增量省略未变化的 downloads 载荷；保留最近一次已知的
-        // downloads 字节供后续注册的观察者重放，已注册的 DownloadTaskService 会按版本号跳过解码。
-        if snapshot["downloads"] == nil, let cachedDownloads = latestSnapshot["downloads"] {
-            snapshot["downloads"] = cachedDownloads
-        }
+        // Helper 侧按 downloadsRevision 增量省略未变化的 downloads 载荷；归一化缓存会把
+        // 载荷与它真实对应的版本号成对回填，防止省略帧的新版本号污染旧缓存或发生版本回退。
+        downloadsSnapshotCache.normalize(&snapshot)
         latestSnapshot = snapshot
         for handler in handlers { handler(snapshot) }
         NotificationCenter.default.post(name: .backgroundAgentSnapshotChanged, object: snapshot)
@@ -1512,6 +1574,7 @@ final class BackgroundAgentClient: ObservableObject {
         cropFlushTask = nil
         pendingCropCommands.removeAll()
         resetLibraryFetch()
+        resetDownloadsSnapshotCache()
         reconnectGeneration &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
