@@ -171,6 +171,53 @@ final class VideoOptimizationRecordStore {
         return decodeRecord(from: data)
     }
 
+    /// Moves durable state when a library video file or Workshop directory is renamed.
+    /// Supports both single video files and directories containing nested video files.
+    func migratePath(from oldURL: URL, to newURL: URL) {
+        let oldCanonical = oldURL.standardizedFileURL.path
+        let newCanonical = newURL.standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: newCanonical, isDirectory: &isDir), isDir.boolValue {
+            let newDirURL = URL(fileURLWithPath: newCanonical, isDirectory: true).standardizedFileURL
+            let newDirPrefix = newDirURL.path.hasSuffix("/") ? newDirURL.path : newDirURL.path + "/"
+            let resolvedNewDirPath = newDirURL.resolvingSymlinksInPath().path
+            let resolvedNewDirPrefix = resolvedNewDirPath.hasSuffix("/") ? resolvedNewDirPath : resolvedNewDirPath + "/"
+
+            guard let enumerator = fileManager.enumerator(
+                at: newDirURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return
+            }
+
+            for case let fileURL as URL in enumerator {
+                guard isVideoFile(fileURL) else { continue }
+                let filePath = fileURL.standardizedFileURL.path
+                let relativePath: String
+                if filePath.hasPrefix(newDirPrefix) {
+                    relativePath = String(filePath.dropFirst(newDirPrefix.count))
+                } else if filePath.hasPrefix(resolvedNewDirPrefix) {
+                    relativePath = String(filePath.dropFirst(resolvedNewDirPrefix.count))
+                } else {
+                    continue
+                }
+                let oldNestedURL = URL(fileURLWithPath: oldCanonical)
+                    .appendingPathComponent(relativePath)
+                    .standardizedFileURL
+                let newNestedURL = URL(fileURLWithPath: newCanonical)
+                    .appendingPathComponent(relativePath)
+                    .standardizedFileURL
+                relocateRecord(from: oldNestedURL, to: newNestedURL)
+            }
+            return
+        }
+
+        relocateRecord(from: oldURL, to: newURL)
+    }
+
     /// Moves durable state when a bake/cache video path is renamed.
     func relocateRecord(from oldVideoURL: URL, to newVideoURL: URL) {
         guard isVideoFile(oldVideoURL), isVideoFile(newVideoURL) else { return }
@@ -183,13 +230,23 @@ final class VideoOptimizationRecordStore {
 
         if var existing = loadRecordIgnoringMigration(for: oldVideoURL) {
             existing.videoPath = newPath
-            if var bake = existing.bake, bake.artifactPath == oldPath {
-                bake.artifactPath = newPath
+            if var source = existing.source, source.sourcePath == oldPath {
+                source.sourcePath = newPath
+                existing.source = source
+            }
+            if var bake = existing.bake {
+                if bake.artifactPath == oldPath {
+                    bake.artifactPath = newPath
+                }
+                if bake.sourcePath == oldPath {
+                    bake.sourcePath = newPath
+                }
                 existing.bake = bake
             }
             existing.updatedAt = Date()
-            _ = write(existing, for: newVideoURL)
-            try? fileManager.removeItem(at: sidecarURL(for: oldVideoURL))
+            if write(existing, for: newVideoURL) {
+                try? fileManager.removeItem(at: sidecarURL(for: oldVideoURL))
+            }
         } else if fileManager.fileExists(atPath: sidecarURL(for: oldVideoURL).path) {
             let destination = sidecarURL(for: newVideoURL)
             try? fileManager.createDirectory(

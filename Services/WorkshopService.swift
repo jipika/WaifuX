@@ -1530,10 +1530,14 @@ class WorkshopService: ObservableObject {
         }
 
         do {
+            let mediaFolder = DownloadPathManager.shared.mediaFolderURL
+            let outputRoot = WorkshopPathIdentity.findWorkshopFolder(
+                in: mediaFolder,
+                matchingWorkshopID: workshopID
+            ) ?? mediaFolder.appendingPathComponent("workshop_\(workshopID)", isDirectory: true)
             let downloadedURL = try await SteamServiceManager.shared.downloadItem(
                 workshopID: workshopID,
-                outputRoot: DownloadPathManager.shared.mediaFolderURL
-                    .appendingPathComponent("workshop_\(workshopID)", isDirectory: true),
+                outputRoot: outputRoot,
                 progressHandler: progressHandler
             )
             return await VideoTranscodeService.ensureAppleCompatibleContainer(downloadedURL)
@@ -1634,7 +1638,11 @@ class WorkshopService: ObservableObject {
         var totalBytesFreed: Int64 = 0
 
         for item in items {
-            guard item.lastPathComponent.hasPrefix("workshop_") else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let folderName = item.lastPathComponent
+            guard folderName.hasPrefix("workshop_")
+                || WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: folderName) != nil else { continue }
 
             // 检查是否是空文件夹或只有空的中间目录
             let hasRealContent = hasContentFiles(at: item)
@@ -1678,6 +1686,40 @@ class WorkshopService: ObservableObject {
             }
         }
         return false
+    }
+
+    /// 查找本地已存在的 Workshop 内容根目录（优先命中 MediaLibrary 记录，其次按 WorkshopPathIdentity 识别重命名目录）。
+    @MainActor
+    func existingLocalWorkshopContentURL(for workshopID: String) -> URL? {
+        let fm = FileManager.default
+        let itemID = "workshop_\(workshopID)"
+        if let record = MediaLibraryService.shared.downloadRecord(for: itemID),
+           record.isActive,
+           !record.localFilePath.isEmpty,
+           fm.fileExists(atPath: record.localFilePath) {
+            let recordedURL = URL(fileURLWithPath: record.localFilePath)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: recordedURL.path, isDirectory: &isDir), isDir.boolValue {
+                let canonical = Self.canonicalWorkshopContentURL(for: workshopID, startingAt: recordedURL)
+                if hasContentFiles(at: canonical) {
+                    return canonical
+                }
+            } else {
+                return recordedURL
+            }
+        }
+
+        let mediaFolder = DownloadPathManager.shared.mediaFolderURL
+        if let folder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: workshopID
+        ) {
+            let canonical = Self.canonicalWorkshopContentURL(for: workshopID, startingAt: folder)
+            if hasContentFiles(at: canonical) {
+                return canonical
+            }
+        }
+        return nil
     }
 
     /// 格式化文件大小为可读字符串
@@ -1798,19 +1840,39 @@ extension WorkshopService {
         // 已是 .../431960/<id>
         if components.count >= 2,
            components[components.count - 2] == "431960",
-           components[components.count - 1] == workshopID {
+           components[components.count - 1] == workshopID,
+           fileManager.fileExists(atPath: standardizedPath) {
             return URL(fileURLWithPath: standardizedPath, isDirectory: true)
         }
 
         let workshopRootName = "workshop_\(workshopID)"
         // 纯字符串向上走，避免每层重建 BridgedURL
         while !components.isEmpty {
-            if components.last == workshopRootName {
+            if let last = components.last,
+               last == workshopRootName || WorkshopPathIdentity.folderName(last, matchesWorkshopID: workshopID) {
                 let rootPath = NSString.path(withComponents: components)
                 let contentPath = (rootPath as NSString)
                     .appendingPathComponent("steamapps/workshop/content/431960/\(workshopID)")
                 if fileManager.fileExists(atPath: contentPath) {
                     return URL(fileURLWithPath: contentPath, isDirectory: true)
+                }
+                // 传入路径本身已失效（如原 `workshop_<id>` 被重命名为 `<标题> [<id>]`）：
+                // 在同级父目录按 WorkshopPathIdentity 反查实际目录。
+                if !fileManager.fileExists(atPath: rootPath) {
+                    let parentURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+                        .deletingLastPathComponent()
+                    if fileManager.fileExists(atPath: parentURL.path),
+                       let renamedFolder = WorkshopPathIdentity.findWorkshopFolder(
+                           in: parentURL,
+                           matchingWorkshopID: workshopID
+                       ) {
+                        let renamedContentPath = (renamedFolder.path as NSString)
+                            .appendingPathComponent("steamapps/workshop/content/431960/\(workshopID)")
+                        if fileManager.fileExists(atPath: renamedContentPath) {
+                            return URL(fileURLWithPath: renamedContentPath, isDirectory: true)
+                        }
+                        return resolveWallpaperEngineProjectRoot(startingAt: renamedFolder)
+                    }
                 }
             }
             // 到文件系统根就停（["/"] 或 ["C:"]）
@@ -1819,6 +1881,21 @@ extension WorkshopService {
         }
 
         let fallbackURL = URL(fileURLWithPath: standardizedPath, isDirectory: true)
+        if !fileManager.fileExists(atPath: standardizedPath) {
+            let parentURL = fallbackURL.deletingLastPathComponent()
+            if fileManager.fileExists(atPath: parentURL.path),
+               let renamedFolder = WorkshopPathIdentity.findWorkshopFolder(
+                   in: parentURL,
+                   matchingWorkshopID: workshopID
+               ) {
+                let renamedContentPath = (renamedFolder.path as NSString)
+                    .appendingPathComponent("steamapps/workshop/content/431960/\(workshopID)")
+                if fileManager.fileExists(atPath: renamedContentPath) {
+                    return URL(fileURLWithPath: renamedContentPath, isDirectory: true)
+                }
+                return resolveWallpaperEngineProjectRoot(startingAt: renamedFolder)
+            }
+        }
         return resolveWallpaperEngineProjectRoot(startingAt: fallbackURL)
     }
 

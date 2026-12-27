@@ -180,6 +180,66 @@ enum SceneConfigOverrideService {
         !loadOverrides(for: wallpaperPath).isEmpty
     }
 
+    /// 迁移壁纸路径对应的 Scene Config 覆盖项（`WaifuXPreferences.shared`）。
+    /// 同时兼容目录重命名场景下以目录内 `.pkg` 路径存储的覆盖键。
+    static func migratePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let prefs = WaifuXPreferences.shared
+        func migrateKey(from sourcePath: String, to destinationPath: String) {
+            let oldKey = storageKey(for: sourcePath)
+            let newKey = storageKey(for: destinationPath)
+            guard oldKey != newKey, let data = prefs.data(forKey: oldKey) else { return }
+            prefs.set(data, forKey: newKey)
+            prefs.removeObject(forKey: oldKey)
+        }
+
+        if oldPath != oldCanonical {
+            migrateKey(from: oldPath, to: newCanonical)
+        }
+        migrateKey(from: oldCanonical, to: newCanonical)
+
+        // 若新路径是 Workshop 目录，顺带迁移目录内 `.pkg` 子路径对应的覆盖键。
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: newCanonical, isDirectory: &isDir), isDir.boolValue else { return }
+
+        let newDirURL = URL(fileURLWithPath: newCanonical, isDirectory: true).standardizedFileURL
+        let newDirPrefix = newDirURL.path.hasSuffix("/") ? newDirURL.path : newDirURL.path + "/"
+        let resolvedNewDirPath = newDirURL.resolvingSymlinksInPath().path
+        let resolvedNewDirPrefix = resolvedNewDirPath.hasSuffix("/") ? resolvedNewDirPath : resolvedNewDirPath + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: newDirURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        for case let fileURL as URL in enumerator {
+            guard fileURL.pathExtension.lowercased() == "pkg" else { continue }
+            let filePath = fileURL.standardizedFileURL.path
+            let relativePath: String
+            if filePath.hasPrefix(newDirPrefix) {
+                relativePath = String(filePath.dropFirst(newDirPrefix.count))
+            } else if filePath.hasPrefix(resolvedNewDirPrefix) {
+                relativePath = String(filePath.dropFirst(resolvedNewDirPrefix.count))
+            } else {
+                continue
+            }
+            let oldNestedPath = URL(fileURLWithPath: oldCanonical)
+                .appendingPathComponent(relativePath)
+                .standardizedFileURL.path
+            let newNestedPath = URL(fileURLWithPath: newCanonical)
+                .appendingPathComponent(relativePath)
+                .standardizedFileURL.path
+            migrateKey(from: oldNestedPath, to: newNestedPath)
+        }
+    }
+
     // MARK: - JSON 生成
 
     /// 生成用于 wallpaper-wgpu 的场景配置覆盖 JSON

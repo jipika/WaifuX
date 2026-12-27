@@ -4,7 +4,7 @@ struct Wallpaper: Identifiable, Codable, Hashable {
     let id: String
     /// 卡片标题（作品名）。Pixiv 等第三方数据源直接填充作品名；
     /// Wallhaven API 未提供该字段（解码为 nil），UI 回退到 uploader / category。
-    let title: String?
+    var title: String?
     var url: String
     let shortUrl: String?
     let views: Int
@@ -30,6 +30,26 @@ struct Wallpaper: Identifiable, Codable, Hashable {
     var pixivAuthorID: String? = nil
     /// Pixiv 作品类型：0=插画 / 1=漫画 / 2=动图（Ugoira）。旧记录无此字段时解码为 nil。
     var pixivIllustType: Int? = nil
+    /// 用户自定义重命名标题（持久化优先于原始 title，旧记录无此字段时解码为 nil）
+    var customTitle: String? = nil
+
+    var displayTitle: String? {
+        if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let raw = title?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    func applyingCustomTitle(_ newTitle: String) -> Wallpaper {
+        var copy = self
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.customTitle = trimmed.isEmpty ? nil : trimmed
+        copy.title = trimmed.isEmpty ? copy.title : trimmed
+        return copy
+    }
 
     var fullURL: URL? { URL(string: url) }
     var thumbURL: URL? { Self.normalizedImageURL(from: thumbs.large) }
@@ -310,7 +330,8 @@ struct Wallpaper: Identifiable, Codable, Hashable {
             tags: tags,
             uploader: resolvedUploader,
             pixivAuthorID: resolvedPixivAuthorID,
-            pixivIllustType: pixivIllustType
+            pixivIllustType: pixivIllustType,
+            customTitle: customTitle
         )
     }
 
@@ -338,6 +359,7 @@ struct Wallpaper: Identifiable, Codable, Hashable {
         case colors, path, thumbs, tags, uploader
         case pixivAuthorID = "pixiv_author_id"
         case pixivIllustType = "pixiv_illust_type"
+        case customTitle = "custom_title"
     }
 
     struct Thumbs: Codable, Hashable {

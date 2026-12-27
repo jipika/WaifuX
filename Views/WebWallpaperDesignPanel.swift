@@ -6,9 +6,17 @@ final class WebWallpaperDesignPanelController {
     static let shared = WebWallpaperDesignPanelController()
 
     private var windowController: NSWindowController?
+    private var viewModel: WebWallpaperDesignViewModel?
     private var currentPath: String?
+    private nonisolated(unsafe) var pathChangeObserver: NSObjectProtocol?
 
     private init() {}
+
+    deinit {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func present(for wallpaperPath: String) {
         if currentPath == wallpaperPath, let window = windowController?.window {
@@ -55,7 +63,9 @@ final class WebWallpaperDesignPanelController {
 
         let controller = NSWindowController(window: window)
         windowController = controller
+        self.viewModel = viewModel
         currentPath = wallpaperPath
+        startObservingPathChangesIfNeeded()
         controller.showWindow(nil)
         WindowSpaceCoordinator.show(window)
 
@@ -64,9 +74,44 @@ final class WebWallpaperDesignPanelController {
     }
 
     func closePanel() {
+        stopObservingPathChanges()
         windowController?.close()
         windowController = nil
+        viewModel = nil
         currentPath = nil
+    }
+
+    private func startObservingPathChangesIfNeeded() {
+        guard pathChangeObserver == nil else { return }
+        pathChangeObserver = NotificationCenter.default.addObserver(
+            forName: .libraryItemPathDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let oldPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.oldPath] as? String,
+                  let newPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.newPath] as? String else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleLibraryItemPathDidChange(oldPath: oldPath, newPath: newPath)
+            }
+        }
+    }
+
+    private func stopObservingPathChanges() {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            pathChangeObserver = nil
+        }
+    }
+
+    private func handleLibraryItemPathDidChange(oldPath: String, newPath: String) {
+        guard let activePath = currentPath,
+              let updatedPath = WorkshopPathIdentity.replacingPathPrefix(activePath, from: oldPath, to: newPath) else {
+            return
+        }
+        currentPath = updatedPath
+        viewModel?.rebind(to: updatedPath)
     }
 
     private func anchorWindow(_ window: NSWindow) {
@@ -92,7 +137,7 @@ final class WebWallpaperDesignViewModel: ObservableObject {
     @Published private(set) var saveMessage: String?
     @Published private(set) var isLoading: Bool = true
 
-    let wallpaperPath: String
+    private(set) var wallpaperPath: String
     private let onClose: () -> Void
 
     private let service = WebWallpaperDesignService.shared
@@ -103,6 +148,15 @@ final class WebWallpaperDesignViewModel: ObservableObject {
         self.onClose = onClose
         self.title = URL(fileURLWithPath: wallpaperPath).lastPathComponent
         self.wallpaperName = URL(fileURLWithPath: wallpaperPath).lastPathComponent
+    }
+
+    func rebind(to newWallpaperPath: String) {
+        applyTask?.cancel()
+        applyTask = nil
+        wallpaperPath = newWallpaperPath
+        title = URL(fileURLWithPath: newWallpaperPath).lastPathComponent
+        wallpaperName = URL(fileURLWithPath: newWallpaperPath).lastPathComponent
+        Task { await loadAsync() }
     }
 
     var visibleProperties: [WebWallpaperProperty] {
@@ -205,6 +259,7 @@ final class WebWallpaperDesignViewModel: ObservableObject {
             let document = try await Task.detached(priority: .userInitiated) {
                 try WebWallpaperDesignService.loadDocumentFromDisk(for: path)
             }.value
+            guard self.wallpaperPath == path else { return }
             await MainActor.run {
                 properties = document.properties
                 currentValues = document.currentValues
@@ -214,6 +269,7 @@ final class WebWallpaperDesignViewModel: ObservableObject {
                 isLoading = false
             }
         } catch {
+            guard self.wallpaperPath == path else { return }
             await MainActor.run {
                 errorMessage = error.localizedDescription
                 isLoading = false

@@ -7320,6 +7320,316 @@ final class VideoWallpaperManager: ObservableObject {
         }
     }
 
+    private static func rewrittenFileURL(_ url: URL, from oldPath: String, to newPath: String) -> URL? {
+        guard url.isFileURL,
+              let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath)
+    }
+
+    private static func rewrittenURLString(_ raw: String, from oldPath: String, to newPath: String) -> String? {
+        if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath).absoluteString
+        }
+        return WorkshopPathIdentity.replacingPathPrefix(raw, from: oldPath, to: newPath)
+    }
+
+    /// 单个库条目或其目录重命名后，同步更新持久化与内存中的视频/海报路径。
+    /// 保持正在播放的 AVPlayer 不断流；若动态锁屏开启且活跃视频路径命中，则刷新扩展源 ID。
+    @MainActor
+    func updateItemPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+
+        var activeVideoPathMatched = false
+        var memoryStateChanged = false
+
+        // 1. 更新内存中的视频 / 海报 URL 映射
+        if let current = currentVideoURL,
+           let updated = Self.rewrittenFileURL(current, from: oldPath, to: newPath) {
+            currentVideoURL = updated
+            activeVideoPathMatched = true
+            memoryStateChanged = true
+        }
+        if let poster = currentPosterURL,
+           let updated = Self.rewrittenFileURL(poster, from: oldPath, to: newPath) {
+            currentPosterURL = updated
+            memoryStateChanged = true
+        }
+
+        for (screenID, url) in videoURLByScreen {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                videoURLByScreen[screenID] = updated
+                activeVideoPathMatched = true
+                memoryStateChanged = true
+            }
+        }
+        for (fingerprint, url) in videoURLByScreenFingerprint {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                videoURLByScreenFingerprint[fingerprint] = updated
+                activeVideoPathMatched = true
+                memoryStateChanged = true
+            }
+        }
+        for (screenID, url) in posterURLByScreen {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                posterURLByScreen[screenID] = updated
+                memoryStateChanged = true
+            }
+        }
+        for (fingerprint, url) in posterURLByScreenFingerprint {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                posterURLByScreenFingerprint[fingerprint] = updated
+                memoryStateChanged = true
+            }
+        }
+        for (playerID, anchoredPath) in anchoredVideoPathByPlayerID {
+            if let updated = WorkshopPathIdentity.replacingPathPrefix(anchoredPath, from: oldPath, to: newPath) {
+                anchoredVideoPathByPlayerID[playerID] = updated
+                activeVideoPathMatched = true
+            }
+        }
+        for (screenID, url) in frameInterpolatedPlaybackURLByScreen {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                frameInterpolatedPlaybackURLByScreen[screenID] = updated
+            }
+        }
+
+        // 迁移内存海报图片缓存键
+        let matchingPosterCacheKeys = posterImageCache.keys.compactMap { key -> (String, String)? in
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(key, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return (key, updated)
+        }
+        for (oldKey, newKey) in matchingPosterCacheKeys {
+            if let image = posterImageCache.removeValue(forKey: oldKey) {
+                posterImageCache[newKey] = image
+            }
+        }
+
+        // 迁移待处理切屏与转场回滚快照中的路径
+        for (screenID, pending) in pendingDisplaySwitches {
+            let nextVideo = Self.rewrittenFileURL(pending.videoURL, from: oldPath, to: newPath)
+            let nextPoster = pending.posterURL.flatMap { Self.rewrittenFileURL($0, from: oldPath, to: newPath) }
+            if nextVideo != nil || nextPoster != nil {
+                pendingDisplaySwitches[screenID] = PendingDisplayVideoSwitch(
+                    videoURL: nextVideo ?? pending.videoURL,
+                    posterURL: nextPoster ?? pending.posterURL,
+                    muted: pending.muted,
+                    screenID: pending.screenID,
+                    fingerprint: pending.fingerprint,
+                    screenName: pending.screenName,
+                    requestedAt: pending.requestedAt
+                )
+            }
+        }
+        for (screenID, rollback) in screenTransitionSourceRollbacks {
+            let nextVideo = Self.rewrittenFileURL(rollback.videoURL, from: oldPath, to: newPath)
+            let nextPoster = rollback.posterURL.flatMap { Self.rewrittenFileURL($0, from: oldPath, to: newPath) }
+            if nextVideo != nil || nextPoster != nil {
+                screenTransitionSourceRollbacks[screenID] = ScreenTransitionSourceRollback(
+                    videoURL: nextVideo ?? rollback.videoURL,
+                    posterURL: nextPoster ?? rollback.posterURL,
+                    fingerprint: rollback.fingerprint
+                )
+            }
+        }
+        if let rollback = globalTransitionSourceRollback {
+            let nextCurrent = rollback.currentVideoURL.flatMap { Self.rewrittenFileURL($0, from: oldPath, to: newPath) }
+            let nextPoster = rollback.currentPosterURL.flatMap { Self.rewrittenFileURL($0, from: oldPath, to: newPath) }
+            var changed = nextCurrent != nil || nextPoster != nil
+            var nextByScreen = rollback.videoURLByScreen
+            for (k, v) in nextByScreen {
+                if let u = Self.rewrittenFileURL(v, from: oldPath, to: newPath) {
+                    nextByScreen[k] = u
+                    changed = true
+                }
+            }
+            var nextByFP = rollback.videoURLByScreenFingerprint
+            for (k, v) in nextByFP {
+                if let u = Self.rewrittenFileURL(v, from: oldPath, to: newPath) {
+                    nextByFP[k] = u
+                    changed = true
+                }
+            }
+            var nextPosterByScreen = rollback.posterURLByScreen
+            for (k, v) in nextPosterByScreen {
+                if let u = Self.rewrittenFileURL(v, from: oldPath, to: newPath) {
+                    nextPosterByScreen[k] = u
+                    changed = true
+                }
+            }
+            var nextPosterByFP = rollback.posterURLByScreenFingerprint
+            for (k, v) in nextPosterByFP {
+                if let u = Self.rewrittenFileURL(v, from: oldPath, to: newPath) {
+                    nextPosterByFP[k] = u
+                    changed = true
+                }
+            }
+            if changed {
+                globalTransitionSourceRollback = GlobalTransitionSourceRollback(
+                    currentVideoURL: nextCurrent ?? rollback.currentVideoURL,
+                    currentPosterURL: nextPoster ?? rollback.currentPosterURL,
+                    videoURLByScreen: nextByScreen,
+                    videoURLByScreenFingerprint: nextByFP,
+                    posterURLByScreen: nextPosterByScreen,
+                    posterURLByScreenFingerprint: nextPosterByFP
+                )
+            }
+        }
+
+        // 2. 更新倍速记录与断点续播记录（内存 + 持久化）
+        if !playbackRateByPath.isEmpty {
+            var rateChanged = false
+            var nextRates = playbackRateByPath
+            for (path, rate) in playbackRateByPath {
+                if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                    nextRates.removeValue(forKey: path)
+                    nextRates[updated] = rate
+                    rateChanged = true
+                }
+            }
+            if rateChanged {
+                playbackRateByPath = nextRates
+                persistPlaybackRates()
+            }
+        } else if let data = defaults.data(forKey: playbackRateByPathKey),
+                  var decoded = try? JSONDecoder().decode([String: Double].self, from: data) {
+            var rateChanged = false
+            for (path, rate) in Array(decoded) {
+                if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                    decoded.removeValue(forKey: path)
+                    decoded[updated] = rate
+                    rateChanged = true
+                }
+            }
+            if rateChanged, let encoded = try? JSONEncoder().encode(decoded) {
+                defaults.set(encoded, forKey: playbackRateByPathKey)
+            }
+        }
+
+        if resumePositionsLoaded {
+            var resumeChanged = false
+            var nextResume = resumePositions
+            for (path, pos) in resumePositions {
+                if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                    nextResume.removeValue(forKey: path)
+                    nextResume[updated] = pos
+                    resumeChanged = true
+                }
+            }
+            if resumeChanged {
+                resumePositions = nextResume
+                defaults.set(resumePositions, forKey: resumePositionsKey)
+            }
+        } else if var persistedResume = defaults.dictionary(forKey: resumePositionsKey) as? [String: Double] {
+            var resumeChanged = false
+            for (path, pos) in Array(persistedResume) {
+                if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                    persistedResume.removeValue(forKey: path)
+                    persistedResume[updated] = pos
+                    resumeChanged = true
+                }
+            }
+            if resumeChanged {
+                defaults.set(persistedResume, forKey: resumePositionsKey)
+            }
+        }
+
+        // 3. 更新持久化的 SavedVideoWallpaperState（覆盖所有字段，包括断屏/离线记录）
+        if let data = defaults.data(forKey: stateKey),
+           let savedState = try? JSONDecoder().decode(SavedVideoWallpaperState.self, from: data) {
+            var persistedChanged = false
+
+            let nextFileURL: String
+            if let updated = Self.rewrittenURLString(savedState.fileURL, from: oldPath, to: newPath) {
+                nextFileURL = updated
+                persistedChanged = true
+            } else {
+                nextFileURL = savedState.fileURL
+            }
+
+            let nextPosterURL: String? = savedState.posterURL.map { raw in
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedChanged = true
+                    return updated
+                }
+                return raw
+            }
+
+            let nextVideoURLs: [String: String]? = savedState.videoURLs?.mapValues { raw in
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedChanged = true
+                    return updated
+                }
+                return raw
+            }
+
+            let nextVideoURLsByFP: [String: String]? = savedState.videoURLsByFingerprint?.mapValues { raw in
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedChanged = true
+                    return updated
+                }
+                return raw
+            }
+
+            let nextPosterURLs: [String: String]? = savedState.posterURLs?.mapValues { raw in
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedChanged = true
+                    return updated
+                }
+                return raw
+            }
+
+            let nextPosterURLsByFP: [String: String]? = savedState.posterURLsByFingerprint?.mapValues { raw in
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedChanged = true
+                    return updated
+                }
+                return raw
+            }
+
+            if persistedChanged {
+                let updatedState = SavedVideoWallpaperState(
+                    fileURL: nextFileURL,
+                    posterURL: nextPosterURL,
+                    isMuted: savedState.isMuted,
+                    isPaused: savedState.isPaused,
+                    volume: savedState.volume,
+                    volumeByScreen: savedState.volumeByScreen,
+                    volumeByScreenFingerprint: savedState.volumeByScreenFingerprint,
+                    usesSharedVideoDecoder: savedState.usesSharedVideoDecoder,
+                    videoScreenIDs: savedState.videoScreenIDs,
+                    videoScreenFingerprints: savedState.videoScreenFingerprints,
+                    videoURLs: nextVideoURLs,
+                    videoURLsByFingerprint: nextVideoURLsByFP,
+                    posterURLs: nextPosterURLs,
+                    posterURLsByFingerprint: nextPosterURLsByFP
+                )
+                if let encoded = try? JSONEncoder().encode(updatedState) {
+                    defaults.set(encoded, forKey: stateKey)
+                }
+            }
+        }
+
+        if memoryStateChanged && hasActiveVideoWallpaper && !BackgroundRuntimeRole.isRemoteUI {
+            persistState()
+        }
+
+        // 4. 活跃视频路径命中且动态锁屏开启时，同步新路径到锁屏扩展以保持 SHA-256 sourceID 对齐
+        //    （绝不重启 WallpaperAgent，也不中断当前健康的 AVPlayer 播放）
+        if activeVideoPathMatched,
+           !BackgroundRuntimeRole.isRemoteUI,
+           #available(macOS 26.0, *),
+           shouldPreserveLockScreenWallpaperSelection {
+            syncAllDisplayVideosToExtension()
+        }
+    }
+
     @objc private func handleScreenParametersChanged() {
         // ⚠️ NSNotification 回调可能不在主线程，dispatch 到主线程
         DispatchQueue.main.async { [weak self] in

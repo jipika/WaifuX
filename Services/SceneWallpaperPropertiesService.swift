@@ -268,10 +268,10 @@ public struct SceneWallpaperPropertiesDocument: Codable, Equatable, Sendable {
     public var overrides: [String: AnyCodableValue]
     public let backupDate: Date
 
-    public init(wallpaperPath: String, overrides: [String: AnyCodableValue] = [:]) {
+    public init(wallpaperPath: String, overrides: [String: AnyCodableValue] = [:], backupDate: Date = Date()) {
         self.wallpaperPath = wallpaperPath
         self.overrides = overrides
-        self.backupDate = Date()
+        self.backupDate = backupDate
     }
 }
 
@@ -361,6 +361,78 @@ enum SceneWallpaperPropertiesService {
         return !doc.overrides.isEmpty
     }
 
+    /// 迁移壁纸路径对应的 Scene 属性覆盖文件（`SceneProperties/<safePath>.json`）。
+    /// 同时兼容目录重命名场景下以子路径（如 `<dir>/scene.pkg`）落盘的覆盖文档。
+    static func migratePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let fm = FileManager.default
+
+        func migrateFile(from sourceURL: URL, to destinationURL: URL, updatedWallpaperPath: String) {
+            guard sourceURL != destinationURL, fm.fileExists(atPath: sourceURL.path) else { return }
+            if let data = try? Data(contentsOf: sourceURL),
+               let decoded = try? JSONDecoder().decode(SceneWallpaperPropertiesDocument.self, from: data) {
+                let updated = SceneWallpaperPropertiesDocument(
+                    wallpaperPath: updatedWallpaperPath,
+                    overrides: decoded.overrides,
+                    backupDate: decoded.backupDate
+                )
+                if (try? saveDocument(updated, for: updatedWallpaperPath)) != nil {
+                    try? fm.removeItem(at: sourceURL)
+                    return
+                }
+            }
+            try? fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: destinationURL.path) {
+                try? fm.removeItem(at: destinationURL)
+            }
+            do {
+                try fm.moveItem(at: sourceURL, to: destinationURL)
+            } catch {
+                if (try? fm.copyItem(at: sourceURL, to: destinationURL)) != nil {
+                    try? fm.removeItem(at: sourceURL)
+                }
+            }
+        }
+
+        let targetURL = documentFileURL(for: newCanonical)
+        let directSources = Array(Set([documentFileURL(for: oldPath), documentFileURL(for: oldCanonical)]))
+        for sourceURL in directSources where sourceURL != targetURL {
+            migrateFile(from: sourceURL, to: targetURL, updatedWallpaperPath: newCanonical)
+        }
+
+        // 目录重命名时，一并迁移落盘键在旧目录前缀之下的子路径（如 `<oldDir>/scene.pkg`）。
+        // 通过解码文档内真实 `wallpaperPath` 校验前缀，避免 `foo` 误命中 `foo_bar`。
+        let baseDir = documentsDirectoryURL()
+        let safeOldPrefix = safeFileName(for: oldCanonical) + "_"
+        let oldPathPrefix = oldCanonical.hasSuffix("/") ? oldCanonical : oldCanonical + "/"
+        guard let entries = try? fm.contentsOfDirectory(
+            at: baseDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for fileURL in entries where fileURL.pathExtension.lowercased() == "json" {
+            guard fileURL.lastPathComponent.hasPrefix(safeOldPrefix),
+                  fileURL != targetURL,
+                  let data = try? Data(contentsOf: fileURL),
+                  let decoded = try? JSONDecoder().decode(SceneWallpaperPropertiesDocument.self, from: data) else {
+                continue
+            }
+            let storedCanonical = URL(fileURLWithPath: decoded.wallpaperPath).standardizedFileURL.path
+            guard storedCanonical.hasPrefix(oldPathPrefix) else { continue }
+            let relativeSuffix = String(storedCanonical.dropFirst(oldPathPrefix.count))
+            let updatedNestedPath = URL(fileURLWithPath: newCanonical)
+                .appendingPathComponent(relativeSuffix)
+                .standardizedFileURL.path
+            let nestedDestURL = documentFileURL(for: updatedNestedPath)
+            migrateFile(from: fileURL, to: nestedDestURL, updatedWallpaperPath: updatedNestedPath)
+        }
+    }
+
     // MARK: - 属性 JSON 生成
 
     /// 异步加载可见属性（后台队列执行文件 I/O）
@@ -425,14 +497,20 @@ enum SceneWallpaperPropertiesService {
         try data.write(to: fileURL, options: .atomic)
     }
 
-    private static func documentFileURL(for wallpaperPath: String) -> URL {
-        let safeName = wallpaperPath
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    private static func documentsDirectoryURL() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("com.waifux.WaifuX", isDirectory: true)
             .appendingPathComponent(folderName, isDirectory: true)
-        return baseDir.appendingPathComponent("\(safeName).json")
+    }
+
+    private static func safeFileName(for wallpaperPath: String) -> String {
+        wallpaperPath
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+    }
+
+    private static func documentFileURL(for wallpaperPath: String) -> URL {
+        documentsDirectoryURL().appendingPathComponent("\(safeFileName(for: wallpaperPath)).json")
     }
 
     // MARK: - 解析

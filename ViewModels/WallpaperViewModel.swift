@@ -557,10 +557,22 @@ class WallpaperViewModel: ObservableObject {
         return wallpaperLibrary.isDownloaded(wallpaper)
     }
 
-    /// 获取已下载壁纸的本地文件 URL（如果存在）
+    /// 获取已下载壁纸的本地文件 URL（如果存在；优先查下载记录并核验物理文件，兼容重命名后的文件）
     func localFileURLIfAvailable(for wallpaper: Wallpaper) -> URL? {
         if wallpaper.isPixivUgoira {
+            if let record = MediaLibraryService.shared.downloadRecord(for: wallpaper.id),
+               record.isActive,
+               !record.localFilePath.isEmpty,
+               FileManager.default.fileExists(atPath: record.localFilePath) {
+                return URL(fileURLWithPath: record.localFilePath)
+            }
             return MediaLibraryService.shared.localFileURLIfAvailable(forID: wallpaper.id)
+        }
+        if let record = WallpaperLibraryService.shared.downloadRecord(for: wallpaper.id),
+           record.isActive,
+           !record.localFilePath.isEmpty,
+           FileManager.default.fileExists(atPath: record.localFilePath) {
+            return URL(fileURLWithPath: record.localFilePath)
         }
         return wallpaperLibrary.localFileURLIfAvailable(for: wallpaper)
     }
@@ -595,8 +607,20 @@ class WallpaperViewModel: ObservableObject {
         // Pixiv Ugoira 合成 MP4 存放在动态媒体库（MediaLibraryService），走对应删除链路
         if wallpaper.isPixivUgoira {
             let mediaLibrary = MediaLibraryService.shared
-            let hasRecord = mediaLibrary.downloadRecord(for: wallpaper.id)?.isActive == true
-            let localPath = mediaLibrary.localFileURLIfAvailable(forID: wallpaper.id)?.path
+            let record = mediaLibrary.downloadRecord(for: wallpaper.id)
+            let hasRecord = record?.isActive == true
+            let localPath: String? = {
+                if let recordedPath = record?.localFilePath,
+                   !recordedPath.isEmpty,
+                   FileManager.default.fileExists(atPath: recordedPath) {
+                    return recordedPath
+                }
+                if let available = mediaLibrary.localFileURLIfAvailable(forID: wallpaper.id)?.path {
+                    return available
+                }
+                let fallbackURL = downloadPathManager.pixivUgoiraFileURL(id: wallpaper.id)
+                return FileManager.default.fileExists(atPath: fallbackURL.path) ? fallbackURL.path : nil
+            }()
             if hasRecord {
                 mediaLibrary.removeDownloadRecords(withIDs: [wallpaper.id])
             }
@@ -1869,6 +1893,23 @@ class WallpaperViewModel: ObservableObject {
 
         // Pixiv Ugoira（动图）：拉取原画帧包并用内置 ffmpeg 合成 MP4，直接入「我的库 → 动态壁纸」。
         if wallpaper.isPixivUgoira {
+            // 本地优先去重：先查 MediaLibraryService 下载记录（兼容重命名后的 MP4 文件）
+            if let existingRecord = MediaLibraryService.shared.downloadRecord(for: wallpaper.id),
+               existingRecord.isActive,
+               !existingRecord.localFilePath.isEmpty,
+               FileManager.default.fileExists(atPath: existingRecord.localFilePath) {
+                let existingURL = URL(fileURLWithPath: existingRecord.localFilePath)
+                if PixivUgoiraPacker.isValidMP4File(at: existingURL) {
+                    MediaLibraryService.shared.recordDownload(
+                        item: existingRecord.item,
+                        localFileURL: existingURL,
+                        folderID: folderID
+                    )
+                    updateDownloadProgress(taskID: taskID, progress: 1.0)
+                    return
+                }
+            }
+
             let rawID = wallpaper.id.hasPrefix("pixiv_")
                 ? String(wallpaper.id.dropFirst("pixiv_".count))
                 : wallpaper.id
@@ -1895,6 +1936,17 @@ class WallpaperViewModel: ObservableObject {
 
             let mediaItem = Self.makeMediaItem(forPixivUgoira: wallpaper, result: result)
             MediaLibraryService.shared.recordDownload(item: mediaItem, localFileURL: fileURL, folderID: folderID)
+            updateDownloadProgress(taskID: taskID, progress: 1.0)
+            return
+        }
+
+        // 本地优先去重：先查 WallpaperLibraryService 下载记录并核验文件存在（兼容重命名文件），避免重复下载成 wallhaven-<id>.ext
+        if let existingRecord = WallpaperLibraryService.shared.downloadRecord(for: wallpaper.id),
+           existingRecord.isActive,
+           !existingRecord.localFilePath.isEmpty,
+           FileManager.default.fileExists(atPath: existingRecord.localFilePath) {
+            let existingURL = URL(fileURLWithPath: existingRecord.localFilePath)
+            wallpaperLibrary.recordDownload(wallpaper, fileURL: existingURL, folderID: folderID)
             updateDownloadProgress(taskID: taskID, progress: 1.0)
             return
         }
@@ -2026,8 +2078,17 @@ class WallpaperViewModel: ObservableObject {
         if let localURL = localFileURLIfAvailable(for: wallpaper) {
             return localURL
         }
-        // RemoteUI 下 Helper 刚落盘 MP4，XPC 库快照可能晚几毫秒送达，直接核验预期落盘路径兜底。
+        // RemoteUI 下 Helper 刚落盘 MP4，XPC 库快照可能晚几毫秒送达：先查下载记录，再核验预期落盘路径兜底。
         if wallpaper.isPixivUgoira {
+            if let record = MediaLibraryService.shared.downloadRecord(for: wallpaper.id),
+               record.isActive,
+               !record.localFilePath.isEmpty,
+               FileManager.default.fileExists(atPath: record.localFilePath) {
+                let recordedURL = URL(fileURLWithPath: record.localFilePath)
+                if PixivUgoiraPacker.isValidMP4File(at: recordedURL) {
+                    return recordedURL
+                }
+            }
             let expectedURL = downloadPathManager.pixivUgoiraFileURL(id: wallpaper.id)
             if FileManager.default.fileExists(atPath: expectedURL.path),
                PixivUgoiraPacker.isValidMP4File(at: expectedURL) {

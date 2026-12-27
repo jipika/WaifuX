@@ -579,6 +579,131 @@ final class DesktopWallpaperSyncManager {
         persistFingerprintState()
     }
 
+    private static func rewrittenFileURL(_ url: URL, from oldPath: String, to newPath: String) -> URL? {
+        guard url.isFileURL,
+              let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath)
+    }
+
+    private static func rewrittenURLString(_ raw: String, from oldPath: String, to newPath: String) -> String? {
+        if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath).absoluteString
+        }
+        return WorkshopPathIdentity.replacingPathPrefix(raw, from: oldPath, to: newPath)
+    }
+
+    /// 单个库条目或目录重命名后，同步更新内存与持久化的桌面静态壁纸路径映射。
+    @MainActor
+    func updateItemPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+
+        var fingerprintStateChanged = false
+        var originalStateChanged = false
+
+        for (screenID, url) in Array(lastSetImageURLByScreen) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                lastSetImageURLByScreen[screenID] = updated
+            }
+        }
+        for (fingerprint, url) in Array(lastSetImageURLByFingerprint) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                lastSetImageURLByFingerprint[fingerprint] = updated
+                fingerprintStateChanged = true
+            }
+        }
+        for (fingerprint, url) in Array(staticSourceByFingerprint) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                staticSourceByFingerprint[fingerprint] = updated
+                fingerprintStateChanged = true
+            }
+        }
+        for (fingerprint, url) in Array(originalImageURLByFingerprint) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                originalImageURLByFingerprint[fingerprint] = updated
+                originalStateChanged = true
+            }
+        }
+        for (screenID, registration) in Array(registrations) {
+            let nextURL = Self.rewrittenFileURL(registration.url, from: oldPath, to: newPath)
+            let nextPoster = registration.videoPoster.flatMap { Self.rewrittenFileURL($0, from: oldPath, to: newPath) }
+            if nextURL != nil || nextPoster != nil {
+                registrations[screenID] = DesktopPosterRegistration(
+                    generation: registration.generation,
+                    fingerprint: registration.fingerprint,
+                    url: nextURL ?? registration.url,
+                    videoPoster: nextPoster ?? registration.videoPoster
+                )
+            }
+        }
+
+        guard !BackgroundRuntimeRole.isRemoteUI else { return }
+
+        // 兜底更新持久化存储（兼容内存未加载的键）
+        if let data = WaifuXPreferences.shared.data(forKey: Self.sourceStateKey),
+           var persistedSources = try? JSONDecoder().decode([String: URL].self, from: data) {
+            var changed = false
+            for (fp, url) in Array(persistedSources) {
+                if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                    persistedSources[fp] = updated
+                    if staticSourceByFingerprint[fp] == nil {
+                        staticSourceByFingerprint[fp] = updated
+                    }
+                    changed = true
+                }
+            }
+            if changed {
+                fingerprintStateChanged = true
+            }
+        }
+
+        if let str = WaifuXPreferences.shared.string(forKey: Self.fingerprintStateKey),
+           let data = str.data(using: .utf8),
+           var persistedFP = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+            var changed = false
+            for (fp, raw) in Array(persistedFP) {
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedFP[fp] = updated
+                    if lastSetImageURLByFingerprint[fp] == nil, let url = URL(string: updated) {
+                        lastSetImageURLByFingerprint[fp] = url
+                    }
+                    changed = true
+                }
+            }
+            if changed {
+                fingerprintStateChanged = true
+            }
+        }
+
+        if let data = WaifuXPreferences.shared.data(forKey: Self.originalFingerprintStateKey),
+           var persistedOrig = try? JSONDecoder().decode([String: String].self, from: data) {
+            var changed = false
+            for (fp, raw) in Array(persistedOrig) {
+                if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                    persistedOrig[fp] = updated
+                    if originalImageURLByFingerprint[fp] == nil, let url = URL(string: updated), url.isFileURL {
+                        originalImageURLByFingerprint[fp] = url
+                    }
+                    changed = true
+                }
+            }
+            if changed {
+                originalStateChanged = true
+            }
+        }
+
+        if fingerprintStateChanged {
+            persistFingerprintState()
+        }
+        if originalStateChanged {
+            persistOriginalFingerprintState()
+        }
+    }
+
     /// 竖图模糊填充开关变化后，按当前显示设置重渲染已注册的静态源；
     /// 否则开关只影响下一次设置壁纸，桌面停留在旧的派生图上。
     /// UI 进程只转发给 Helper：桌面写入与源登记都归 Helper 所有。

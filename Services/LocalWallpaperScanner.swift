@@ -162,7 +162,13 @@ final class LocalWallpaperScanner {
 
         for item in scannedWallpapers {
             let path = Self.standardizedPath(item.fileURL)
+            // 先按标准化路径匹配已有记录，重命名文件（如 `雷电将军 [9mjoy1].jpg`）已有指向时不重复建档
             guard knownWallpaperPaths.insert(path).inserted else { continue }
+            if let existing = WallpaperLibraryService.shared.downloadRecord(for: item.id),
+               existing.isActive,
+               fileManager.fileExists(atPath: existing.localFilePath) {
+                continue
+            }
             WallpaperLibraryService.shared.recordDownload(
                 item.toWallpaper(),
                 fileURL: item.fileURL
@@ -173,6 +179,11 @@ final class LocalWallpaperScanner {
         for item in scannedMediaItems {
             let path = Self.standardizedPath(item.fileURL)
             guard knownMediaPaths.insert(path).inserted else { continue }
+            if let existing = MediaLibraryService.shared.downloadRecord(for: item.id),
+               existing.isActive,
+               fileManager.fileExists(atPath: existing.localFilePath) {
+                continue
+            }
             MediaLibraryService.shared.recordDownload(
                 item: item.toMediaItem(),
                 localFileURL: item.fileURL
@@ -180,11 +191,24 @@ final class LocalWallpaperScanner {
             indexedMedia += 1
         }
 
-        // 受管目录里的 Workshop 工程目录（`Media/workshop_<id>/`、含 project.json）：
+        // 受管目录里的 Workshop 工程目录（含 `Media/workshop_<id>/` 与重命名目录 `<标题> [<id>]`）：
         // 它们是「目录」而不是白名单里的媒体文件，只按文件扫描永远命中不了 ——
         // 记录丢失后这条通路是唯一能把它们补回来的地方（只重建记录，不动文件）。
         if !discoveredWorkshopDirectories.isEmpty {
-            indexedMedia += ImportService.shared.reindexWorkshopDirectories(discoveredWorkshopDirectories)
+            let unindexedWorkshopDirs = discoveredWorkshopDirectories.filter { dirURL in
+                let dirPath = Self.standardizedPath(dirURL)
+                if knownMediaPaths.contains(where: { $0 == dirPath || $0.hasPrefix(dirPath + "/") }) {
+                    return false
+                }
+                if let slug = Self.extractWorkshopSlug(forDirectory: dirURL),
+                   MediaLibraryService.shared.downloadRecord(for: "workshop_\(slug)") != nil {
+                    return false
+                }
+                return true
+            }
+            if !unindexedWorkshopDirs.isEmpty {
+                indexedMedia += ImportService.shared.reindexWorkshopDirectories(unindexedWorkshopDirs)
+            }
         }
 
         if indexedWallpapers > 0 || indexedMedia > 0 {
@@ -321,19 +345,14 @@ final class LocalWallpaperScanner {
                             mediaItems.append(item)
                         }
                     }
-                    // Workshop 工程目录（`Media/workshop_<id>/`）：是「目录」不是媒体文件，
-                    // 扩展名白名单判定永远命中不了，记录一旦丢失就再也补不回来。
-                    // 这里只按目录名收集、不判断工程是否可解析 —— Steam 下载的工程是
-                    // `workshop_<id>/steamapps/workshop/content/431960/<id>/project.json`
-                    // 这种壳目录，顶层并没有 project.json，解析交给 ImportService。
+                    // Workshop 工程目录（`Media/workshop_<id>/` 或重命名后的 `<标题> [<id>]` / 任意含 project.json 的目录）：
+                    // 是「目录」不是媒体文件，扩展名白名单判定永远命中不了，记录一旦丢失就再也补不回来。
+                    // Steam 下载的工程是 `<dir>/steamapps/workshop/content/431960/<id>/project.json`
+                    // 这种壳目录，顶层不一定有 project.json，同时兼容直接与嵌套布局。
                     for fileURL in contents {
-                        var isDir: ObjCBool = false
-                        guard fm.fileExists(atPath: fileURL.path, isDirectory: &isDir),
-                              isDir.boolValue,
-                              fileURL.lastPathComponent.hasPrefix("workshop_") else {
-                            continue
+                        if Self.isWorkshopDirectoryCandidate(fileURL, skipSystemNames: false) {
+                            workshopDirectories.append(fileURL)
                         }
-                        workshopDirectories.append(fileURL)
                     }
                 } catch {
                     print("[LocalWallpaperScanner] Failed to scan media folder: \(error)")
@@ -357,8 +376,8 @@ final class LocalWallpaperScanner {
                 for fileURL in rootContents {
                     var isDir: ObjCBool = false
                     if fm.fileExists(atPath: fileURL.path, isDirectory: &isDir), isDir.boolValue {
-                        // 库根下的工程目录（老版本可能直接放在 root）；同样只按前缀收集
-                        if fileURL.lastPathComponent.hasPrefix("workshop_") {
+                        // 库根下的工程目录（老版本可能直接放在 root）；跳过系统目录后按名称或 project.json 收集
+                        if Self.isWorkshopDirectoryCandidate(fileURL, skipSystemNames: true) {
                             workshopDirectories.append(fileURL)
                         }
                         continue
@@ -407,7 +426,17 @@ final class LocalWallpaperScanner {
     nonisolated private static func createWallpaperItemLightweight(from fileURL: URL) -> LocalWallpaperItem? {
         let fileName = fileURL.deletingPathExtension().lastPathComponent
         let fileExtension = fileURL.pathExtension.lowercased()
-        let id = "local_\(fileName)_\(fileExtension)"
+        let (cleanStem, trailingTag) = extractTrailingTag(fromStem: fileName)
+        let id = inferWallpaperID(fromStem: fileName, fileExtension: fileExtension, trailingTag: trailingTag)
+        let displayTitle: String
+        if trailingTag != nil {
+            displayTitle = cleanStem
+        } else {
+            displayTitle = cleanStem
+                .replacingOccurrences(of: "_", with: " ")
+                .replacingOccurrences(of: "-", with: " ")
+                .trimmingCharacters(in: .whitespaces)
+        }
         let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
         let created = values?.creationDate ?? values?.contentModificationDate
         let createdAt = created.map { ISO8601DateFormatter().string(from: $0) }
@@ -416,7 +445,7 @@ final class LocalWallpaperScanner {
             id: id,
             fileURL: fileURL,
             fileName: fileName,
-            title: fileName.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " "),
+            title: displayTitle.isEmpty ? fileName : displayTitle,
             // 分辨率延后到详情/需要筛选时再读；列表滚动不依赖精确像素
             resolution: "Unknown",
             dimensionX: 1920,
@@ -431,8 +460,9 @@ final class LocalWallpaperScanner {
     nonisolated private static func createMediaItemLightweight(from fileURL: URL) -> LocalMediaItem? {
         let fileName = fileURL.deletingPathExtension().lastPathComponent
         let fileExtension = fileURL.pathExtension.lowercased()
-        let (parsedTitle, parsedResolution) = parseMediaFileNameStatic(fileName)
-        let id = "local_\(fileName)_\(fileExtension)"
+        let (cleanStem, trailingTag) = extractTrailingTag(fromStem: fileName)
+        let (parsedTitle, parsedResolution) = parseMediaFileNameStatic(cleanStem)
+        let id = inferMediaID(fromStem: fileName, fileExtension: fileExtension, trailingTag: trailingTag)
         let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey])
         let created = values?.creationDate ?? values?.contentModificationDate
         let createdAt = created.map { ISO8601DateFormatter().string(from: $0) }
@@ -441,13 +471,196 @@ final class LocalWallpaperScanner {
             id: id,
             fileURL: fileURL,
             fileName: fileName,
-            title: parsedTitle,
+            title: trailingTag != nil ? cleanStem : parsedTitle,
             resolution: parsedResolution,
             duration: nil,
             fileSize: values?.fileSize,
             fileType: mimeTypeStatic(fileExtension),
             createdAt: createdAt
         )
+    }
+
+    /// 判断目录是否为受管库中的 Workshop 工程目录（兼容 `workshop_<slug>`、`<标题> [<id>]` 与任意含 project.json 的直接/嵌套 Steam 目录）。
+    nonisolated static func isWorkshopDirectoryCandidate(
+        _ dirURL: URL,
+        skipSystemNames: Bool
+    ) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let folderName = dirURL.lastPathComponent
+        if skipSystemNames {
+            let reserved: Set<String> = [
+                "wallpapers", "media", "cache", "cachepersistence",
+                "scenebakes", "derivedwallpapers", "screensavermedia",
+                "thumbnails", "rules", "logs", "library"
+            ]
+            if reserved.contains(folderName.lowercased()) {
+                return false
+            }
+        }
+        if folderName.hasPrefix("workshop_")
+            || WorkshopPathIdentity.looksLikeWorkshopFolderName(folderName)
+            || WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: folderName) != nil {
+            return true
+        }
+        if fm.fileExists(atPath: dirURL.appendingPathComponent("project.json").path) {
+            return true
+        }
+        let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: dirURL, maxDescend: 6)
+        return fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path)
+    }
+
+    /// 从 Workshop 目录还原原始 `<slug>`（最终记录 ID 为 `workshop_<slug>`）。
+    /// 优先级：(a) 目录名 `WorkshopPathIdentity.extractWorkshopSlug(fromFolderName:)`；
+    /// (b) `project.json` 内的 `workshopid` / `publishedfileid` / `id` / `workshopurl`；
+    /// (c) 嵌套 `steamapps/workshop/content/431960/<id>` 目录名。
+    nonisolated static func extractWorkshopSlug(forDirectory dirURL: URL) -> String? {
+        if let fromName = WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: dirURL.lastPathComponent),
+           !fromName.isEmpty {
+            return fromName
+        }
+
+        let fm = FileManager.default
+        let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: dirURL, maxDescend: 6)
+        let projectJSONURL = resolved.appendingPathComponent("project.json")
+        if fm.fileExists(atPath: projectJSONURL.path),
+           let data = try? Data(contentsOf: projectJSONURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let directKeys = ["workshopid", "publishedfileid", "id"]
+            for key in directKeys {
+                if let raw = json[key] as? String {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return trimmed
+                    }
+                } else if let num = json[key] as? Int64 {
+                    return String(num)
+                } else if let num = json[key] as? Int {
+                    return String(num)
+                }
+            }
+            if let rawURL = json["workshopurl"] as? String,
+               let extracted = extractSteamIDFromWorkshopURL(rawURL),
+               !extracted.isEmpty {
+                return extracted
+            }
+        }
+
+        // (c) 嵌套 steamapps/workshop/content/431960/<id>
+        let components = (resolved.path as NSString).standardizingPath
+            .split(separator: "/")
+            .map(String.init)
+        for index in components.indices where components[index] == "431960" {
+            let nextIndex = index + 1
+            if nextIndex < components.count {
+                let candidate = components[nextIndex]
+                if !candidate.isEmpty && candidate.allSatisfy(\.isNumber) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func extractSteamIDFromWorkshopURL(_ urlString: String) -> String? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let regex = try? NSRegularExpression(pattern: #"(?:[?&]id=|CommunityFilePage/)(\d+)"#, options: .caseInsensitive) {
+            let range = NSRange(trimmed.startIndex..., in: trimmed)
+            if let match = regex.firstMatch(in: trimmed, options: [], range: range),
+               let idRange = Range(match.range(at: 1), in: trimmed) {
+                return String(trimmed[idRange])
+            }
+        }
+        return nil
+    }
+
+    /// 剥离单文件 stem 末尾的 ` [<tag>]` 后缀（例如 `雷电将军 [9mjoy1]`、`雷电将军 [pixiv_12345678]`、`雷电将军 [wf_1272]`）。
+    nonisolated static func extractTrailingTag(fromStem stem: String) -> (cleanTitle: String, tag: String?) {
+        let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("]"),
+              let openIdx = trimmed.lastIndex(of: "[") else {
+            return (stem, nil)
+        }
+        let tagStart = trimmed.index(after: openIdx)
+        let tagEnd = trimmed.index(before: trimmed.endIndex)
+        guard tagStart < tagEnd else {
+            return (stem, nil)
+        }
+        let tag = String(trimmed[tagStart..<tagEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tag.isEmpty,
+              tag.range(of: #"^[A-Za-z0-9_\-\.]+$"#, options: .regularExpression) != nil else {
+            return (stem, nil)
+        }
+        let lowerTag = tag.lowercased()
+        let nonIdentityTags: Set<String> = [
+            "4k", "8k", "2k", "hd", "fhd", "uhd", "sdr", "hdr",
+            "720p", "1080p", "1440p", "2160p", "4320p", "30fps", "60fps", "120fps"
+        ]
+        guard !nonIdentityTags.contains(lowerTag) else {
+            return (stem, nil)
+        }
+        let prefix = String(trimmed[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (prefix.isEmpty ? stem : prefix, tag)
+    }
+
+    nonisolated private static func inferWallpaperID(
+        fromStem stem: String,
+        fileExtension: String,
+        trailingTag: String?
+    ) -> String {
+        if let tag = trailingTag, !tag.isEmpty {
+            if tag.hasPrefix("pixiv_")
+                || tag.hasPrefix("4kw_")
+                || tag.hasPrefix("local_import_")
+                || tag.hasPrefix("local_") {
+                return tag
+            }
+            // Wallhaven ID（常见 5~7 位小写字母数字）
+            if tag.range(of: #"^[a-z0-9]{5,7}$"#, options: .regularExpression) != nil {
+                return tag
+            }
+        }
+        if stem.hasPrefix("wallhaven-") {
+            let candidate = String(stem.dropFirst("wallhaven-".count))
+            if !candidate.isEmpty && candidate.range(of: #" \d+$"#, options: .regularExpression) == nil {
+                return candidate
+            }
+        }
+        return "local_\(stem)_\(fileExtension)"
+    }
+
+    nonisolated private static func inferMediaID(
+        fromStem stem: String,
+        fileExtension: String,
+        trailingTag: String?
+    ) -> String {
+        if let tag = trailingTag, !tag.isEmpty {
+            if tag.hasPrefix("pixiv_")
+                || tag.hasPrefix("wf_")
+                || tag.hasPrefix("wf-")
+                || tag.hasPrefix("vsthemes_")
+                || tag.hasPrefix("lw4f_")
+                || tag.hasPrefix("dongtai_")
+                || tag.hasPrefix("workshop_")
+                || tag.hasPrefix("local_import_")
+                || tag.hasPrefix("local_") {
+                return tag
+            }
+            if tag.contains("-") || tag.contains("_") {
+                return tag
+            }
+        }
+        if stem.hasPrefix("pixiv-ugoira-") {
+            let raw = String(stem.dropFirst("pixiv-ugoira-".count))
+            if !raw.isEmpty {
+                return raw.hasPrefix("pixiv_") ? raw : "pixiv_\(raw)"
+            }
+        }
+        return "local_\(stem)_\(fileExtension)"
     }
 
     private func createWallpaperItem(from fileURL: URL) -> LocalWallpaperItem? {
@@ -549,7 +762,7 @@ struct LocalWallpaperItem: Identifiable, Hashable {
     func toWallpaper() -> Wallpaper {
         Wallpaper(
             id: id,
-            title: nil,
+            title: title.isEmpty ? nil : title,
             url: fileURL.absoluteString,
             shortUrl: nil,
             views: 0,

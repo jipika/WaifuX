@@ -10,9 +10,17 @@ final class SceneConfigOverridePanelController {
     static let shared = SceneConfigOverridePanelController()
 
     private var windowController: NSWindowController?
+    private var viewModel: SceneConfigOverrideViewModel?
     private var currentPath: String?
+    private nonisolated(unsafe) var pathChangeObserver: NSObjectProtocol?
 
     private init() {}
+
+    deinit {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func present(for wallpaperPath: String) {
         if currentPath == wallpaperPath, let window = windowController?.window {
@@ -57,15 +65,52 @@ final class SceneConfigOverridePanelController {
 
         let controller = NSWindowController(window: window)
         windowController = controller
+        self.viewModel = viewModel
         currentPath = wallpaperPath
+        startObservingPathChangesIfNeeded()
         controller.showWindow(nil)
         WindowSpaceCoordinator.show(window)
     }
 
     func closePanel() {
+        stopObservingPathChanges()
         windowController?.close()
         windowController = nil
+        viewModel = nil
         currentPath = nil
+    }
+
+    private func startObservingPathChangesIfNeeded() {
+        guard pathChangeObserver == nil else { return }
+        pathChangeObserver = NotificationCenter.default.addObserver(
+            forName: .libraryItemPathDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let oldPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.oldPath] as? String,
+                  let newPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.newPath] as? String else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleLibraryItemPathDidChange(oldPath: oldPath, newPath: newPath)
+            }
+        }
+    }
+
+    private func stopObservingPathChanges() {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            pathChangeObserver = nil
+        }
+    }
+
+    private func handleLibraryItemPathDidChange(oldPath: String, newPath: String) {
+        guard let activePath = currentPath,
+              let updatedPath = WorkshopPathIdentity.replacingPathPrefix(activePath, from: oldPath, to: newPath) else {
+            return
+        }
+        currentPath = updatedPath
+        viewModel?.rebind(to: updatedPath)
     }
 
     private func anchorWindow(_ window: NSWindow) {
@@ -96,7 +141,7 @@ final class SceneConfigOverrideViewModel: ObservableObject {
     @Published private(set) var wallpaperName: String
     @Published var rows: [ConfigRow] = []
 
-    let wallpaperPath: String
+    private(set) var wallpaperPath: String
     private let onClose: () -> Void
     private var applyTask: Task<Void, Never>?
     /// 从 scene.json 读取的真实默认值缓存（避免每次 reset 重新解析 scene.pkg）
@@ -106,6 +151,13 @@ final class SceneConfigOverrideViewModel: ObservableObject {
         self.wallpaperPath = wallpaperPath
         self.onClose = onClose
         self.wallpaperName = SceneWallpaperDesignService.wallpaperTitle(for: wallpaperPath)
+        load()
+    }
+
+    func rebind(to newWallpaperPath: String) {
+        applyTask?.cancel()
+        applyTask = nil
+        wallpaperPath = newWallpaperPath
         load()
     }
 

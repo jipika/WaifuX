@@ -398,12 +398,11 @@ actor VSThemesService {
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
         let workshopID = try await workshopID(of: item)
-        let root = await MainActor.run { DownloadPathManager.shared.mediaFolderURL }
-        let target = root.appendingPathComponent(Self.itemPrefix + workshopID, isDirectory: true)
-        if FileManager.default.fileExists(atPath: target.appendingPathComponent("project.json").path) {
+        if let existing = await resolveExistingLocalContentURL(itemID: item.id, workshopID: workshopID) {
             progress?(1.0)
-            return target
+            return existing
         }
+        let root = await MainActor.run { DownloadPathManager.shared.mediaFolderURL }
         // 三阶段连续进度：取链 0→3%、下载 3→97%、解包 97→100%。
         // 取链要跑 WebView（数秒），先给一点进度，避免开头长时间停在 0。
         progress?(0.01)
@@ -425,9 +424,53 @@ actor VSThemesService {
     func localContentURL(for item: MediaItem) async -> URL? {
         guard item.id.hasPrefix(Self.itemPrefix) else { return nil }
         let workshopID = String(item.id.dropFirst(Self.itemPrefix.count))
-        let root = await MainActor.run { DownloadPathManager.shared.mediaFolderURL }
-        let target = root.appendingPathComponent(Self.itemPrefix + workshopID, isDirectory: true)
-        return FileManager.default.fileExists(atPath: target.appendingPathComponent("project.json").path) ? target : nil
+        return await resolveExistingLocalContentURL(itemID: item.id, workshopID: workshopID)
+    }
+
+    /// 本地优先定位已有包：先查 MediaLibraryService 记录，再通过 WorkshopPathIdentity 扫描重命名目录，最后回退 `workshop_{id}`。
+    private func resolveExistingLocalContentURL(itemID: String, workshopID: String) async -> URL? {
+        let fm = FileManager.default
+        let (recordedPath, mediaFolder) = await MainActor.run { () -> (String?, URL) in
+            let record = MediaLibraryService.shared.downloadRecord(for: itemID)
+                ?? MediaLibraryService.shared.downloadRecord(for: Self.itemPrefix + workshopID)
+            let path = (record?.isActive == true && record?.localFilePath.isEmpty == false)
+                ? record?.localFilePath
+                : nil
+            return (path, DownloadPathManager.shared.mediaFolderURL)
+        }
+
+        if let recordedPath, fm.fileExists(atPath: recordedPath) {
+            let recordedURL = URL(fileURLWithPath: recordedPath)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: recordedURL.path, isDirectory: &isDir), isDir.boolValue {
+                let resolved = WorkshopService.canonicalWorkshopContentURL(
+                    for: workshopID,
+                    startingAt: recordedURL
+                )
+                if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
+                    return resolved
+                }
+            }
+        }
+
+        if let folder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: workshopID
+        ) {
+            let resolved = WorkshopService.canonicalWorkshopContentURL(
+                for: workshopID,
+                startingAt: folder
+            )
+            if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
+                return resolved
+            }
+        }
+
+        let target = mediaFolder.appendingPathComponent(Self.itemPrefix + workshopID, isDirectory: true)
+        if fm.fileExists(atPath: target.appendingPathComponent("project.json").path) {
+            return target
+        }
+        return nil
     }
 
     static func isVSThemesItem(_ item: MediaItem) -> Bool {

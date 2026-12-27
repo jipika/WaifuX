@@ -5937,6 +5937,193 @@ final class WallpaperEngineXBridge: ObservableObject {
         }
     }
 
+    /// 单个壁纸或目录重命名后，更新持久化与内存中的渲染路径，并对受影响的在线屏幕平滑重载
+    /// （Web WKWebView 子资源路径依赖目录名，不重载会 404；Scene 重载同步新资产路径）。
+    @MainActor
+    func updateItemPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+
+        // 1. 更新持久化状态
+        if let states = persistedScreenRenderStates(), !states.isEmpty {
+            var persistedChanged = false
+            let updatedStates = states.map { state -> ScreenRenderState in
+                guard let updated = WorkshopPathIdentity.replacingPathPrefix(state.path, from: oldPath, to: newPath) else {
+                    return state
+                }
+                persistedChanged = true
+                return ScreenRenderState(
+                    screenID: state.screenID,
+                    screenFingerprint: state.screenFingerprint,
+                    path: updated,
+                    renderKind: state.renderKind,
+                    userProperties: state.userProperties,
+                    cliScreenIndex: state.cliScreenIndex
+                )
+            }
+            if persistedChanged, let data = try? JSONEncoder().encode(updatedStates) {
+                WaifuXPreferences.shared.set(data, forKey: screenRenderStatesKey)
+            }
+        }
+        if let persistedPath = WaifuXPreferences.shared.string(forKey: lastWallpaperPathKey),
+           let updated = WorkshopPathIdentity.replacingPathPrefix(persistedPath, from: oldPath, to: newPath) {
+            WaifuXPreferences.shared.set(updated, forKey: lastWallpaperPathKey)
+        }
+
+        // 2. 更新内存中的路径映射，并记录需要重载的受影响屏幕
+        var inMemoryChanged = false
+        var lastPathChanged = false
+        if let current = lastWallpaperPath,
+           let updated = WorkshopPathIdentity.replacingPathPrefix(current, from: oldPath, to: newPath) {
+            lastWallpaperPath = updated
+            lastPathChanged = true
+            inMemoryChanged = true
+        }
+
+        var affectedStates: [ScreenRenderState] = []
+        for (screenID, state) in Array(screenRenderStates) {
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(state.path, from: oldPath, to: newPath) else {
+                continue
+            }
+            let nextState = ScreenRenderState(
+                screenID: state.screenID,
+                screenFingerprint: state.screenFingerprint,
+                path: updated,
+                renderKind: state.renderKind,
+                userProperties: state.userProperties,
+                cliScreenIndex: state.cliScreenIndex
+            )
+            screenRenderStates[screenID] = nextState
+            affectedStates.append(nextState)
+            inMemoryChanged = true
+        }
+
+        for (screenID, record) in Array(pendingSceneRecoveries) {
+            if let updated = WorkshopPathIdentity.replacingPathPrefix(record.path, from: oldPath, to: newPath) {
+                var nextRecord = record
+                nextRecord.path = updated
+                pendingSceneRecoveries[screenID] = nextRecord
+            }
+        }
+
+        let matchingCanvasKeys = sceneCanvasSizeCache.keys.compactMap { key -> (String, String)? in
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(key, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return (key, updated)
+        }
+        for (oldKey, newKey) in matchingCanvasKeys {
+            if let cached = sceneCanvasSizeCache.removeValue(forKey: oldKey) {
+                sceneCanvasSizeCache[newKey] = cached
+            }
+        }
+
+        if BackgroundRuntimeRole.isRemoteUI {
+            for (screenID, info) in Array(remoteScreens) {
+                if let path = info["path"] as? String,
+                   let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                    var nextInfo = info
+                    nextInfo["path"] = updated
+                    remoteScreens[screenID] = nextInfo
+                }
+            }
+            return
+        }
+
+        if inMemoryChanged && (isControllingExternalEngine || !screenRenderStates.isEmpty) {
+            persistState()
+        }
+
+        // 3. 若有屏幕正处于在线运行态且路径发生变化，按屏平滑重载并保留暂停/静音/音量状态
+        guard isControllingExternalEngine, !isTerminating else { return }
+
+        let wasGlobalPaused = isExternalPaused
+        let pausedScreenIDs = perScreenPausedScreenIDs
+
+        let reloadTargets: [(screen: NSScreen, state: ScreenRenderState)] = {
+            if !affectedStates.isEmpty {
+                return affectedStates.compactMap { state in
+                    guard let screen = screenForPersistedState(state) else { return nil }
+                    return (screen, state)
+                }
+            }
+            if lastPathChanged, screenRenderStates.isEmpty,
+               let updatedPath = lastWallpaperPath,
+               let kind = activeRenderKind {
+                return activeTargetScreens().map { screen in
+                    (
+                        screen,
+                        ScreenRenderState(
+                            screenID: screen.wallpaperScreenIdentifier,
+                            screenFingerprint: screen.wallpaperScreenFingerprint,
+                            path: updatedPath,
+                            renderKind: kind,
+                            userProperties: nil,
+                            cliScreenIndex: nil
+                        )
+                    )
+                }
+            }
+            return []
+        }()
+
+        guard !reloadTargets.isEmpty else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var reloadedScreenIDs: [String] = []
+
+            for target in reloadTargets {
+                guard !Task.isCancelled, !self.isTerminating, self.isControllingExternalEngine else { return }
+                let screen = target.screen
+                let state = target.state
+                let screenID = screen.wallpaperScreenIdentifier
+
+                // 若在异步等待期间用户已切换为别的壁纸，跳过以免覆盖用户新选择
+                if let liveState = self.renderState(for: screen), liveState.path != state.path {
+                    continue
+                }
+
+                let userProperties: String? = state.renderKind == .scene
+                    ? Self.mergeSceneConfigOverrides(
+                        state.userProperties ?? SceneWallpaperPropertiesService.propertiesOverrideJSON(for: state.path),
+                        wallpaperPath: state.path
+                    )
+                    : state.userProperties
+
+                do {
+                    try await self.setWallpaper(
+                        path: state.path,
+                        targetScreens: [screen],
+                        userProperties: userProperties,
+                        forceRestart: true,
+                        preserveAutoPauseState: true,
+                        preserveExistingRendererUntilReady: state.renderKind == .scene
+                    )
+                    reloadedScreenIDs.append(screenID)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    AppLogger.error(.wallpaper, "WallpaperEngineX rename reload failed", metadata: [
+                        "screen": screenID,
+                        "kind": state.renderKind.rawValue,
+                        "path": state.path,
+                        "error": error.localizedDescription
+                    ])
+                }
+            }
+
+            guard !reloadedScreenIDs.isEmpty, self.isControllingExternalEngine, !self.isTerminating else { return }
+
+            if wasGlobalPaused {
+                self.pauseWallpaper(reason: "rename-reload")
+            } else {
+                for screenID in reloadedScreenIDs where pausedScreenIDs.contains(screenID) {
+                    self.pauseWallpaper(for: screenID, reason: "rename-reload")
+                }
+            }
+        }
+    }
+
 
     /// 检查是否有可恢复的持久化实时渲染壁纸状态
     func hasPersistedRestoreState() -> Bool {

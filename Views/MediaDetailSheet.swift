@@ -118,6 +118,7 @@ struct MediaDetailSheet: View {
     @State private var showCopyLinkToast = false
     @State private var copyToastMessage = t("wallpaperDetail.linkCopied")
     @State private var showMoreOptionsPopover = false
+    @State private var showRenameSheet = false
     @State private var showDeleteBakeConfirm = false
     /// 「推送到手机」弹窗（详情页更多菜单入口）
     @State private var showMobilePushSheet = false
@@ -225,6 +226,17 @@ struct MediaDetailSheet: View {
 
     private var isWorkshopUpdateFlow: Bool {
         workshopUpdateItemID == resolvedItem.id
+    }
+
+    private var canRenameInLibrary: Bool {
+        _ = viewModel.libraryContentRevision
+        let library = MediaLibraryService.shared
+        return library.downloadRecord(for: resolvedItem.id) != nil
+            || library.favoriteRecord(for: resolvedItem.id) != nil
+    }
+
+    private var currentLibraryLocalFilePath: String? {
+        MediaLibraryService.shared.downloadRecord(for: resolvedItem.id)?.localFilePath
     }
 
     init(item: MediaItem, viewModel: MediaExploreViewModel, contextItems: [MediaItem]? = nil,
@@ -723,11 +735,30 @@ struct MediaDetailSheet: View {
         .overlay {
             if showMobilePushSheet {
                 MobilePushSheet(
-                    title: resolvedItem.title,
+                    title: resolvedItem.displayTitle,
                     onCancel: { showMobilePushSheet = false }
                 )
                 .transition(.opacity)
             }
+        }
+        .sheet(isPresented: $showRenameSheet) {
+            LibraryItemRenameSheet(
+                itemID: resolvedItem.id,
+                currentLocalFilePath: currentLibraryLocalFilePath,
+                initialName: resolvedItem.displayTitle,
+                onSubmit: { newTitle, renameLocalFile in
+                    let result = try await LibraryItemRenameService.shared.renameMedia(
+                        itemID: resolvedItem.id,
+                        newTitle: newTitle,
+                        renameLocalFile: renameLocalFile
+                    )
+                    applyRenameResult(result)
+                    showRenameSheet = false
+                },
+                onCancel: {
+                    showRenameSheet = false
+                }
+            )
         }
         .onExitCommand {
             if DisplaySelectorManager.shared.isShowingSelector {
@@ -1145,6 +1176,7 @@ struct MediaDetailSheet: View {
                 collectionTitle: item.collectionTitle,
                 summary: item.summary,
                 previewVideoURL: localVideo,
+                previewVideoFallbackURL: item.previewVideoFallbackURL,
                 posterURL: item.posterURL,
                 tags: item.tags,
                 exactResolution: item.exactResolution,
@@ -1161,7 +1193,8 @@ struct MediaDetailSheet: View {
                 authorAvatarURL: item.authorAvatarURL,
                 fileSize: item.fileSize,
                 createdAt: item.createdAt,
-                updatedAt: item.updatedAt
+                updatedAt: item.updatedAt,
+                customTitle: item.customTitle
             )
         }
 
@@ -1785,137 +1818,157 @@ struct MediaDetailSheet: View {
         let lockedID = bundle?.lockedVariantID
 
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "clock.arrow.2.circlepath")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.68))
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.72))
 
-                Text(t("timeBake.title"))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.78))
-
-                Menu {
-                    Button(t("timeBake.mode.auto")) {
-                        previewSelection = nil
-                        WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .auto)
-                    }
-                    Divider()
-                    ForEach(TimeBakePreset.allCases) { preset in
-                        Button(t(preset.localizationKey)) {
-                            previewSelection = nil
-                            WallpaperTimeVariantScheduler.shared.setMode(
-                                itemID: record.item.id,
-                                mode: .custom,
-                                preset: preset
-                            )
-                        }
-                    }
-                    Divider()
-                    Button(t("timeBake.mode.disabled")) {
-                        previewSelection = nil
-                        WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .disabled)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(timeBakeModeSummary(bundle))
-                            .font(.system(size: 11, weight: .medium))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(.white.opacity(0.88))
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .contentShape(Capsule())
-                    .detailGlassCapsuleChrome(level: .subtle)
+                    Text(t("timeBake.title"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.82))
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(isRebakingVariants)
 
-                if isProbing {
-                    HStack(spacing: 5) {
-                        CustomProgressView(
-                            tint: .white,
-                            scale: 0.55,
-                            trackerTag: "MediaDetailSheet.timeBakeProbe"
-                        )
-                        Text(t("timeBake.probing"))
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .detailGlassCapsuleChrome(level: .subtle)
-                } else if let bundle, bundle.isEnabledAndActive {
-                    let missingCount = bundle.variants.filter { $0.state != .ready }.count
-                    if missingCount > 0 {
-                        Button {
-                            WallpaperTimeVariantScheduler.shared.bakeMissingVariants(itemID: record.item.id)
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isVariantBaking {
-                                    ProgressView().controlSize(.mini)
-                                } else {
-                                    Image(systemName: "sparkles")
-                                        .font(.system(size: 10, weight: .semibold))
-                                }
-                                Text("\(t("timeBake.bakeMissing")) (\(missingCount))")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .contentShape(Capsule())
-                            .detailGlassCapsuleChrome(level: .subtle)
+                HStack(spacing: 8) {
+                    Menu {
+                        Button(t("timeBake.mode.auto")) {
+                            previewSelection = nil
+                            WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .auto)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isVariantBaking || isRebakingVariants)
-                    }
-                    if lockedID != nil {
-                        Button {
-                            selectTimeVariant(nil)
-                        } label: {
-                            Text(t("timeBake.unlock"))
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.72))
-                                .padding(.horizontal, 8)
-                                .frame(height: 22)
-                                .contentShape(Capsule())
-                                .detailGlassCapsuleChrome(level: .subtle)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    Button {
-                        let itemID = record.item.id
-                        Task { @MainActor in
-                            let result = await timeVariantScheduler.probeAndConfigure(
-                                itemID: itemID,
-                                reason: "detailSheet"
-                            )
-                            if result == nil {
-                                copyToastMessage = t("timeBake.probeFailed")
-                                showCopyLinkToast = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                                    showCopyLinkToast = false
-                                }
+                        Divider()
+                        ForEach(TimeBakePreset.allCases) { preset in
+                            Button(t(preset.localizationKey)) {
+                                previewSelection = nil
+                                WallpaperTimeVariantScheduler.shared.setMode(
+                                    itemID: record.item.id,
+                                    mode: .custom,
+                                    preset: preset
+                                )
                             }
+                        }
+                        Divider()
+                        Button(t("timeBake.mode.disabled")) {
+                            previewSelection = nil
+                            WallpaperTimeVariantScheduler.shared.setMode(itemID: record.item.id, mode: .disabled)
                         }
                     } label: {
-                        Text(t("timeBake.probe"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .padding(.horizontal, 10)
-                            .frame(height: 24)
-                            .contentShape(Capsule())
-                            .detailGlassCapsuleChrome(level: .subtle)
+                        HStack(spacing: 5) {
+                            Text(timeBakeModeSummary(bundle))
+                                .font(.system(size: 12, weight: .medium))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.72))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .contentShape(Capsule(style: .continuous))
                     }
+                    .menuStyle(.button)
                     .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .focusable(false)
+                    .fixedSize()
+                    .contentShape(Capsule(style: .continuous))
+                    .detailGlassCapsuleChrome(level: .prominent)
+                    .opacity(isRebakingVariants ? 0.55 : 1)
+                    .disabled(isRebakingVariants)
+
+                    if isProbing {
+                        HStack(spacing: 6) {
+                            CustomProgressView(
+                                tint: .white,
+                                scale: 0.55,
+                                trackerTag: "MediaDetailSheet.timeBakeProbe"
+                            )
+                            Text(t("timeBake.probing"))
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .detailGlassCapsuleChrome(level: .prominent)
+                    } else if let bundle, bundle.isEnabledAndActive {
+                        let missingCount = bundle.variants.filter { $0.state != .ready }.count
+                        if missingCount > 0 {
+                            Button {
+                                WallpaperTimeVariantScheduler.shared.bakeMissingVariants(itemID: record.item.id)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isVariantBaking {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    Text("\(t("timeBake.bakeMissing")) (\(missingCount))")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                                .contentShape(Capsule(style: .continuous))
+                                .detailGlassCapsuleChrome(level: .prominent)
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(isVariantBaking || isRebakingVariants ? 0.6 : 1)
+                            .disabled(isVariantBaking || isRebakingVariants)
+                        }
+                        if lockedID != nil {
+                            Button {
+                                selectTimeVariant(nil)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "lock.open")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(t("timeBake.unlock"))
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 12)
+                                .frame(height: 28)
+                                .contentShape(Capsule(style: .continuous))
+                                .detailGlassCapsuleChrome(level: .prominent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Button {
+                            let itemID = record.item.id
+                            Task { @MainActor in
+                                let result = await timeVariantScheduler.probeAndConfigure(
+                                    itemID: itemID,
+                                    reason: "detailSheet"
+                                )
+                                if result == nil {
+                                    copyToastMessage = t("timeBake.probeFailed")
+                                    showCopyLinkToast = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                        showCopyLinkToast = false
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sun.horizon")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(t("timeBake.probe"))
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .contentShape(Capsule(style: .continuous))
+                            .detailGlassCapsuleChrome(level: .prominent)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .glassContainer(spacing: 8)
             }
 
             if let bundle, bundle.isEnabledAndActive {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ForEach(bundle.variants) { variant in
                         let isActive = activeID == variant.id
                         let isLocked = lockedID == variant.id
@@ -1923,32 +1976,36 @@ struct MediaDetailSheet: View {
                             let locked = previewRecord?.timeBakeBundle?.lockedVariantID
                             selectTimeVariant(locked == variant.id ? nil : variant.id)
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 timeBakeVariantStateIcon(variant.state, isLocked: isLocked)
                                 Text(timeBakeVariantDisplayName(variant))
-                                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .medium))
                             }
-                            .foregroundStyle(.white.opacity(isActive ? 0.96 : 0.72))
-                            .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(
-                                Capsule()
-                                    .fill(isActive ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(isLocked ? Color.accentColor.opacity(0.85) : Color.white.opacity(isActive ? 0.35 : 0.14), lineWidth: 1)
-                            )
-                            .contentShape(Capsule())
+                            .foregroundStyle(.white.opacity(isActive ? 0.98 : 0.78))
+                            .padding(.horizontal, 11)
+                            .frame(height: 28)
+                            .contentShape(Capsule(style: .continuous))
+                            .detailGlassCapsuleChrome(level: .prominent)
+                            .overlay {
+                                if isLocked || isActive {
+                                    Capsule(style: .continuous)
+                                        .stroke(
+                                            isLocked ? Color.accentColor.opacity(0.9) : Color.white.opacity(0.45),
+                                            lineWidth: 1.25
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
                         }
                         .buttonStyle(.plain)
                         .help("\(variant.timeRangeSummary) · \(TimeBakeClockFormatter.hhmm(forMinuteOfDay: variant.sampleMinuteOfDay))")
                     }
                 }
+                .glassContainer(spacing: 8)
             } else if let bundle, bundle.probedAt != nil, !bundle.isTimeDependent, bundle.mode == .auto {
                 Text(t("timeBake.status.notTimeDependent"))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
             }
         }
         .padding(.top, 4)
@@ -3253,6 +3310,28 @@ struct MediaDetailSheet: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            if canRenameInLibrary {
+                Rectangle()
+                    .fill(Color.white.opacity(0.15))
+                    .frame(height: 1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+
+                Button {
+                    showMoreOptionsPopover = false
+                    showRenameSheet = true
+                } label: {
+                    HStack {
+                        Image(systemName: "pencil")
+                        Text(t("library.rename.action"))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+                .buttonStyle(.plain)
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
         .frame(minWidth: 192)
@@ -3823,7 +3902,7 @@ struct MediaDetailSheet: View {
     }
 
     private var mediaTitle: String {
-        resolvedItem.title
+        resolvedItem.displayTitle
     }
 
     private func formatCount(_ count: Int) -> String {
@@ -4140,6 +4219,7 @@ struct MediaDetailSheet: View {
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
             guard NSApp.isActive, let window = event.window, window.isKeyWindow else { return event }
             guard self.isVisible else { return event }
+            if self.showRenameSheet { return event }
             switch event.keyCode {
             case 49: // 空格键：显示/隐藏信息区域
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.85, blendDuration: 0)) {
@@ -4231,20 +4311,101 @@ struct MediaDetailSheet: View {
         }
     }
 
+    private func preservedCustomTitle(for item: MediaItem, fallback: MediaItem? = nil) -> String? {
+        if let custom = item.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let fallbackCustom = fallback?.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !fallbackCustom.isEmpty {
+            return fallbackCustom
+        }
+        if let downloadCustom = MediaLibraryService.shared.downloadRecord(for: item.id)?
+            .item.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !downloadCustom.isEmpty {
+            return downloadCustom
+        }
+        if let favoriteCustom = MediaLibraryService.shared.favoriteRecord(for: item.id)?
+            .item.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !favoriteCustom.isEmpty {
+            return favoriteCustom
+        }
+        return nil
+    }
+
+    @MainActor
+    private func applyRenameResult(_ result: LibraryItemRenameResult) {
+        guard resolvedItem.id == result.itemID else { return }
+        var updated = resolvedItem.applyingCustomTitle(result.newTitle)
+        if result.localFileRenamed,
+           let oldPath = result.oldLocalFilePath,
+           let newPath = result.newLocalFilePath {
+            func rewrittenURL(_ url: URL?) -> URL? {
+                guard let url, url.isFileURL,
+                      let nextPath = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+                    return url
+                }
+                return URL(fileURLWithPath: nextPath)
+            }
+            updated = MediaItem(
+                slug: updated.slug,
+                title: updated.title,
+                pageURL: updated.pageURL,
+                thumbnailURL: rewrittenURL(updated.thumbnailURL) ?? updated.thumbnailURL,
+                resolutionLabel: updated.resolutionLabel,
+                collectionTitle: updated.collectionTitle,
+                summary: updated.summary,
+                previewVideoURL: rewrittenURL(updated.previewVideoURL),
+                previewVideoFallbackURL: rewrittenURL(updated.previewVideoFallbackURL),
+                posterURL: rewrittenURL(updated.posterURL),
+                tags: updated.tags,
+                exactResolution: updated.exactResolution,
+                durationSeconds: updated.durationSeconds,
+                downloadOptions: updated.downloadOptions,
+                sourceName: updated.sourceName,
+                isAnimatedImage: updated.isAnimatedImage,
+                subscriptionCount: updated.subscriptionCount,
+                favoriteCount: updated.favoriteCount,
+                viewCount: updated.viewCount,
+                ratingScore: updated.ratingScore,
+                authorName: updated.authorName,
+                authorSteamID: updated.authorSteamID,
+                authorAvatarURL: updated.authorAvatarURL,
+                fileSize: updated.fileSize,
+                createdAt: updated.createdAt,
+                updatedAt: updated.updatedAt,
+                customTitle: updated.customTitle
+            )
+            FileExistenceCache.shared.markExisting(atPath: newPath)
+            let newURL = URL(fileURLWithPath: newPath)
+            if let nestedVideo = MediaItem.resolveLocalVideoFile(from: newURL) {
+                FileExistenceCache.shared.markExisting(atPath: nestedVideo.path)
+            }
+            localResourceQueries.invalidate()
+            mediaBackgroundEpoch &+= 1
+        }
+        resolvedItem = updated
+        if result.localFileRenamed {
+            _ = refreshResolvedItemAfterLocalDownload(for: result.itemID)
+        }
+    }
+
     private func mediaItemByMergingAuthorMetadata(_ item: MediaItem, fallback: MediaItem) -> MediaItem {
         let mergedAuthorName = item.authorName ?? fallback.authorName
         let mergedAuthorSteamID = item.authorSteamID ?? fallback.authorSteamID
         let mergedAuthorAvatarURL = item.authorAvatarURL ?? fallback.authorAvatarURL
+        let savedCustomTitle = preservedCustomTitle(for: item, fallback: fallback)
+        let mergedTitle = savedCustomTitle ?? item.title
 
         guard mergedAuthorName != item.authorName
               || mergedAuthorSteamID != item.authorSteamID
-              || mergedAuthorAvatarURL != item.authorAvatarURL else {
+              || mergedAuthorAvatarURL != item.authorAvatarURL
+              || savedCustomTitle != item.customTitle
+              || mergedTitle != item.title else {
             return item
         }
 
         return MediaItem(
             slug: item.slug,
-            title: item.title,
+            title: mergedTitle,
             pageURL: item.pageURL,
             thumbnailURL: item.thumbnailURL,
             resolutionLabel: item.resolutionLabel,
@@ -4268,7 +4429,8 @@ struct MediaDetailSheet: View {
             authorAvatarURL: mergedAuthorAvatarURL,
             fileSize: item.fileSize,
             createdAt: item.createdAt,
-            updatedAt: item.updatedAt
+            updatedAt: item.updatedAt,
+            customTitle: savedCustomTitle
         )
     }
 
@@ -4300,7 +4462,7 @@ struct MediaDetailSheet: View {
                     showError = true
                     return
                 }
-                resolvedItem = upgraded
+                resolvedItem = mediaItemByMergingAuthorMetadata(upgraded, fallback: downloadingItem)
                 downloadWorkshop()
             }
             return
@@ -4807,6 +4969,15 @@ struct MediaDetailSheet: View {
                 if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
                     return true
                 }
+            }
+        }
+        if let matchedFolder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: dependencyID
+        ) {
+            let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: matchedFolder)
+            if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
+                return true
             }
         }
         return false
@@ -5405,6 +5576,16 @@ struct MediaDetailSheet: View {
             if fm.fileExists(atPath: rootPath.path) {
                 return pickWorkshopPlayableFile(from: rootPath)
             }
+            if let matchedFolder = WorkshopPathIdentity.findWorkshopFolder(
+                in: mediaFolder,
+                matchingWorkshopID: workshopID
+            ) {
+                if let resolved = resolveWorkshopContentPath(matchedFolder, workshopID: workshopID),
+                   fm.fileExists(atPath: resolved.path) {
+                    return pickWorkshopPlayableFile(from: resolved)
+                }
+                return pickWorkshopPlayableFile(from: matchedFolder)
+            }
             return nil
         }
 
@@ -5915,6 +6096,7 @@ struct MediaDetailSheet: View {
             collectionTitle: item.collectionTitle,
             summary: item.summary,
             previewVideoURL: updatedPreviewVideoURL,
+            previewVideoFallbackURL: item.previewVideoFallbackURL,
             posterURL: updatedPosterURL,
             tags: item.tags,
             exactResolution: item.exactResolution,
@@ -5931,7 +6113,8 @@ struct MediaDetailSheet: View {
             authorAvatarURL: item.authorAvatarURL,
             fileSize: item.fileSize,
             createdAt: item.createdAt,
-            updatedAt: item.updatedAt
+            updatedAt: item.updatedAt,
+            customTitle: item.customTitle
         )
     }
 
@@ -5999,7 +6182,8 @@ struct MediaDetailSheet: View {
             authorAvatarURL: item.authorAvatarURL,
             fileSize: item.fileSize,
             createdAt: item.createdAt,
-            updatedAt: item.updatedAt
+            updatedAt: item.updatedAt,
+            customTitle: item.customTitle
         )
     }
 

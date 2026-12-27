@@ -18,9 +18,17 @@ final class SceneWallpaperDesignPanelController {
     static let shared = SceneWallpaperDesignPanelController()
 
     private var windowController: NSWindowController?
+    private var viewModel: SceneWallpaperDesignViewModel?
     private var currentPath: String?
+    private nonisolated(unsafe) var pathChangeObserver: NSObjectProtocol?
 
     private init() {}
+
+    deinit {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func present(for wallpaperPath: String) {
         if currentPath == wallpaperPath, let window = windowController?.window {
@@ -65,7 +73,9 @@ final class SceneWallpaperDesignPanelController {
 
         let controller = NSWindowController(window: window)
         windowController = controller
+        self.viewModel = viewModel
         currentPath = wallpaperPath
+        startObservingPathChangesIfNeeded()
         controller.showWindow(nil)
         WindowSpaceCoordinator.show(window)
 
@@ -74,9 +84,44 @@ final class SceneWallpaperDesignPanelController {
     }
 
     func closePanel() {
+        stopObservingPathChanges()
         windowController?.close()
         windowController = nil
+        viewModel = nil
         currentPath = nil
+    }
+
+    private func startObservingPathChangesIfNeeded() {
+        guard pathChangeObserver == nil else { return }
+        pathChangeObserver = NotificationCenter.default.addObserver(
+            forName: .libraryItemPathDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let oldPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.oldPath] as? String,
+                  let newPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.newPath] as? String else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleLibraryItemPathDidChange(oldPath: oldPath, newPath: newPath)
+            }
+        }
+    }
+
+    private func stopObservingPathChanges() {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            pathChangeObserver = nil
+        }
+    }
+
+    private func handleLibraryItemPathDidChange(oldPath: String, newPath: String) {
+        guard let activePath = currentPath,
+              let updatedPath = WorkshopPathIdentity.replacingPathPrefix(activePath, from: oldPath, to: newPath) else {
+            return
+        }
+        currentPath = updatedPath
+        viewModel?.rebind(to: updatedPath)
     }
 
     private func anchorWindow(_ window: NSWindow) {
@@ -155,7 +200,7 @@ final class SceneWallpaperDesignViewModel: ObservableObject {
     @Published var languageGroups: [LanguageGroup] = []
     @Published private(set) var isLoading: Bool = true
 
-    let wallpaperPath: String
+    private(set) var wallpaperPath: String
     private let onClose: () -> Void
     private var pendingSaveTasks: [String: Task<Void, Never>] = [:]
 
@@ -165,7 +210,18 @@ final class SceneWallpaperDesignViewModel: ObservableObject {
         self.wallpaperName = URL(fileURLWithPath: wallpaperPath).lastPathComponent
     }
 
+    func rebind(to newWallpaperPath: String) {
+        for task in pendingSaveTasks.values {
+            task.cancel()
+        }
+        pendingSaveTasks.removeAll()
+        wallpaperPath = newWallpaperPath
+        wallpaperName = URL(fileURLWithPath: newWallpaperPath).lastPathComponent
+        Task { await loadAsync() }
+    }
+
     func loadAsync() async {
+        let targetPath = wallpaperPath
         await MainActor.run { isLoading = true }
 
         // 主线程：访问 VideoWallpaperManager（必须主线程）
@@ -174,13 +230,13 @@ final class SceneWallpaperDesignViewModel: ObservableObject {
         }
 
         // 后台线程：文件 I/O 和数据处理
-        let result = await Task.detached(priority: .userInitiated) { [wallpaperPath] in
-            let name = SceneWallpaperDesignService.wallpaperTitle(for: wallpaperPath)
-            let document = SceneWallpaperDesignService.loadDocument(for: wallpaperPath)
+        let result = await Task.detached(priority: .userInitiated) { [targetPath] in
+            let name = SceneWallpaperDesignService.wallpaperTitle(for: targetPath)
+            let document = SceneWallpaperDesignService.loadDocument(for: targetPath)
             guard let sidecar = sidecar else {
                 return (name: name, languageGroups: [LanguageGroup](), needsSave: false, doc: document)
             }
-            let designed = SceneWallpaperDesignService.resolveDesignedInfo(from: sidecar, wallpaperPath: wallpaperPath)
+            let designed = SceneWallpaperDesignService.resolveDesignedInfo(from: sidecar, wallpaperPath: targetPath)
             let rows: [EntryRow] = designed.entries.map { entry in
                 EntryRow(
                     id: entry.id,
@@ -212,6 +268,8 @@ final class SceneWallpaperDesignViewModel: ObservableObject {
             return (name: name, languageGroups: languageGroups, needsSave: needsSave, doc: doc)
         }.value
 
+        guard self.wallpaperPath == targetPath else { return }
+
         // 主线程：更新 UI + 保存文档
         await MainActor.run {
             wallpaperName = result.name
@@ -219,7 +277,7 @@ final class SceneWallpaperDesignViewModel: ObservableObject {
             isLoading = false
         }
         if result.needsSave {
-            try? SceneWallpaperDesignService.saveDocument(result.doc, for: wallpaperPath)
+            try? SceneWallpaperDesignService.saveDocument(result.doc, for: targetPath)
             await MainActor.run {
                 LiquidGlassClockOverlayManager.shared.rebuildAll()
             }

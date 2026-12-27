@@ -76,6 +76,7 @@ struct WallpaperDetailSheet: View {
     @State private var showDSHBackgroundToast = false
     @State private var showScreenSaverToast = false
     @State private var showMoreOptionsPopover = false
+    @State private var showRenameSheet = false
     /// 桌搭工坊入口：正在为当前壁纸准备画作数据（下载/解析中）。
     @State private var isPreparingDeskStudio = false
 
@@ -108,6 +109,18 @@ struct WallpaperDetailSheet: View {
     /// 是否已下载（包括网络下载和本地文件）
     private var isAlreadyDownloaded: Bool {
         isLocalFile || viewModel.isDownloaded(wallpaper)
+    }
+
+    private var canRenameInLibrary: Bool {
+        _ = viewModel.libraryContentRevision
+        let library = WallpaperLibraryService.shared
+        return library.downloadRecord(for: wallpaper.id) != nil
+            || library.favoriteRecord(for: wallpaper.id) != nil
+    }
+
+    private var currentLibraryLocalFilePath: String? {
+        WallpaperLibraryService.shared.downloadRecord(for: wallpaper.id)?.localFilePath
+            ?? (isLocalFile ? wallpaper.fullImageURL?.path : nil)
     }
 
     // 计算属性：当前壁纸
@@ -325,6 +338,25 @@ struct WallpaperDetailSheet: View {
                     ])
         .overlay {
             authorSheetOverlay
+        }
+        .sheet(isPresented: $showRenameSheet) {
+            LibraryItemRenameSheet(
+                itemID: wallpaper.id,
+                currentLocalFilePath: currentLibraryLocalFilePath,
+                initialName: wallpaperTitle,
+                onSubmit: { newTitle, renameLocalFile in
+                    let result = try await LibraryItemRenameService.shared.renameWallpaper(
+                        wallpaperID: wallpaper.id,
+                        newTitle: newTitle,
+                        renameLocalFile: renameLocalFile
+                    )
+                    applyRenameResult(result)
+                    showRenameSheet = false
+                },
+                onCancel: {
+                    showRenameSheet = false
+                }
+            )
         }
         .navigationBarBackButtonHidden(true)
         .onAppear {
@@ -1073,8 +1105,7 @@ struct WallpaperDetailSheet: View {
     }
 
     private func deskStudioArtworkTitle(for item: Wallpaper) -> String {
-        let rawTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !rawTitle.isEmpty { return rawTitle }
+        if let display = item.displayTitle, !display.isEmpty { return display }
         let tag = item.tags?.first(where: { !$0.name.isEmpty && $0.name.lowercased() != "wallpaper" })?.name ?? ""
         if !tag.isEmpty { return tag }
         return item.uploader?.username ?? "Wallpaper \(item.id.uppercased())"
@@ -1183,6 +1214,28 @@ struct WallpaperDetailSheet: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasCopyableSourceLink)
+
+            if canRenameInLibrary {
+                Button {
+                    showMoreOptionsPopover = false
+                    showRenameSheet = true
+                } label: {
+                    HStack {
+                        Image(systemName: "pencil")
+                        Text(t("library.rename.action"))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                }
+                .buttonStyle(.plain)
+                .background(
+                    Rectangle()
+                        .fill(Color.white.opacity(0.15))
+                        .frame(height: 1),
+                    alignment: .top
+                )
+            }
         }
         .frame(width: 192)
     }
@@ -1503,6 +1556,9 @@ struct WallpaperDetailSheet: View {
     }
 
     private var wallpaperTitle: String {
+        if let displayTitle = wallpaper.displayTitle, !displayTitle.isEmpty {
+            return displayTitle
+        }
         let meaningfulTag = wallpaper.tags?.first(where: { !$0.name.isEmpty && $0.name.lowercased() != "wallpaper" })?.name
         return meaningfulTag ?? "Wallpaper \(wallpaper.id.uppercased())"
     }
@@ -1668,6 +1724,49 @@ struct WallpaperDetailSheet: View {
             .foregroundStyle(heroForeground.opacity(0.32))
     }
 
+    private func preservedCustomTitle(for wallpaperID: String, existing: Wallpaper) -> String? {
+        if let custom = existing.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        if let downloadCustom = WallpaperLibraryService.shared.downloadRecord(for: wallpaperID)?
+            .wallpaper.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !downloadCustom.isEmpty {
+            return downloadCustom
+        }
+        if let favoriteCustom = WallpaperLibraryService.shared.favoriteRecord(for: wallpaperID)?
+            .wallpaper.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !favoriteCustom.isEmpty {
+            return favoriteCustom
+        }
+        return nil
+    }
+
+    @MainActor
+    private func applyRenameResult(_ result: LibraryItemRenameResult) {
+        guard resolvedWallpaper.id == result.itemID else { return }
+        var updated = resolvedWallpaper.applyingCustomTitle(result.newTitle)
+        if result.localFileRenamed,
+           let oldPath = result.oldLocalFilePath,
+           let newPath = result.newLocalFilePath {
+            if let rewrittenPath = WorkshopPathIdentity.replacingFileURLPrefix(updated.path, from: oldPath, to: newPath) {
+                updated.path = rewrittenPath
+            }
+            if let rewrittenURL = WorkshopPathIdentity.replacingFileURLPrefix(updated.url, from: oldPath, to: newPath) {
+                updated.url = rewrittenURL
+            }
+            updated.thumbs = Wallpaper.Thumbs(
+                large: WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.large, from: oldPath, to: newPath) ?? updated.thumbs.large,
+                original: WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.original, from: oldPath, to: newPath) ?? updated.thumbs.original,
+                small: WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.small, from: oldPath, to: newPath) ?? updated.thumbs.small
+            )
+            FileExistenceCache.shared.markExisting(atPath: newPath)
+            if loadedPortraitURL?.path == oldPath {
+                loadedPortraitURL = URL(fileURLWithPath: newPath)
+            }
+        }
+        resolvedWallpaper = updated
+    }
+
     // MARK: - 壁纸详情 API 获取（补充 uploader 数据）
 
     /// 调用 Wallhaven 详情 API 获取完整数据（含 uploader），更新当前壁纸
@@ -1699,9 +1798,10 @@ struct WallpaperDetailSheet: View {
                         await MainActor.run {
                             guard resolvedWallpaper.id == currentID else { return }
                             let mergedUploader = resolvedWallpaper.uploader ?? fetched.uploader
+                            let savedCustomTitle = preservedCustomTitle(for: currentID, existing: resolvedWallpaper)
                             resolvedWallpaper = Wallpaper(
                                 id: fetched.id,
-                                title: fetched.title ?? resolvedWallpaper.title,
+                                title: savedCustomTitle ?? fetched.title ?? resolvedWallpaper.title,
                                 url: fetched.url,
                                 shortUrl: fetched.shortUrl,
                                 views: fetched.views,
@@ -1727,7 +1827,8 @@ struct WallpaperDetailSheet: View {
                                 tags: fetched.tags ?? resolvedWallpaper.tags,
                                 uploader: mergedUploader,
                                 pixivAuthorID: fetched.pixivAuthorID ?? resolvedWallpaper.pixivAuthorID,
-                                pixivIllustType: fetched.pixivIllustType ?? resolvedWallpaper.pixivIllustType
+                                pixivIllustType: fetched.pixivIllustType ?? resolvedWallpaper.pixivIllustType,
+                                customTitle: savedCustomTitle
                             )
                         }
                         return
@@ -1762,9 +1863,10 @@ struct WallpaperDetailSheet: View {
                         }
                     }()
 
+                    let savedCustomTitle = preservedCustomTitle(for: currentID, existing: current)
                     resolvedWallpaper = Wallpaper(
                         id: current.id,
-                        title: current.title,
+                        title: savedCustomTitle ?? current.title,
                         url: current.url,
                         shortUrl: current.shortUrl,
                         views: current.views,
@@ -1790,7 +1892,8 @@ struct WallpaperDetailSheet: View {
                         tags: current.tags,
                         uploader: current.uploader,
                         pixivAuthorID: current.pixivAuthorID,
-                        pixivIllustType: current.pixivIllustType
+                        pixivIllustType: current.pixivIllustType,
+                        customTitle: savedCustomTitle
                     )
                 }
             }
@@ -1808,10 +1911,11 @@ struct WallpaperDetailSheet: View {
                     // 只替换 uploader 字段（其他字段保持搜索结果的即可）
                     if detail.uploader != nil {
                         let updated = resolvedWallpaper
+                        let savedCustomTitle = preservedCustomTitle(for: wallpaperID, existing: updated)
                         // 通过重新创建 Wallpaper 来更新 uploader（保持其他字段不变）
                         let newWallpaper = Wallpaper(
                             id: updated.id,
-                            title: updated.title,
+                            title: savedCustomTitle ?? updated.title,
                             url: updated.url,
                             shortUrl: updated.shortUrl,
                             views: updated.views,
@@ -1833,7 +1937,8 @@ struct WallpaperDetailSheet: View {
                             tags: updated.tags,
                             uploader: detail.uploader,
                             pixivAuthorID: updated.pixivAuthorID,
-                            pixivIllustType: updated.pixivIllustType
+                            pixivIllustType: updated.pixivIllustType,
+                            customTitle: savedCustomTitle
                         )
                         resolvedWallpaper = newWallpaper
                         AppLogger.info(.wallpaper, "详情 API 返回 uploader",
@@ -1889,7 +1994,7 @@ struct WallpaperDetailSheet: View {
             defer { isSettingWallpaper = false }
             do {
                 let url = try await viewModel.localWallpaperFileURLForApplication(selected)
-                let title = selected.title ?? url.deletingPathExtension().lastPathComponent
+                let title = selected.displayTitle ?? url.deletingPathExtension().lastPathComponent
                 try await ScreenSaverService.shared.setWallpaper(itemID: selected.id, title: title, localURL: url)
                 guard wallpaper.id == selected.id else { return }
                 showScreenSaverToast = true
@@ -2187,6 +2292,7 @@ struct WallpaperDetailSheet: View {
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
             guard NSApp.isActive, let window = event.window, window.isKeyWindow else { return event }
             guard self.isVisible else { return event }
+            if self.showRenameSheet { return event }
             switch event.keyCode {
             case 49: // 空格键：显示/隐藏信息区域
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.85, blendDuration: 0)) {

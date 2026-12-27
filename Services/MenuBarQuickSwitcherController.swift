@@ -1334,6 +1334,15 @@ final class MenuBarQuickSwitcherViewModel: ObservableObject {
                 return true
             }
         }
+        if let matchedFolder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: dependencyID
+        ) {
+            let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: matchedFolder)
+            if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
+                return true
+            }
+        }
         return false
     }
 
@@ -1601,6 +1610,31 @@ final class MenuBarQuickWallpaperRepository {
                 guard let self, let id = notification.object as? String else { return }
                 self.invalidatePreview(itemID: "media.\(id)")
             }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: .libraryItemPathDidChange)
+            .receive(on: DispatchQueue.main).sink { [weak self] notification in
+                guard let self else { return }
+                self.wallpaperRecords = WallpaperLibraryService.shared.downloadRecords
+                self.mediaRecords = MediaLibraryService.shared.downloadRecords
+                if let itemID = notification.userInfo?[LibraryItemPathChangeUserInfoKey.itemID] as? String {
+                    let kind = notification.userInfo?[LibraryItemPathChangeUserInfoKey.kind] as? String
+                    if kind == "wallpaper" {
+                        self.invalidatePreview(itemID: "wallpaper.\(itemID)")
+                    } else if kind == "media" {
+                        self.invalidatePreview(itemID: "media.\(itemID)")
+                    } else {
+                        self.invalidatePreview(itemID: "wallpaper.\(itemID)")
+                        self.invalidatePreview(itemID: "media.\(itemID)")
+                    }
+                }
+                self.rebuildIndex()
+            }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: .managedLibraryContentsChanged)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                guard let self else { return }
+                self.wallpaperRecords = WallpaperLibraryService.shared.downloadRecords
+                self.mediaRecords = MediaLibraryService.shared.downloadRecords
+                self.rebuildIndex()
+            }.store(in: &subscriptions)
     }
 
     private func computeIndexInputSignature() -> Int {
@@ -1630,6 +1664,8 @@ final class MenuBarQuickWallpaperRepository {
             hasher.combine(record.folderID)
             hasher.combine(record.downloadedAt)
             hasher.combine(record.wallpaper.title)
+            hasher.combine(record.wallpaper.customTitle)
+            hasher.combine(record.wallpaper.displayTitle)
         }
         hasher.combine(activeWallpaperCount)
         var activeMediaCount = 0
@@ -1641,6 +1677,8 @@ final class MenuBarQuickWallpaperRepository {
             hasher.combine(record.folderID)
             hasher.combine(record.downloadedAt)
             hasher.combine(record.item.title)
+            hasher.combine(record.item.customTitle)
+            hasher.combine(record.item.displayTitle)
         }
         hasher.combine(activeMediaCount)
         return hasher.finalize()
@@ -1680,7 +1718,7 @@ final class MenuBarQuickWallpaperRepository {
             entries.append(.init(id: id, path: record.localFilePath, bakedPath: nil,
                 folderKey: record.folderID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", downloadedAt: record.downloadedAt, visible: allowed))
             if allowed {
-                next[id] = MenuBarQuickWallpaperItem(id: id, title: record.wallpaper.title ?? record.wallpaper.id,
+                next[id] = MenuBarQuickWallpaperItem(id: id, title: record.wallpaper.displayTitle ?? record.wallpaper.id,
                     localURL: URL(filePath: record.localFilePath, directoryHint: .inferFromPath), thumbnailURL: nil, videoPreviewURL: nil,
                     downloadedAt: record.downloadedAt, source: .wallpaper(record.wallpaper),
                     sceneBakeItemID: nil, bakedVideoPath: nil, folderID: record.folderID)
@@ -1692,7 +1730,7 @@ final class MenuBarQuickWallpaperRepository {
             entries.append(.init(id: id, path: record.localFilePath, bakedPath: record.sceneBakeArtifact?.videoPath,
                 folderKey: record.folderID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", downloadedAt: record.downloadedAt, visible: allowed))
             if allowed {
-                next[id] = MenuBarQuickWallpaperItem(id: id, title: record.item.title,
+                next[id] = MenuBarQuickWallpaperItem(id: id, title: record.item.displayTitle,
                     localURL: URL(filePath: record.localFilePath, directoryHint: .inferFromPath), thumbnailURL: nil, videoPreviewURL: nil,
                     downloadedAt: record.downloadedAt, source: .media(record.item),
                     sceneBakeItemID: record.item.id, bakedVideoPath: record.sceneBakeArtifact?.videoPath,

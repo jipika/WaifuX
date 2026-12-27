@@ -872,6 +872,224 @@ final class LockScreenWallpaperService: ObservableObject {
         print("[LockScreenWallpaper] ✅ 已清空锁屏镜像帧源缓存")
     }
 
+    private static func rewrittenFileURL(_ url: URL, from oldPath: String, to newPath: String) -> URL? {
+        guard url.isFileURL,
+              let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath)
+    }
+
+    private static func rewrittenURLString(_ raw: String, from oldPath: String, to newPath: String) -> String? {
+        if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath).absoluteString
+        }
+        return WorkshopPathIdentity.replacingPathPrefix(raw, from: oldPath, to: newPath)
+    }
+
+    /// 单个库条目或目录重命名后，更新锁屏服务的内存与共享容器持久化路径。
+    /// 若当前活跃锁屏壁纸路径发生变化且动态锁屏开启，重新同步源信息保持扩展 sourceID 对齐
+    /// （绝不重启 WallpaperAgent，不调用 killall）。
+    @MainActor
+    func updateItemPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+
+        var staticSourceChanged = false
+
+        // 1. 更新内存中的静态图原始来源与镜像路径
+        for (displayID, url) in Array(staticImageSourceURLByDisplayID) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                staticImageSourceURLByDisplayID[displayID] = updated
+                staticSourceChanged = true
+            }
+        }
+        if let currentPath = currentMirroringSourcePath,
+           let updated = WorkshopPathIdentity.replacingPathPrefix(currentPath, from: oldPath, to: newPath) {
+            currentMirroringSourcePath = updated
+        }
+        for (displayID, lease) in Array(rollbackVideoLeases) {
+            if let updated = WorkshopPathIdentity.replacingPathPrefix(lease.path, from: oldPath, to: newPath) {
+                rollbackVideoLeases[displayID] = (updated, lease.expires)
+            }
+        }
+
+        if staticSourceChanged {
+            staticImageSourceChangeSignal &+= 1
+        }
+
+        guard !BackgroundRuntimeRole.isRemoteUI,
+              !BackgroundRuntimeRole.isIsolatedTest,
+              isAvailable,
+              let container = sharedContainerURL else {
+            return
+        }
+
+        // 2. 更新共享容器中的 waifux-wallpaper-prefs.json
+        let prefsURL = container.appendingPathComponent(prefsFileName)
+        var prefsChanged = false
+        var matchedVideoDisplayIDs: [UInt32] = []
+        var legacyVideoMatched = false
+
+        let oldFileURL = URL(fileURLWithPath: oldPath).standardizedFileURL
+        let newFileURL = URL(fileURLWithPath: newPath).standardizedFileURL
+        let oldVideoSourceID = publishedVideoIdentity(
+            videoURL: oldFileURL,
+            videoID: oldFileURL.deletingPathExtension().lastPathComponent
+        )
+        let newVideoSourceID = publishedVideoIdentity(
+            videoURL: newFileURL,
+            videoID: newFileURL.deletingPathExtension().lastPathComponent
+        )
+
+        if let data = try? Data(contentsOf: prefsURL),
+           var prefs = try? JSONDecoder().decode(PrefsFile.self, from: data) {
+            if let currentVideo = prefs.currentVideoPath {
+                if let updated = WorkshopPathIdentity.replacingPathPrefix(currentVideo, from: oldPath, to: newPath) {
+                    prefs.currentVideoPath = updated
+                    prefsChanged = true
+                }
+                if URL(fileURLWithPath: currentVideo).deletingPathExtension().lastPathComponent == oldVideoSourceID {
+                    legacyVideoMatched = true
+                }
+            }
+            if let currentImage = prefs.currentImagePath,
+               let updated = WorkshopPathIdentity.replacingPathPrefix(currentImage, from: oldPath, to: newPath) {
+                prefs.currentImagePath = updated
+                prefsChanged = true
+            }
+            if var videoPaths = prefs.currentVideoPaths {
+                var mapChanged = false
+                for (key, path) in Array(videoPaths) {
+                    if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                        videoPaths[key] = updated
+                        mapChanged = true
+                    }
+                    if key.hasPrefix("display-"),
+                       let displayID = UInt32(key.dropFirst("display-".count)),
+                       URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent == oldVideoSourceID {
+                        matchedVideoDisplayIDs.append(displayID)
+                    }
+                }
+                if mapChanged {
+                    prefs.currentVideoPaths = videoPaths
+                    prefsChanged = true
+                }
+            }
+            if var imagePaths = prefs.currentImagePaths {
+                var mapChanged = false
+                for (key, path) in Array(imagePaths) {
+                    if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                        imagePaths[key] = updated
+                        mapChanged = true
+                    }
+                }
+                if mapChanged {
+                    prefs.currentImagePaths = imagePaths
+                    prefsChanged = true
+                }
+            }
+            if let precomposed = prefs.precomposedImagePaths {
+                var setChanged = false
+                let nextSet = Set(precomposed.map { path -> String in
+                    if let updated = WorkshopPathIdentity.replacingPathPrefix(path, from: oldPath, to: newPath) {
+                        setChanged = true
+                        return updated
+                    }
+                    return path
+                })
+                if setChanged {
+                    prefs.precomposedImagePaths = nextSet
+                    prefsChanged = true
+                }
+            }
+            if var sourceURLs = prefs.currentImageSourceURLs {
+                var mapChanged = false
+                for (key, raw) in Array(sourceURLs) {
+                    if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                        sourceURLs[key] = updated
+                        mapChanged = true
+                        if key.hasPrefix("display-"),
+                           let displayID = UInt32(key.dropFirst("display-".count)),
+                           let url = URL(string: updated) {
+                            staticImageSourceURLByDisplayID[displayID] = url
+                            staticSourceChanged = true
+                        }
+                    }
+                }
+                if mapChanged {
+                    prefs.currentImageSourceURLs = sourceURLs
+                    prefsChanged = true
+                }
+            }
+
+            if prefsChanged, let encoded = try? JSONEncoder().encode(prefs) {
+                try? encoded.write(to: prefsURL, options: .atomic)
+            }
+        }
+
+        // 3. 若动态锁屏启用且活跃锁屏源发生变更，同步更新扩展 sourceID（不重启 WallpaperAgent）
+        let isDynamicLockScreenEnabled = WaifuXPreferences.shared.object(forKey: "dynamic_lock_screen_enabled") as? Bool ?? true
+        guard isDynamicLockScreenEnabled else { return }
+
+        if staticSourceChanged || prefsChanged {
+            syncInstanceCatalogToSocketServer(notify: true)
+        }
+
+        // 若单文件视频重命名命中当前活跃的扩展视频 sourceID，发布新路径以对齐 SHA-256 sourceID
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: newFileURL.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else {
+            return
+        }
+
+        var targetDisplayIDs = Array(Set(matchedVideoDisplayIDs)).sorted()
+        if targetDisplayIDs.isEmpty && legacyVideoMatched {
+            targetDisplayIDs = NSScreen.screens.compactMap { screen in
+                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            }
+        }
+        guard !targetDisplayIDs.isEmpty else { return }
+
+        let priorRequestIDs = Dictionary(uniqueKeysWithValues: targetDisplayIDs.compactMap { id in
+            sourceRequestIDs[id].map { (id, $0) }
+        })
+        let videoID = newFileURL.deletingPathExtension().lastPathComponent
+
+        Task { @MainActor [weak self] in
+            // 让同轮 MainActor 上可能触发的 VideoWallpaperManager.syncAllDisplayVideosToExtension() 先接管，
+            // 避免重复并发发布或相互取消。
+            await Task.yield()
+            guard let self else { return }
+            guard WaifuXPreferences.shared.object(forKey: "dynamic_lock_screen_enabled") as? Bool ?? true else { return }
+
+            let latestPrefs = self.sharedContainerURL
+                .map { $0.appendingPathComponent(self.prefsFileName) }
+                .flatMap { try? Data(contentsOf: $0) }
+                .flatMap { try? JSONDecoder().decode(PrefsFile.self, from: $0) }
+
+            let remainingDisplayIDs = targetDisplayIDs.filter { displayID in
+                if self.sourceRequestIDs[displayID] != priorRequestIDs[displayID] {
+                    return false
+                }
+                if let currentPath = latestPrefs?.currentVideoPaths?["display-\(displayID)"],
+                   URL(fileURLWithPath: currentPath).deletingPathExtension().lastPathComponent == newVideoSourceID {
+                    return false
+                }
+                return true
+            }
+            guard !remainingDisplayIDs.isEmpty else { return }
+
+            _ = await self.switchActiveInstancesToLocalDecode(
+                videoURL: newFileURL,
+                videoID: videoID,
+                displayIDs: remainingDisplayIDs
+            )
+        }
+    }
+
     /// 暂停/恢复锁屏壁纸播放（用户手动控制）
     func setPaused(_ paused: Bool) {
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("lock.paused", ["paused": paused]); return }

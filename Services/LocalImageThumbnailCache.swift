@@ -213,6 +213,102 @@ final class LocalImageThumbnailCache {
         existenceCache.removeObject(forKey: pathKey.md5 as NSString)
     }
 
+    /// 迁移本地静图或 Workshop 目录重命名后的列表缩略图磁盘缓存与存在性缓存。
+    /// 支持单张图片重命名与 Workshop 目录重命名（自动遍历目录内静图如 `preview.jpg`/`preview.png`）。
+    func migratePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        func migrateSingleFile(from oldFilePath: String, to newFilePath: String) {
+            let oldKey = URL(fileURLWithPath: oldFilePath).standardizedFileURL.path
+            let newKey = URL(fileURLWithPath: newFilePath).standardizedFileURL.path
+            guard oldKey != newKey else { return }
+
+            let oldOut = cacheFileURL(forPathKey: oldKey)
+            let newOut = cacheFileURL(forPathKey: newKey)
+            probes.removeValue(forKey: oldOut)?.cancel()
+            probes.removeValue(forKey: newOut)?.cancel()
+            existenceCache.removeObject(forKey: oldKey.md5 as NSString)
+            FileExistenceCache.shared.invalidate(atPath: oldOut.path)
+            FileExistenceCache.shared.invalidate(atPath: oldKey)
+
+            if fileManager.fileExists(atPath: oldOut.path) {
+                try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+                if fileManager.fileExists(atPath: newOut.path) {
+                    try? fileManager.removeItem(at: newOut)
+                }
+                do {
+                    try fileManager.moveItem(at: oldOut, to: newOut)
+                } catch {
+                    if (try? fileManager.copyItem(at: oldOut, to: newOut)) != nil {
+                        try? fileManager.removeItem(at: oldOut)
+                    }
+                }
+                if isUsableCachedImage(at: newOut) {
+                    existenceCache.setObject(NSNumber(value: true), forKey: newKey.md5 as NSString)
+                    FileExistenceCache.shared.markExisting(atPath: newOut.path)
+                } else {
+                    existenceCache.removeObject(forKey: newKey.md5 as NSString)
+                    FileExistenceCache.shared.invalidate(atPath: newOut.path)
+                }
+            } else {
+                existenceCache.removeObject(forKey: newKey.md5 as NSString)
+                if isUsableCachedImage(at: newOut) {
+                    existenceCache.setObject(NSNumber(value: true), forKey: newKey.md5 as NSString)
+                    FileExistenceCache.shared.markExisting(atPath: newOut.path)
+                }
+            }
+
+            if fileManager.fileExists(atPath: newKey) {
+                FileExistenceCache.shared.markExisting(atPath: newKey)
+            }
+        }
+
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: newCanonical, isDirectory: &isDir), isDir.boolValue {
+            let newDirURL = URL(fileURLWithPath: newCanonical, isDirectory: true).standardizedFileURL
+            let newDirPrefix = newDirURL.path.hasSuffix("/") ? newDirURL.path : newDirURL.path + "/"
+            let resolvedNewDirPath = newDirURL.resolvingSymlinksInPath().path
+            let resolvedNewDirPrefix = resolvedNewDirPath.hasSuffix("/") ? resolvedNewDirPath : resolvedNewDirPath + "/"
+
+            if let enumerator = fileManager.enumerator(
+                at: newDirURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    guard Self.isRasterImageFile(fileURL) || Self.isGIFFile(fileURL) else { continue }
+                    let filePath = fileURL.standardizedFileURL.path
+                    let relativePath: String
+                    if filePath.hasPrefix(newDirPrefix) {
+                        relativePath = String(filePath.dropFirst(newDirPrefix.count))
+                    } else if filePath.hasPrefix(resolvedNewDirPrefix) {
+                        relativePath = String(filePath.dropFirst(resolvedNewDirPrefix.count))
+                    } else {
+                        continue
+                    }
+                    let oldNestedPath = URL(fileURLWithPath: oldCanonical)
+                        .appendingPathComponent(relativePath)
+                        .standardizedFileURL.path
+                    let newNestedPath = URL(fileURLWithPath: newCanonical)
+                        .appendingPathComponent(relativePath)
+                        .standardizedFileURL.path
+                    if Self.isRasterImageFile(fileURL) {
+                        migrateSingleFile(from: oldNestedPath, to: newNestedPath)
+                    } else {
+                        FileExistenceCache.shared.invalidate(atPath: oldNestedPath)
+                        FileExistenceCache.shared.markExisting(atPath: newNestedPath)
+                    }
+                }
+            }
+            FileExistenceCache.shared.invalidate(atPath: oldCanonical)
+            FileExistenceCache.shared.markDirectory(atPath: newCanonical)
+        } else {
+            migrateSingleFile(from: oldCanonical, to: newCanonical)
+        }
+    }
+
     func clearMemoryHints() {
         existenceCache.removeAllObjects()
     }

@@ -1739,10 +1739,8 @@ final class MediaExploreViewModel: ObservableObject {
         }
 
         let workshopID = String(item.id.dropFirst("workshop_".count))
-        // VSThemes / 本地优先：已有完整本地包直接复用，不打 Steam。
-        let localRoot = DownloadPathManager.shared.mediaFolderURL
-            .appendingPathComponent("workshop_\(workshopID)", isDirectory: true)
-        if FileManager.default.fileExists(atPath: localRoot.appendingPathComponent("project.json").path) {
+        // VSThemes / 本地优先：先查下载记录与重命名目录，已有完整本地包直接复用，不打 Steam。
+        if let localRoot = findLocalWorkshopContentPath(for: item) {
             mediaLibrary.recordDownload(item: item, localFileURL: localRoot, folderID: folderID)
             return localRoot
         }
@@ -1912,113 +1910,151 @@ final class MediaExploreViewModel: ObservableObject {
         return nil
     }
 
+    /// 从候选路径解析 Workshop 视频文件；返回 `isNonVideoWorkshop == true` 表示已确认为 scene/web，不应继续兜底。
+    private func resolveWorkshopVideo(at path: URL, workshopID: String) -> (videoURL: URL?, isNonVideoWorkshop: Bool) {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else {
+            return (nil, false)
+        }
+        if isDir.boolValue {
+            let canonical = WorkshopService.canonicalWorkshopContentURL(for: workshopID, startingAt: path)
+            let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: canonical)
+            let rootContents = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil)
+            let hasPkgFile = rootContents?.contains(where: { $0.pathExtension.lowercased() == "pkg" }) ?? false
+            if hasPkgFile {
+                return (nil, true)
+            }
+            let contentType = determineWorkshopContentType(at: resolved)
+            if contentType == .scene || contentType == .web {
+                // scene / web 类型跳过（web 由 WKWebView daemon 渲染，自带预烘焙视频不应走视频路径）
+                return (nil, true)
+            }
+            return (findVideoFile(in: resolved), false)
+        } else if ["mp4", "mov", "m4v", "webm"].contains(path.pathExtension.lowercased()) {
+            return (path, false)
+        }
+        return (nil, false)
+    }
+
     /// 查找 Workshop 项本地已下载的视频文件（仅返回 video 类型的内容）
+    /// 优先级：1) MediaLibraryService 下载记录；2) WorkshopPathIdentity 重命名目录扫描；3) 默认 `workshop_<id>` 目录。
     private func findLocalWorkshopVideo(for item: MediaItem) -> URL? {
         guard item.id.hasPrefix("workshop_") else { return nil }
         let workshopID = String(item.id.dropFirst("workshop_".count))
         let fm = FileManager.default
-        let mediaFolder = downloadPathManager.mediaFolderURL
 
-        let candidatePaths = [
-            mediaFolder.appendingPathComponent("workshop_\(workshopID)/steamapps/workshop/content/431960/\(workshopID)"),
-            mediaFolder.appendingPathComponent("workshop_\(workshopID)")
-        ]
-
-        for path in candidatePaths {
-            guard fm.fileExists(atPath: path.path) else { continue }
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else { continue }
-
-            if isDir.boolValue {
-                let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: path)
-                let rootContents = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil)
-                let hasPkgFile = rootContents?.contains(where: { $0.pathExtension.lowercased() == "pkg" }) ?? false
-
-                // 如果有 .pkg 文件，这是 scene 类型，跳过
-                if hasPkgFile {
-                    continue
-                }
-
-                // 先检查 project.json 确定内容类型
-                let contentType = determineWorkshopContentType(at: resolved)
-                if contentType == .scene || contentType == .web {
-                    // scene / web 类型跳过（web 由 WKWebView daemon 渲染，
-                    // 自带预烘焙视频不应走视频路径）
-                    continue
-                }
-
-                // video 或 unknown 类型：查找视频文件
-                if let videoURL = findVideoFile(in: resolved) {
-                    return videoURL
-                }
-            } else if ["mp4", "mov", "webm"].contains(path.pathExtension.lowercased()) {
-                return path
+        // 1) 优先查下载记录（覆盖重命名后的目录/文件）
+        if let record = mediaLibrary.downloadRecord(for: item.id),
+           record.isActive,
+           !record.localFilePath.isEmpty,
+           fm.fileExists(atPath: record.localFilePath) {
+            let result = resolveWorkshopVideo(
+                at: URL(fileURLWithPath: record.localFilePath),
+                workshopID: workshopID
+            )
+            if let videoURL = result.videoURL {
+                return videoURL
+            }
+            if result.isNonVideoWorkshop {
+                return nil
             }
         }
 
-        // 回退到 MediaLibrary 记录
-        if let record = mediaLibrary.downloadRecords.first(where: { $0.item.id == item.id && $0.isActive }),
-           !record.localFilePath.isEmpty {
-            let recordedPath = URL(fileURLWithPath: record.localFilePath)
-            guard fm.fileExists(atPath: recordedPath.path) else { return nil }
-            var isDir: ObjCBool = false
-            fm.fileExists(atPath: recordedPath.path, isDirectory: &isDir)
-            if isDir.boolValue {
-                let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: recordedPath)
-                let rootContents = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil)
-                let hasPkgFile = rootContents?.contains(where: { $0.pathExtension.lowercased() == "pkg" }) ?? false
+        // 2) 通过 WorkshopPathIdentity 定位重命名目录（如 `雷电将军 [3741983456]`）
+        let mediaFolder = downloadPathManager.mediaFolderURL
+        if let matchedFolder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: workshopID
+        ) {
+            let result = resolveWorkshopVideo(at: matchedFolder, workshopID: workshopID)
+            if let videoURL = result.videoURL {
+                return videoURL
+            }
+            if result.isNonVideoWorkshop {
+                return nil
+            }
+        }
 
-                if hasPkgFile {
-                    return nil
-                }
-
-                let contentType = determineWorkshopContentType(at: resolved)
-                if contentType == .scene || contentType == .web {
-                    // scene / web 类型不应走视频路径（web 由 daemon 渲染）
-                    return nil
-                }
-                if let videoURL = findVideoFile(in: resolved) {
-                    return videoURL
-                }
-            } else if ["mp4", "mov", "webm"].contains(recordedPath.pathExtension.lowercased()) {
-                return recordedPath
+        // 3) 回退默认 `workshop_<id>` 命名
+        let fallbackPaths = [
+            mediaFolder.appendingPathComponent("workshop_\(workshopID)/steamapps/workshop/content/431960/\(workshopID)"),
+            mediaFolder.appendingPathComponent("workshop_\(workshopID)")
+        ]
+        for path in fallbackPaths {
+            let result = resolveWorkshopVideo(at: path, workshopID: workshopID)
+            if let videoURL = result.videoURL {
+                return videoURL
+            }
+            if result.isNonVideoWorkshop {
+                return nil
             }
         }
 
         return nil
     }
 
-    /// 查找 Workshop 项本地已下载的内容路径（用于 CLI 渲染）
+    private func resolveWorkshopContentRoot(at path: URL, workshopID: String) -> URL? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else { return nil }
+
+        if isDir.boolValue {
+            let canonical = WorkshopService.canonicalWorkshopContentURL(for: workshopID, startingAt: path)
+            let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: canonical)
+            // 检查是否有 .pkg 文件
+            if let contents = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil),
+               contents.contains(where: { $0.pathExtension.lowercased() == "pkg" }) {
+                return resolved
+            }
+            // 检查是否有 project.json
+            if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
+                return resolved
+            }
+            return nil
+        } else if path.pathExtension.lowercased() == "pkg" {
+            return path
+        }
+        return nil
+    }
+
+    /// 查找 Workshop 项本地已下载的内容路径（用于 CLI 渲染与本地优先复用）
+    /// 优先级：1) MediaLibraryService 下载记录；2) WorkshopPathIdentity 重命名目录扫描；3) 默认 `workshop_<id>` 目录。
     private func findLocalWorkshopContentPath(for item: MediaItem) -> URL? {
         guard item.id.hasPrefix("workshop_") else { return nil }
         let workshopID = String(item.id.dropFirst("workshop_".count))
         let fm = FileManager.default
-        let mediaFolder = downloadPathManager.mediaFolderURL
 
-        let candidatePaths = [
+        // 1) 优先查下载记录（覆盖重命名目录）
+        if let record = mediaLibrary.downloadRecord(for: item.id),
+           record.isActive,
+           !record.localFilePath.isEmpty,
+           fm.fileExists(atPath: record.localFilePath),
+           let resolved = resolveWorkshopContentRoot(
+               at: URL(fileURLWithPath: record.localFilePath),
+               workshopID: workshopID
+           ) {
+            return resolved
+        }
+
+        // 2) 通过 WorkshopPathIdentity 查找重命名目录
+        let mediaFolder = downloadPathManager.mediaFolderURL
+        if let matchedFolder = WorkshopPathIdentity.findWorkshopFolder(
+            in: mediaFolder,
+            matchingWorkshopID: workshopID
+        ),
+           let resolved = resolveWorkshopContentRoot(at: matchedFolder, workshopID: workshopID) {
+            return resolved
+        }
+
+        // 3) 回退默认 `workshop_<id>` 路径
+        let fallbackPaths = [
             mediaFolder.appendingPathComponent("workshop_\(workshopID)/steamapps/workshop/content/431960/\(workshopID)"),
             mediaFolder.appendingPathComponent("workshop_\(workshopID)")
         ]
-
-        for path in candidatePaths {
-            guard fm.fileExists(atPath: path.path) else { continue }
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else { continue }
-
-            if isDir.boolValue {
-                let resolved = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: path)
-                // 检查是否有 .pkg 文件
-                if let contents = try? fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil) {
-                    if contents.contains(where: { $0.pathExtension.lowercased() == "pkg" }) {
-                        return resolved
-                    }
-                }
-                // 检查是否有 project.json
-                if fm.fileExists(atPath: resolved.appendingPathComponent("project.json").path) {
-                    return resolved
-                }
-            } else if path.pathExtension.lowercased() == "pkg" {
-                return path
+        for path in fallbackPaths {
+            if let resolved = resolveWorkshopContentRoot(at: path, workshopID: workshopID) {
+                return resolved
             }
         }
 
@@ -2177,7 +2213,38 @@ final class MediaExploreViewModel: ObservableObject {
         let mediaExtensions: Set<String> = ["mp4", "webm", "mov", "m4v", "gif", "webp", "png", "jpg", "jpeg", "avif"]
         let fileExtension = mediaExtensions.contains(pathExtension) ? pathExtension : "mp4"
 
-        // 使用 DownloadPathManager 获取文件路径（包含路径检测）
+        // 先查 MediaLibraryService 下载记录（兼容重命名后的本地文件），命中且可读有效时直接复用，避免重下
+        if let existingRecord = mediaLibrary.downloadRecord(for: resolvedItem.id)
+            ?? (resolvedItem.id != item.id ? mediaLibrary.downloadRecord(for: item.id) : nil),
+           existingRecord.isActive,
+           !existingRecord.localFilePath.isEmpty {
+            let recordedURL = URL(fileURLWithPath: existingRecord.localFilePath)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: recordedURL.path, isDirectory: &isDir),
+               !isDir.boolValue {
+                if Self.localMediaFileLooksCorrupt(recordedURL) {
+                    print("[MediaExploreViewModel] Corrupt recorded media file detected, re-downloading: \(recordedURL.path)")
+                    try? FileManager.default.removeItem(at: recordedURL)
+                    FileExistenceCache.shared.invalidate(atPath: recordedURL.path)
+                    mediaLibrary.removeDownloadRecord(withID: existingRecord.item.id)
+                } else {
+                    print("[MediaExploreViewModel] Reusing recorded local media file: \(recordedURL.path)")
+                    if let taskID {
+                        updateDownloadProgress(taskID: taskID, progress: saveToDownloads ? 0.72 : 1.0)
+                    }
+                    if saveToDownloads {
+                        mediaLibrary.ensureDownloadRecord(
+                            item: resolvedItem,
+                            localFileURL: recordedURL,
+                            folderID: folderID
+                        )
+                    }
+                    return recordedURL
+                }
+            }
+        }
+
+        // 回退使用 DownloadPathManager 获取文件路径（包含 motionbgs-<slug>-... 默认命名检测）
         let fileLocation = downloadPathManager.locateMediaFile(
             slug: resolvedItem.slug,
             label: downloadOption.label,
@@ -3797,17 +3864,34 @@ final class MediaExploreViewModel: ObservableObject {
         guard item.id.hasPrefix("workshop_") else { return }
         let workshopID = String(item.id.dropFirst("workshop_".count))
         let bridge = WallpaperEngineXBridge.shared
+        let normalizedRecordedPath = mediaLibrary.downloadRecord(for: item.id)
+            .flatMap { $0.localFilePath.isEmpty ? nil : ($0.localFilePath as NSString).standardizingPath }
+
+        let matchesCurrentPath: (String) -> Bool = { candidatePath in
+            if candidatePath.contains(workshopID) || candidatePath.contains("workshop_\(workshopID)") {
+                return true
+            }
+            if let normalizedRecordedPath {
+                let normalizedCandidate = (candidatePath as NSString).standardizingPath
+                if normalizedCandidate == normalizedRecordedPath
+                    || normalizedCandidate.hasPrefix(normalizedRecordedPath + "/")
+                    || normalizedRecordedPath.hasPrefix(normalizedCandidate + "/") {
+                    return true
+                }
+            }
+            return false
+        }
 
         if bridge.isControllingExternalEngine,
            let path = bridge.currentWallpaperPathForDesign,
-           path.contains(workshopID) {
+           matchesCurrentPath(path) {
             bridge.stopWallpaper()
             return
         }
 
         // 本机视频路径命中 workshop 目录时也停掉
         if let currentURL = videoWallpaperManager.currentVideoURL,
-           currentURL.path.contains(workshopID) || currentURL.path.contains("workshop_\(workshopID)") {
+           matchesCurrentPath(currentURL.path) {
             videoWallpaperManager.stopWallpaper()
         }
     }
@@ -4147,12 +4231,44 @@ final class MediaExploreViewModel: ObservableObject {
 
     // MARK: - 同步 Steam 订阅
 
-    /// 同步已下载列表的 Workshop ID 集合
+    /// 同步已下载列表的 Workshop ID 集合（仅统计活跃下载记录）
     private var downloadedWorkshopIDs: Set<String> {
-        Set(mediaLibrary.downloadRecords.compactMap { record -> String? in
-            guard record.id.hasPrefix("workshop_") else { return nil }
-            return String(record.id.dropFirst("workshop_".count))
+        Set(mediaLibrary.downloadedItems.compactMap { record -> String? in
+            if record.item.id.hasPrefix("workshop_") {
+                return String(record.item.id.dropFirst("workshop_".count))
+            }
+            if record.id.hasPrefix("workshop_") {
+                return String(record.id.dropFirst("workshop_".count))
+            }
+            return nil
         })
+    }
+
+    /// 扫描 Media 目录中已落盘的 Workshop 目录 ID（兼容 `workshop_<id>` 与重命名后的 `<标题> [<id>]`）。
+    private func scanDiskDownloadedWorkshopIDs() -> Set<String> {
+        let fm = FileManager.default
+        let mediaURL = DownloadPathManager.shared.mediaFolderURL
+        var diskDownloadedIDs = Set<String>()
+        guard let contents = try? fm.contentsOfDirectory(
+            at: mediaURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: .skipsHiddenFiles
+        ) else {
+            return diskDownloadedIDs
+        }
+        for url in contents {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            let name = url.lastPathComponent
+            if let numericID = WorkshopPathIdentity.extractNumericWorkshopID(fromFolderName: name) {
+                diskDownloadedIDs.insert(numericID)
+            } else if name.hasPrefix("workshop_") {
+                diskDownloadedIDs.insert(String(name.dropFirst("workshop_".count)))
+            }
+        }
+        return diskDownloadedIDs
     }
 
     /// 获取已订阅但未下载的 Workshop 物品列表（用于 UI 选择）
@@ -4164,18 +4280,8 @@ final class MediaExploreViewModel: ObservableObject {
         // 从下载记录中提取已下载的 workshop ID
         let alreadyDownloaded = downloadedWorkshopIDs
 
-        // 同时扫描磁盘上已有的 workshop 目录，覆盖下载记录缺失或记录 ID 异常的情况
-        let fm = FileManager.default
-        let mediaURL = DownloadPathManager.shared.mediaFolderURL
-        var diskDownloadedIDs = Set<String>()
-        if let contents = try? fm.contentsOfDirectory(at: mediaURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-            for url in contents {
-                let name = url.lastPathComponent
-                guard name.hasPrefix("workshop_") else { continue }
-                let id = String(name.dropFirst("workshop_".count))
-                diskDownloadedIDs.insert(id)
-            }
-        }
+        // 同时扫描磁盘上已有的 workshop 目录（含重命名目录），覆盖下载记录缺失或记录 ID 异常的情况
+        let diskDownloadedIDs = scanDiskDownloadedWorkshopIDs()
 
         return subscribed.filter { item in
             guard !alreadyDownloaded.contains(item.id) else { return false }
@@ -4224,19 +4330,9 @@ final class MediaExploreViewModel: ObservableObject {
         let totalSubscribed = subscribed.count
         AppLogger.info(.media, "syncSubscribedWorkshopItems: found \(totalSubscribed) subscribed items")
 
-        // 2. 过滤出未下载的（下载记录 + 磁盘目录双重检查）
+        // 2. 过滤出未下载的（下载记录 + 磁盘重命名/默认目录双重检查）
         let alreadyDownloaded = downloadedWorkshopIDs
-        let fm = FileManager.default
-        let mediaURL = DownloadPathManager.shared.mediaFolderURL
-        var diskDownloadedIDs = Set<String>()
-        if let contents = try? fm.contentsOfDirectory(at: mediaURL, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) {
-            for url in contents {
-                let name = url.lastPathComponent
-                guard name.hasPrefix("workshop_") else { continue }
-                let id = String(name.dropFirst("workshop_".count))
-                diskDownloadedIDs.insert(id)
-            }
-        }
+        let diskDownloadedIDs = scanDiskDownloadedWorkshopIDs()
         let toDownload = subscribed.filter { item in
             guard !alreadyDownloaded.contains(item.id) else { return false }
             guard !diskDownloadedIDs.contains(item.id) else { return false }

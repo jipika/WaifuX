@@ -1193,6 +1193,145 @@ final class VideoOptimizationQueueService: ObservableObject {
         return planningVideoPaths.contains(path) || hasActiveInterpolation(videoURL: videoURL)
     }
 
+    /// 检查给定文件或目录路径下是否存在正在规划、排队或运行中的视频优化任务。
+    func isPathBusy(_ path: String) -> Bool {
+        let target = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard !target.isEmpty else { return false }
+        let targetPrefix = target.hasSuffix("/") ? target : target + "/"
+
+        func matches(_ candidatePath: String) -> Bool {
+            let standardized = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+            return standardized == target || standardized.hasPrefix(targetPrefix)
+        }
+
+        if planningVideoPaths.contains(where: matches) {
+            return true
+        }
+        return items.contains { item in
+            !item.isTerminalForCleanup && matches(item.videoURL.path)
+        }
+    }
+
+    /// 文件或 Workshop 目录重命名后，迁移所有按视频路径索引的优化记录：
+    /// 1. `VideoOptimizationRecordStore` 持久化 sidecar（含目录内嵌套视频）
+    /// 2. 补帧黑名单 / 完成记录（`frame_interpolation_blacklist_records_v1` / `completed`）及历史记录
+    /// 3. 内存 `sourceRestoreRequests` 与 `VideoOptimizationQueueCheckpointStore` 断点文件
+    func migrateVideoPath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let oldPrefix = oldCanonical.hasSuffix("/") ? oldCanonical : oldCanonical + "/"
+        func rewrittenPath(_ candidatePath: String) -> String? {
+            let standardized = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+            if standardized == oldCanonical {
+                return newCanonical
+            }
+            if standardized.hasPrefix(oldPrefix) {
+                let relativeSuffix = String(standardized.dropFirst(oldPrefix.count))
+                return URL(fileURLWithPath: newCanonical)
+                    .appendingPathComponent(relativeSuffix)
+                    .standardizedFileURL.path
+            }
+            return nil
+        }
+
+        // 1. 迁移 VideoOptimizationRecordStore sidecar（单文件或目录内全部嵌套视频）
+        VideoOptimizationRecordStore.shared.migratePath(
+            from: URL(fileURLWithPath: oldCanonical),
+            to: URL(fileURLWithPath: newCanonical)
+        )
+
+        // 2. 迁移黑名单与完成记录（内存 + 持久化 WaifuXPreferences）
+        ensureInterpolationRecordsLoaded()
+        func migrateRecords(_ records: [FrameInterpolationRecordItem]) -> (updated: [FrameInterpolationRecordItem], changed: Bool) {
+            var changed = false
+            var byID: [String: FrameInterpolationRecordItem] = [:]
+            for record in records {
+                let effectiveRecord: FrameInterpolationRecordItem
+                if let updatedPath = rewrittenPath(record.videoPath) {
+                    changed = true
+                    effectiveRecord = FrameInterpolationRecordItem(
+                        id: updatedPath,
+                        videoPath: updatedPath,
+                        title: record.title,
+                        targetFPS: record.targetFPS,
+                        recordedAt: record.recordedAt
+                    )
+                } else {
+                    effectiveRecord = record
+                }
+                if let existing = byID[effectiveRecord.id] {
+                    if effectiveRecord.recordedAt >= existing.recordedAt {
+                        byID[effectiveRecord.id] = effectiveRecord
+                    }
+                } else {
+                    byID[effectiveRecord.id] = effectiveRecord
+                }
+            }
+            let sorted = byID.values.sorted { $0.recordedAt > $1.recordedAt }
+            return (sorted, changed)
+        }
+
+        let blacklistedMigration = migrateRecords(blacklistedInterpolationItems)
+        let completedMigration = migrateRecords(completedInterpolationItems)
+        if blacklistedMigration.changed {
+            blacklistedInterpolationItems = blacklistedMigration.updated
+        }
+        if completedMigration.changed {
+            completedInterpolationItems = completedMigration.updated
+        }
+        if blacklistedMigration.changed || completedMigration.changed {
+            saveInterpolationRecords()
+        }
+
+        // 迁移优化历史记录
+        ensureHistoryLoaded()
+        var historyChanged = false
+        let updatedHistory = history.map { record -> VideoOptimizationHistoryRecord in
+            guard let updatedPath = rewrittenPath(record.videoPath) else { return record }
+            historyChanged = true
+            return VideoOptimizationHistoryRecord(
+                id: record.id,
+                videoPath: updatedPath,
+                title: record.title,
+                targetFPS: record.targetFPS,
+                source: record.source,
+                operations: record.operations,
+                completedOperations: record.completedOperations,
+                outcome: record.outcome,
+                message: record.message,
+                completedAt: record.completedAt
+            )
+        }
+        if historyChanged {
+            history = updatedHistory
+            if let data = try? JSONEncoder().encode(history) {
+                WaifuXPreferences.shared.set(data, forKey: Self.historyKey)
+            }
+        }
+
+        // 3. 迁移内存 sourceRestoreRequests 与持久化断点
+        var updatedRestoreRequests: [String: VideoOptimizationQueueCheckpointStore.SourceRestoreRequest] = [:]
+        var restoreChanged = false
+        for (key, request) in sourceRestoreRequests {
+            if let updatedPath = rewrittenPath(request.videoPath) ?? rewrittenPath(key) {
+                restoreChanged = true
+                updatedRestoreRequests[updatedPath] = request.replacingVideoPath(updatedPath)
+            } else {
+                updatedRestoreRequests[key] = request
+            }
+        }
+        if restoreChanged {
+            sourceRestoreRequests = updatedRestoreRequests
+        }
+
+        VideoOptimizationQueueCheckpointStore.shared.migrateVideoPath(
+            from: oldCanonical,
+            to: newCanonical
+        )
+    }
+
     func activeInterpolationTargetFPS(videoURL: URL) -> Int? {
         items
             .filter { item in

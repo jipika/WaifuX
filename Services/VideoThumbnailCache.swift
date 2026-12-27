@@ -1904,6 +1904,172 @@ final class VideoThumbnailCache {
         return false
     }
     
+    /// 单条视频文件或 Workshop 目录重命名后的即时缓存迁移。
+    ///
+    /// 同时覆盖三层磁盘缓存并同步更新内存缓存，确保重命名后列表与封面零闪烁、无需重新抽帧：
+    /// 1. `VideoThumbnails/list_<md5>.jpg`（含历史 `absoluteString.md5` / 裸 `path.md5` 键）
+    /// 2. `VideoThumbnails/poster_wallpaper_<md5>.jpg`
+    /// 3. `Covers/poster_wallpaper_<relativeKey.md5>.jpg`（及直接路径 MD5 变体）
+    func migrateSinglePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = Self.stablePathKey(for: URL(fileURLWithPath: oldPath))
+        let newCanonical = Self.stablePathKey(for: URL(fileURLWithPath: newPath))
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let lookupContext = Self.libraryLookupContext()
+        let coversDir: URL? = sceneCoversDirectory()
+            ?? (fileManager.fileExists(atPath: lookupContext.covers.path) ? lookupContext.covers : nil)
+        let rootPath: String? = sceneCoversDirectoryCache.rootPath
+            ?? lookupContext.root.standardizedFileURL.path
+
+        func relativeCoverKey(for standardizedPath: String) -> String {
+            guard let rootPath, !rootPath.isEmpty else { return standardizedPath }
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            guard standardizedPath.hasPrefix(prefix) else { return standardizedPath }
+            return "lib:" + String(standardizedPath.dropFirst(prefix.count))
+        }
+
+        @discardableResult
+        func moveCacheFile(from oldFile: URL, to newFile: URL, overwrite: Bool) -> Bool {
+            guard oldFile != newFile, fileManager.fileExists(atPath: oldFile.path) else { return false }
+            if !overwrite, fileManager.fileExists(atPath: newFile.path) {
+                return false
+            }
+            Self.ensureParentDirectory(of: newFile)
+            if overwrite, fileManager.fileExists(atPath: newFile.path) {
+                try? fileManager.removeItem(at: newFile)
+            }
+            var moved = false
+            do {
+                try fileManager.moveItem(at: oldFile, to: newFile)
+                moved = true
+            } catch {
+                if (try? fileManager.copyItem(at: oldFile, to: newFile)) != nil {
+                    try? fileManager.removeItem(at: oldFile)
+                    moved = true
+                }
+            }
+            if moved {
+                FileExistenceCache.shared.invalidate(atPath: oldFile.path)
+                FileExistenceCache.shared.markExisting(atPath: newFile.path)
+            }
+            return moved
+        }
+
+        func migrateVideoFile(from oldVideoPath: String, to newVideoPath: String) {
+            let oldKey = Self.stablePathKey(for: URL(fileURLWithPath: oldVideoPath))
+            let newKey = Self.stablePathKey(for: URL(fileURLWithPath: newVideoPath))
+            guard oldKey != newKey else { return }
+
+            let oldURL = URL(fileURLWithPath: oldKey)
+            let newURL = URL(fileURLWithPath: newKey)
+
+            // 1. VideoThumbnails/list_<md5>.jpg（及历史无前缀/absoluteString 键）
+            let oldList = cacheDirectory.appendingPathComponent("list_\(oldKey.md5).jpg")
+            let newList = cacheDirectory.appendingPathComponent("list_\(newKey.md5).jpg")
+            let movedPrimaryList = moveCacheFile(from: oldList, to: newList, overwrite: true)
+            for legacy in [
+                cacheDirectory.appendingPathComponent("\(oldURL.absoluteString.md5).jpg"),
+                cacheDirectory.appendingPathComponent("\(oldKey.md5).jpg"),
+                cacheDirectory.appendingPathComponent("\(URL(fileURLWithPath: oldVideoPath).absoluteString.md5).jpg")
+            ] {
+                _ = moveCacheFile(from: legacy, to: newList, overwrite: !movedPrimaryList)
+            }
+
+            // 2. VideoThumbnails/poster_wallpaper_<md5>.jpg
+            let oldCachePoster = cacheDirectory.appendingPathComponent("poster_wallpaper_\(oldKey.md5).jpg")
+            let newCachePoster = cacheDirectory.appendingPathComponent("poster_wallpaper_\(newKey.md5).jpg")
+            _ = moveCacheFile(from: oldCachePoster, to: newCachePoster, overwrite: true)
+
+            // 3. Covers/poster_wallpaper_<relativeKey.md5>.jpg（及直接路径 md5 变体）
+            if let coversDir {
+                let oldRelKey = relativeCoverKey(for: oldKey)
+                let newRelKey = relativeCoverKey(for: newKey)
+                let oldRelCover = coversDir.appendingPathComponent("poster_wallpaper_\(oldRelKey.md5).jpg")
+                let newRelCover = coversDir.appendingPathComponent("poster_wallpaper_\(newRelKey.md5).jpg")
+                let movedRelCover = moveCacheFile(from: oldRelCover, to: newRelCover, overwrite: true)
+
+                if oldRelKey != oldKey {
+                    let oldDirectCover = coversDir.appendingPathComponent("poster_wallpaper_\(oldKey.md5).jpg")
+                    let newDirectCover = coversDir.appendingPathComponent("poster_wallpaper_\(newKey.md5).jpg")
+                    if !movedRelCover && !fileManager.fileExists(atPath: newRelCover.path) {
+                        _ = moveCacheFile(from: oldDirectCover, to: newRelCover, overwrite: true)
+                    } else {
+                        _ = moveCacheFile(from: oldDirectCover, to: newDirectCover, overwrite: true)
+                    }
+                }
+            }
+
+            // 更新内存缓存（NSCache），转移旧图到新键并清理陈旧条目
+            let oldMemPathKey = oldKey as NSString
+            let newMemPathKey = newKey as NSString
+            let oldMemURLKey = oldURL.absoluteString as NSString
+            let newMemURLKey = newURL.absoluteString as NSString
+
+            let cachedByPath = memoryCache.object(forKey: oldMemPathKey)
+            let cachedByURL = memoryCache.object(forKey: oldMemURLKey)
+            memoryCache.removeObject(forKey: oldMemPathKey)
+            memoryCache.removeObject(forKey: oldMemURLKey)
+            if oldVideoPath != oldKey {
+                memoryCache.removeObject(forKey: oldVideoPath as NSString)
+            }
+
+            if let image = cachedByPath ?? cachedByURL {
+                let cost = max(Int((image.size.width * image.size.height * 4).rounded()), 1)
+                memoryCache.setObject(image, forKey: newMemPathKey, cost: cost)
+                memoryCache.setObject(image, forKey: newMemURLKey, cost: cost)
+            } else {
+                memoryCache.removeObject(forKey: newMemPathKey)
+                memoryCache.removeObject(forKey: newMemURLKey)
+            }
+
+            FileExistenceCache.shared.invalidate(atPath: oldKey)
+            if fileManager.fileExists(atPath: newKey) {
+                FileExistenceCache.shared.markExisting(atPath: newKey)
+            }
+        }
+
+        let videoExtensions: Set<String> = ["mp4", "mov", "webm", "m4v", "mkv", "avi", "flv", "wmv"]
+        var isDir: ObjCBool = false
+        if fileManager.fileExists(atPath: newCanonical, isDirectory: &isDir), isDir.boolValue {
+            let newDirURL = URL(fileURLWithPath: newCanonical, isDirectory: true).standardizedFileURL
+            let newDirPrefix = newDirURL.path.hasSuffix("/") ? newDirURL.path : newDirURL.path + "/"
+            let resolvedNewDirPath = newDirURL.resolvingSymlinksInPath().path
+            let resolvedNewDirPrefix = resolvedNewDirPath.hasSuffix("/") ? resolvedNewDirPath : resolvedNewDirPath + "/"
+
+            if let enumerator = fileManager.enumerator(
+                at: newDirURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    guard videoExtensions.contains(fileURL.pathExtension.lowercased()) else { continue }
+                    let filePath = fileURL.standardizedFileURL.path
+                    let relativePath: String
+                    if filePath.hasPrefix(newDirPrefix) {
+                        relativePath = String(filePath.dropFirst(newDirPrefix.count))
+                    } else if filePath.hasPrefix(resolvedNewDirPrefix) {
+                        relativePath = String(filePath.dropFirst(resolvedNewDirPrefix.count))
+                    } else {
+                        continue
+                    }
+                    let oldNestedPath = URL(fileURLWithPath: oldCanonical)
+                        .appendingPathComponent(relativePath)
+                        .standardizedFileURL.path
+                    let newNestedPath = URL(fileURLWithPath: newCanonical)
+                        .appendingPathComponent(relativePath)
+                        .standardizedFileURL.path
+                    migrateVideoFile(from: oldNestedPath, to: newNestedPath)
+                }
+            }
+            WorkshopLibraryPreviewCache.shared.invalidate(path: oldCanonical)
+            WorkshopLibraryPreviewCache.shared.invalidate(path: newCanonical)
+            FileExistenceCache.shared.invalidate(atPath: oldCanonical)
+            FileExistenceCache.shared.markDirectory(atPath: newCanonical)
+        } else {
+            migrateVideoFile(from: oldCanonical, to: newCanonical)
+        }
+    }
+
     /// 迁移缓存键：将旧路径对应的缓存文件重命名为新路径对应的缓存文件名。
     /// 遍历所有下载记录中的视频文件，计算旧/新 MD5 缓存键并执行重命名。
     func migrateCacheKeys(fromOldPrefix oldPrefix: String, toNewPrefix newPrefix: String) {

@@ -174,6 +174,72 @@ final class LibraryMediaThumbnailCache {
         noteChange(itemID: itemID)
     }
 
+    /// 库内壁纸文件或 Workshop 目录重命名后，清理旧/新路径相关的缩略图请求、在途任务、
+    /// Workshop 预览元数据缓存及文件存在性缓存，并通知列表刷新对应条目。
+    func invalidateForRename(itemID: String, oldPath: String, newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        let oldPrefix = oldCanonical.hasSuffix("/") ? oldCanonical : oldCanonical + "/"
+        let newPrefix = newCanonical.hasSuffix("/") ? newCanonical : newCanonical + "/"
+
+        func matchesURL(_ url: URL?) -> Bool {
+            guard let url, url.isFileURL else { return false }
+            let path = url.standardizedFileURL.path
+            if !oldCanonical.isEmpty && (path == oldCanonical || path.hasPrefix(oldPrefix)) {
+                return true
+            }
+            if !newCanonical.isEmpty && (path == newCanonical || path.hasPrefix(newPrefix)) {
+                return true
+            }
+            return false
+        }
+
+        func matchesRequest(_ key: LibraryThumbnailLookupRequest) -> Bool {
+            key.itemID == itemID
+                || matchesURL(key.localFileURL)
+                || matchesURL(key.bakedVideoURL)
+        }
+
+        var affectedItemIDs: Set<String> = []
+        if !itemID.isEmpty {
+            affectedItemIDs.insert(itemID)
+        }
+
+        for key in Array(entries.keys) where matchesRequest(key) {
+            affectedItemIDs.insert(key.itemID)
+            entries.removeValue(forKey: key)
+        }
+        for key in Array(flights.keys) where matchesRequest(key) {
+            affectedItemIDs.insert(key.itemID)
+            flights.removeValue(forKey: key)?.task.cancel()
+        }
+
+        for path in Set([oldPath, oldCanonical, newPath, newCanonical]) where !path.isEmpty {
+            WorkshopLibraryPreviewCache.shared.invalidate(path: path)
+            FileExistenceCache.shared.invalidate(atPath: path)
+        }
+
+        var isDir: ObjCBool = false
+        if !newCanonical.isEmpty,
+           FileManager.default.fileExists(atPath: newCanonical, isDirectory: &isDir) {
+            if isDir.boolValue {
+                FileExistenceCache.shared.markDirectory(atPath: newCanonical)
+                let resolvedRoot = WorkshopService.resolveWallpaperEngineProjectRoot(
+                    startingAt: URL(fileURLWithPath: newCanonical, isDirectory: true)
+                ).standardizedFileURL.path
+                if resolvedRoot != newCanonical {
+                    WorkshopLibraryPreviewCache.shared.invalidate(path: resolvedRoot)
+                }
+            } else {
+                FileExistenceCache.shared.markExisting(atPath: newCanonical)
+            }
+        }
+
+        for affectedID in affectedItemIDs {
+            noteChange(itemID: affectedID)
+        }
+    }
+
     func resumeVisibleWork() {
         NotificationCenter.default.post(name: .libraryMediaThumbnailWorkDidResume, object: nil)
     }

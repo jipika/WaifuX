@@ -1411,6 +1411,15 @@ final class BackgroundAgentRuntime {
                     folderID: a.optionalString("folderID"), scope: scope, fallback: fallback)
             }
             return [:]
+        case "library.media.rename":
+            let result = try await LibraryItemRenameService.shared.renameMedia(
+                itemID: try a.string("itemID"),
+                newTitle: try a.string("newTitle"),
+                renameLocalFile: a.bool("renameLocalFile")
+            )
+            libraryRevision &+= 1
+            schedulePublish()
+            return ["result": try JSONEncoder().encode(result)]
         case "library.media.repairDownloadPath0":
             try MediaLibraryService.shared.repairDownloadPath(itemID: try a.string("itemID"), newPath: try a.string("newPath"))
             return [:]
@@ -1470,6 +1479,15 @@ final class BackgroundAgentRuntime {
                     folderID: a.optionalString("folderID"), scope: scope, fallback: fallback)
             }
             return [:]
+        case "library.wallpaper.rename":
+            let result = try await LibraryItemRenameService.shared.renameWallpaper(
+                wallpaperID: try a.string("wallpaperID"),
+                newTitle: try a.string("newTitle"),
+                renameLocalFile: a.bool("renameLocalFile")
+            )
+            libraryRevision &+= 1
+            schedulePublish()
+            return ["result": try JSONEncoder().encode(result)]
         case "library.wallpaper.repairDownloadPath0":
             try WallpaperLibraryService.shared.repairDownloadPath(recordID: try a.string("recordID"), newPath: try a.string("newPath"))
             return [:]

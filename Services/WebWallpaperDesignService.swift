@@ -257,6 +257,73 @@ final class WebWallpaperDesignService {
         cacheTimestamps.removeAll()
     }
 
+    /// 静态入口：转发到单例，迁移 Web 壁纸设计覆盖目录与内存缓存。
+    static func migratePath(from oldPath: String, to newPath: String) {
+        shared.migratePath(from: oldPath, to: newPath)
+    }
+
+    /// 迁移壁纸路径对应的 Web 设计覆盖目录（`Designs/<sha256>/`）并更新内存属性缓存。
+    /// 幂等安全：路径未变化或源目录不存在时不修改磁盘状态。
+    func migratePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let oldDir = Self.designDirectoryURLOnDisk(for: oldCanonical)
+        let newDir = Self.designDirectoryURLOnDisk(for: newCanonical)
+        let fm = FileManager.default
+        if oldDir != newDir, fm.fileExists(atPath: oldDir.path) {
+            try? fm.createDirectory(at: newDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: newDir.path) {
+                try? fm.removeItem(at: newDir)
+            }
+            do {
+                try fm.moveItem(at: oldDir, to: newDir)
+            } catch {
+                if (try? fm.copyItem(at: oldDir, to: newDir)) != nil {
+                    try? fm.removeItem(at: oldDir)
+                }
+            }
+        }
+
+        // 更新内存缓存：转移匹配旧路径的条目，并清理新路径上的过期负缓存
+        var migratedValue: Bool?
+        var migratedTimestamp: Date?
+        let matchingOldKeys = editablePropertiesCache.keys.filter { key in
+            key == oldPath
+                || key == oldCanonical
+                || URL(fileURLWithPath: key).standardizedFileURL.path == oldCanonical
+        }
+        for key in matchingOldKeys {
+            if migratedValue == nil {
+                migratedValue = editablePropertiesCache[key]
+                migratedTimestamp = cacheTimestamps[key]
+            }
+            editablePropertiesCache.removeValue(forKey: key)
+            cacheTimestamps.removeValue(forKey: key)
+        }
+
+        let staleNewKeys = editablePropertiesCache.keys.filter { key in
+            key == newPath
+                || key == newCanonical
+                || URL(fileURLWithPath: key).standardizedFileURL.path == newCanonical
+        }
+        for key in staleNewKeys {
+            editablePropertiesCache.removeValue(forKey: key)
+            cacheTimestamps.removeValue(forKey: key)
+        }
+
+        if let value = migratedValue {
+            let timestamp = migratedTimestamp ?? Date()
+            editablePropertiesCache[newCanonical] = value
+            cacheTimestamps[newCanonical] = timestamp
+            if newPath != newCanonical {
+                editablePropertiesCache[newPath] = value
+                cacheTimestamps[newPath] = timestamp
+            }
+        }
+    }
+
     /// 解析 project.json 路径并验证类型（单次读取 JSON）
     private func resolveProjectAndLoadJSON(for wallpaperPath: String) throws -> (projectURL: URL, json: [String: Any]) {
         try Self.resolveProjectAndLoadJSONFromDisk(for: wallpaperPath)
@@ -542,8 +609,8 @@ final class WebWallpaperDesignService {
     }
 
     private nonisolated static func loadOverridesFromDisk(for wallpaperPath: String) -> [String: WebWallpaperPropertyValue] {
-        guard let fileURL = try? designDirectoryOnDisk(for: wallpaperPath).appendingPathComponent("design.json"),
-              FileManager.default.fileExists(atPath: fileURL.path),
+        let fileURL = designDirectoryURLOnDisk(for: wallpaperPath).appendingPathComponent("design.json")
+        guard FileManager.default.fileExists(atPath: fileURL.path),
               let data = try? Data(contentsOf: fileURL),
               let decoded = try? JSONDecoder().decode([String: WebWallpaperPropertyValue].self, from: data) else {
             return [:]
@@ -583,12 +650,16 @@ final class WebWallpaperDesignService {
         }
     }
 
-    private nonisolated static func designDirectoryOnDisk(for wallpaperPath: String) throws -> URL {
+    private nonisolated static func designDirectoryURLOnDisk(for wallpaperPath: String) -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let baseURL = (appSupport ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support"))
+        return (appSupport ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support"))
             .appendingPathComponent("WaifuX")
             .appendingPathComponent("Designs")
             .appendingPathComponent(Self.wallpaperHash(for: wallpaperPath), isDirectory: true)
+    }
+
+    private nonisolated static func designDirectoryOnDisk(for wallpaperPath: String) throws -> URL {
+        let baseURL = designDirectoryURLOnDisk(for: wallpaperPath)
         try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
         return baseURL
     }

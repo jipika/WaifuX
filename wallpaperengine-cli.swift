@@ -553,16 +553,82 @@ private func resolveWallpaperDependencyPath(from contentDir: URL, dependencyID: 
     guard !dependencyID.isEmpty,
           dependencyID.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
     let fm = FileManager.default
-    var visited: Set<String> = []
+    var visitedRelaxed: Set<String> = []
+    var visitedStrict: Set<String> = []
 
-    func installedProject(at candidate: URL) -> URL? {
+    func workshopURLMatchesDependencyID(_ rawURL: String) -> Bool {
+        if let components = URLComponents(string: rawURL),
+           let items = components.queryItems,
+           items.contains(where: { $0.name.lowercased() == "id" && $0.value == dependencyID }) {
+            return true
+        }
+        let needle = "id=\(dependencyID)"
+        var searchStart = rawURL.startIndex
+        while let range = rawURL.range(of: needle, range: searchStart..<rawURL.endIndex) {
+            let after = range.upperBound
+            let boundaryAfter: Bool = {
+                if after == rawURL.endIndex { return true }
+                let ch = rawURL[after]
+                return !(ch >= "0" && ch <= "9")
+            }()
+            let boundaryBefore: Bool = {
+                if range.lowerBound == rawURL.startIndex { return true }
+                let prev = rawURL[rawURL.index(before: range.lowerBound)]
+                return prev == "?" || prev == "&" || prev == "#"
+            }()
+            if boundaryBefore && boundaryAfter {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    func extractedWorkshopID(from json: [String: Any]) -> String? {
+        if let str = json["workshopid"] as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        } else if let num = json["workshopid"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() {
+            return num.stringValue
+        } else if let intVal = json["workshopid"] as? Int {
+            return String(intVal)
+        }
+        return nil
+    }
+
+    func projectMatchesDependencyID(_ json: [String: Any], requireExplicitMatch: Bool) -> Bool {
+        if let projectID = extractedWorkshopID(from: json) {
+            return projectID == dependencyID
+        }
+        if let urlStr = json["workshopurl"] as? String,
+           workshopURLMatchesDependencyID(urlStr) {
+            return true
+        }
+        return !requireExplicitMatch
+    }
+
+    func nameMatchesDependencySuffix(_ name: String) -> Bool {
+        if name.hasSuffix(" [\(dependencyID)]")
+            || name.contains(" [\(dependencyID)] (")
+            || name.hasSuffix(" [workshop_\(dependencyID)]")
+            || name.contains(" [workshop_\(dependencyID)] (") {
+            return true
+        }
+        return false
+    }
+
+    func installedProject(at candidate: URL, requireExplicitMatch: Bool = false) -> URL? {
         var root = candidate.standardizedFileURL
         // Only descend an unambiguous wrapper chain, never pick another project's
         // alphabetically first directory out of a shared download container.
         for _ in 0..<8 {
             guard !root.pathComponents.contains(".staging"),
-                  !root.resolvingSymlinksInPath().pathComponents.contains(".staging"),
-                  visited.insert(root.path).inserted,
+                  !root.resolvingSymlinksInPath().pathComponents.contains(".staging") else { return nil }
+            let inserted = requireExplicitMatch
+                ? visitedStrict.insert(root.path).inserted
+                : visitedRelaxed.insert(root.path).inserted
+            guard inserted,
                   (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
             let project = root.appendingPathComponent("project.json")
             if fm.fileExists(atPath: project.path) {
@@ -570,8 +636,7 @@ private func resolveWallpaperDependencyPath(from contentDir: URL, dependencyID: 
                       (try? project.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
                       let data = try? Data(contentsOf: project),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-                if let projectID = json["workshopid"] as? String,
-                   !projectID.isEmpty, projectID != dependencyID { return nil }
+                guard projectMatchesDependencyID(json, requireExplicitMatch: requireExplicitMatch) else { return nil }
                 return root
             }
             guard let entries = try? fm.contentsOfDirectory(
@@ -586,13 +651,35 @@ private func resolveWallpaperDependencyPath(from contentDir: URL, dependencyID: 
         return nil
     }
 
-    var ancestor = contentDir.standardizedFileURL
-    guard !ancestor.pathComponents.contains(".staging"),
-          !ancestor.resolvingSymlinksInPath().pathComponents.contains(".staging") else { return nil }
+    func resolveInContainer(_ container: URL, requireExplicitMatch: Bool) -> URL? {
+        let candidates = [
+            container.appendingPathComponent(dependencyID),
+            container.appendingPathComponent("steamapps/workshop/content/431960/\(dependencyID)"),
+            container
+        ]
+        for candidate in candidates {
+            if let project = installedProject(at: candidate, requireExplicitMatch: requireExplicitMatch) {
+                return project
+            }
+        }
+        return nil
+    }
+
+    let standardizedContentDir = contentDir.standardizedFileURL
+    guard !standardizedContentDir.pathComponents.contains(".staging"),
+          !standardizedContentDir.resolvingSymlinksInPath().pathComponents.contains(".staging") else { return nil }
+
+    var ancestors: [URL] = []
+    var cursor = standardizedContentDir
     for _ in 0..<10 {
-        let parent = ancestor.deletingLastPathComponent()
-        if parent == ancestor { break }
-        ancestor = parent
+        let parent = cursor.deletingLastPathComponent()
+        if parent == cursor { break }
+        cursor = parent
+        ancestors.append(cursor)
+    }
+
+    // Pass 1: Fast exact name checks (`<id>`, `workshop_<id>`, Steam layout)
+    for ancestor in ancestors {
         let container = ancestor.appendingPathComponent("workshop_\(dependencyID)")
         // Exact roots before wrappers. Covers Media/workshop_ID/ID, legacy Steam
         // downloads, direct numeric siblings, and flattened local imports.
@@ -604,9 +691,65 @@ private func resolveWallpaperDependencyPath(from contentDir: URL, dependencyID: 
             container
         ]
         for candidate in candidates {
-            if let project = installedProject(at: candidate) { return project }
+            if let project = installedProject(at: candidate, requireExplicitMatch: false) { return project }
         }
     }
+
+    // Pass 2: Fast sibling directory suffix checks (`... [ID]`, `... [ID] (2)`, `... [workshop_ID]`)
+    for ancestor in ancestors {
+        guard let entries = try? fm.contentsOfDirectory(
+            at: ancestor, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { continue }
+        let matchedSiblings = entries
+            .filter { entry in
+                guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                    return false
+                }
+                return nameMatchesDependencySuffix(entry.lastPathComponent)
+            }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        for sibling in matchedSiblings {
+            if let project = resolveInContainer(sibling, requireExplicitMatch: false) {
+                return project
+            }
+        }
+    }
+
+    // Pass 3: Secondary fallback — scan sibling directories' project.json metadata
+    // (`workshopid` string/int or `workshopurl` containing `id=<dependencyID>`).
+    let skippedSystemRoots: Set<String> = ["/", "/Volumes", "/Users", "/System", "/Applications", "/Library", "/private"]
+    for ancestor in ancestors {
+        guard !skippedSystemRoots.contains(ancestor.path) else { continue }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: ancestor, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        ) else { continue }
+        let siblingDirs = entries
+            .filter { entry in
+                guard (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                    return false
+                }
+                let name = entry.lastPathComponent
+                return name != ".staging" && !name.hasPrefix(".")
+            }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        for sibling in siblingDirs {
+            // Fast direct Steam subpath check before generic wrapper descent
+            let steamSubdir = sibling.appendingPathComponent("steamapps/workshop/content/431960/\(dependencyID)")
+            if fm.fileExists(atPath: steamSubdir.path),
+               let project = installedProject(at: steamSubdir, requireExplicitMatch: true) {
+                return project
+            }
+            let directNumericSubdir = sibling.appendingPathComponent(dependencyID)
+            if fm.fileExists(atPath: directNumericSubdir.path),
+               let project = installedProject(at: directNumericSubdir, requireExplicitMatch: true) {
+                return project
+            }
+            if let project = installedProject(at: sibling, requireExplicitMatch: true) {
+                return project
+            }
+        }
+    }
+
     return nil
 }
 

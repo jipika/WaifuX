@@ -2,23 +2,51 @@ import AppKit
 import Foundation
 import Combine
 
-/// 只把与记录 ID、已知下载布局匹配的目录视为可整体删除的 Workshop 下载。
+/// 只把与记录 ID、已知下载布局匹配的目录视为可整体删除或外层重命名的 Workshop 下载。
 /// 不按任意祖先的 `workshop_` 前缀扩张删除范围（自定义库目录也可能使用该前缀）。
 enum WorkshopDownloadDeletion {
     static func rootDirectory(for path: String, itemID: String) -> String? {
         guard path.hasPrefix("/"), itemID.hasPrefix("workshop_") else { return nil }
-        let workshopID = String(itemID.dropFirst("workshop_".count))
-        guard !workshopID.isEmpty,
-              workshopID.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
+        let workshopSlug = String(itemID.dropFirst("workshop_".count))
+        guard !workshopSlug.isEmpty else { return nil }
 
+        let isNumericWorkshopID = workshopSlug.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
         let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        for index in components.indices.reversed() where components[index] == itemID {
+        let legacyContent = ["steamapps", "workshop", "content", "431960", workshopSlug]
+
+        for index in components.indices.reversed() {
+            let component = components[index]
+            guard index > 0,
+                  component != "/",
+                  component != "Media",
+                  WorkshopPathIdentity.folderName(component, matchesItemID: itemID) else {
+                continue
+            }
+
+            let candidatePath = NSString.path(withComponents: Array(components.prefix(index + 1)))
             let relative = Array(components.dropFirst(index + 1))
-            let legacyContent = ["steamapps", "workshop", "content", "431960", workshopID]
-            // Steam 服务：workshop_<id>/<id>/…；旧 steamcmd：workshop_<id>/steamapps/…/<id>/…。
-            // 记录也可能直接指向外层下载目录。
-            if relative.isEmpty || relative.first == workshopID || relative.starts(with: legacyContent) {
-                return NSString.path(withComponents: Array(components.prefix(index + 1)))
+
+            // 1. 记录直接指向外层目录（旧 workshop_<slug> 或重命名后的 `标题 [<id>]`）
+            if relative.isEmpty {
+                return candidatePath
+            }
+            // 2. 已知 Steam 目录布局：`<outer>/<id>/…` 或 `<outer>/steamapps/workshop/content/431960/<id>/…`
+            if isNumericWorkshopID && (relative.first == workshopSlug || relative.starts(with: legacyContent)) {
+                return candidatePath
+            }
+            // 3. 位于 `Media/` 下的直接子目录且自身或其解析工程根包含 `project.json`
+            //    （支持本地导入的 `workshop_<slug>` 与扁平布局的 Workshop 工程）
+            if components[index - 1] == "Media" {
+                let candidateURL = URL(fileURLWithPath: candidatePath, isDirectory: true)
+                let directProject = candidateURL.appendingPathComponent("project.json").path
+                if FileManager.default.fileExists(atPath: directProject) {
+                    return candidatePath
+                }
+                let resolvedRoot = WorkshopService.resolveWallpaperEngineProjectRoot(startingAt: candidateURL)
+                let resolvedProject = resolvedRoot.appendingPathComponent("project.json").path
+                if FileManager.default.fileExists(atPath: resolvedProject) {
+                    return candidatePath
+                }
             }
         }
         return nil
@@ -326,9 +354,18 @@ final class MediaLibraryService: ObservableObject {
 
         let targetFolderID = Self.normalizedFolderID(folderID)
         var persistedItem = item
+        if let downloadIndex = downloadRecords.firstIndex(where: { $0.item.id == item.id }) {
+            persistedItem = persistedItem.preservingPersistedMetadata(from: downloadRecords[downloadIndex].item)
+        }
+        if let favoriteIndex = favoriteRecords.firstIndex(where: { $0.item.id == item.id }) {
+            persistedItem = persistedItem.preservingPersistedMetadata(from: favoriteRecords[favoriteIndex].item)
+        }
+        if let recentIndex = recentItems.firstIndex(where: { $0.id == item.id }) {
+            persistedItem = persistedItem.preservingPersistedMetadata(from: recentItems[recentIndex])
+        }
+
         if let index = downloadRecords.firstIndex(where: { $0.item.id == item.id }) {
             let wasDeleted = downloadRecords[index].metadata.isDeleted
-            persistedItem = item.preservingPersistedMetadata(from: downloadRecords[index].item)
             downloadRecords[index].item = persistedItem
             downloadRecords[index].localFilePath = localFileURL.path
             downloadRecords[index].downloadedAt = .now
@@ -487,17 +524,28 @@ final class MediaLibraryService: ObservableObject {
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
 
+            let extractedWorkshopSlug = isDirectory.boolValue
+                ? WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: url.lastPathComponent)
+                : nil
+
             if isDirectory.boolValue,
-               url.lastPathComponent.hasPrefix("workshop_"),
-               let record = downloadRecords.first(where: { $0.item.id == url.lastPathComponent }) {
-                restoreDownloadRecord(recordID: record.item.id, localFileURL: url)
-                attachRecoveredBakeArtifactIfNeeded(itemID: record.item.id)
-                restored += 1
-                continue
+               let extractedWorkshopSlug {
+                let candidateID = "workshop_\(extractedWorkshopSlug)"
+                if let record = downloadRecords.first(where: {
+                    $0.item.id == candidateID
+                        || $0.item.id == url.lastPathComponent
+                        || WorkshopPathIdentity.folderName(url.lastPathComponent, matchesItemID: $0.item.id)
+                }) {
+                    restoreDownloadRecord(recordID: record.item.id, localFileURL: url)
+                    attachRecoveredBakeArtifactIfNeeded(itemID: record.item.id)
+                    restored += 1
+                    continue
+                }
             }
 
             let item: MediaItem?
-            if isDirectory.boolValue, url.lastPathComponent.hasPrefix("workshop_") {
+            if isDirectory.boolValue,
+               extractedWorkshopSlug != nil || url.lastPathComponent.hasPrefix("workshop_") {
                 item = recoveredWorkshopItem(at: url)
             } else if !isDirectory.boolValue, Self.recoverableVideoExtensions.contains(url.pathExtension.lowercased()) {
                 item = recoveredVideoItem(at: url)
@@ -537,8 +585,29 @@ final class MediaLibraryService: ObservableObject {
             return nil
         }
 
-        let slug = directoryURL.lastPathComponent
-        let workshopID = String(slug.dropFirst("workshop_".count))
+        let slug: String = {
+            if let extracted = WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: directoryURL.lastPathComponent),
+               !extracted.isEmpty {
+                return "workshop_\(extracted)"
+            }
+            if let rawWorkshopID = project["workshopid"] {
+                let parsed: String
+                if let str = rawWorkshopID as? String {
+                    parsed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if let num = rawWorkshopID as? NSNumber {
+                    parsed = num.stringValue
+                } else {
+                    parsed = ""
+                }
+                if !parsed.isEmpty {
+                    return parsed.hasPrefix("workshop_") ? parsed : "workshop_\(parsed)"
+                }
+            }
+            return directoryURL.lastPathComponent
+        }()
+        let workshopID = slug.hasPrefix("workshop_")
+            ? String(slug.dropFirst("workshop_".count))
+            : slug
         let hasSteamID = !workshopID.isEmpty && workshopID.allSatisfy(\.isNumber)
         let title = (project["title"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1073,6 +1142,267 @@ final class MediaLibraryService: ObservableObject {
             syncDlIndex()
             downloadRecords = Array(downloadRecords)
         }
+    }
+
+    /// 仅由 `LibraryItemRenameService` 在 Helper / 单进程内调用的原子持久化入口。
+    /// 更新所有匹配记录的自定义标题与路径前缀，并同步烘焙产物的 `analysisId` 防止误判失效。
+    @discardableResult
+    func applyRenamePersistence(
+        itemID: String,
+        newTitle: String,
+        oldRootPath: String?,
+        newRootPath: String?,
+        updatedSceneAnalysisID: UUID?,
+        updatedWebAnalysisID: UUID?,
+        updatedContentRootPath: String?
+    ) throws -> Bool {
+        let matchingDownloadIndices = downloadRecords.indices.filter {
+            downloadRecords[$0].item.id == itemID && downloadRecords[$0].isActive
+        }
+        let matchingFavoriteIndices = favoriteRecords.indices.filter {
+            favoriteRecords[$0].item.id == itemID && favoriteRecords[$0].isActive
+        }
+        let matchingRecentIndices = recentItems.indices.filter {
+            recentItems[$0].id == itemID
+        }
+
+        guard !matchingDownloadIndices.isEmpty
+                || !matchingFavoriteIndices.isEmpty
+                || !matchingRecentIndices.isEmpty else {
+            return false
+        }
+
+        let previousDownloads = downloadRecords
+        let previousFavorites = favoriteRecords
+        let previousRecents = recentItems
+
+        let pathDidChange = oldRootPath != nil && newRootPath != nil && oldRootPath != newRootPath
+        var invalidatedPaths = Set<String>()
+        var existingNewPaths = Set<String>()
+
+        if let oldRootPath, !oldRootPath.isEmpty { invalidatedPaths.insert(oldRootPath) }
+        if let newRootPath, !newRootPath.isEmpty {
+            invalidatedPaths.insert(newRootPath)
+            existingNewPaths.insert(newRootPath)
+        }
+
+        for index in matchingDownloadIndices {
+            var record = downloadRecords[index]
+            record.item = Self.rewritingItemForRename(
+                record.item,
+                newTitle: newTitle,
+                oldRootPath: pathDidChange ? oldRootPath : nil,
+                newRootPath: pathDidChange ? newRootPath : nil
+            )
+
+            if pathDidChange, let oldRootPath, let newRootPath {
+                invalidatedPaths.insert(record.localFilePath)
+                if let rewrittenPath = WorkshopPathIdentity.replacingPathPrefix(
+                    record.localFilePath,
+                    from: oldRootPath,
+                    to: newRootPath
+                ) {
+                    record.localFilePath = rewrittenPath
+                    invalidatedPaths.insert(rewrittenPath)
+                    existingNewPaths.insert(rewrittenPath)
+                }
+            }
+
+            if var eligibility = record.sceneBakeEligibility {
+                if let updatedContentRootPath, !updatedContentRootPath.isEmpty {
+                    eligibility.contentRootPath = updatedContentRootPath
+                } else if pathDidChange, let oldRootPath, let newRootPath,
+                          let rewrittenRoot = WorkshopPathIdentity.replacingPathPrefix(
+                              eligibility.contentRootPath,
+                              from: oldRootPath,
+                              to: newRootPath
+                          ) {
+                    eligibility.contentRootPath = rewrittenRoot
+                }
+                if let updatedSceneAnalysisID {
+                    eligibility.analysisId = updatedSceneAnalysisID
+                }
+                record.sceneBakeEligibility = eligibility
+            }
+
+            if var artifact = record.sceneBakeArtifact {
+                let targetAnalysisID = (artifact.renderer == .wallpaperEngineWeb)
+                    ? updatedWebAnalysisID
+                    : updatedSceneAnalysisID
+                if let targetAnalysisID {
+                    artifact.analysisId = targetAnalysisID
+                    record.sceneBakeArtifact = artifact
+                }
+            }
+
+            if var bundle = record.timeBakeBundle {
+                var bundleChanged = false
+                for vIdx in bundle.variants.indices {
+                    if var art = bundle.variants[vIdx].artifact {
+                        let targetAnalysisID = (art.renderer == .wallpaperEngineWeb)
+                            ? updatedWebAnalysisID
+                            : updatedSceneAnalysisID
+                        if let targetAnalysisID {
+                            art.analysisId = targetAnalysisID
+                            bundle.variants[vIdx].artifact = art
+                            bundleChanged = true
+                        }
+                    }
+                }
+                if bundleChanged {
+                    record.timeBakeBundle = bundle
+                }
+            }
+
+            record.metadata.markLocalMutation(deleted: false)
+            downloadRecords[index] = record
+        }
+
+        for index in matchingFavoriteIndices {
+            favoriteRecords[index].item = Self.rewritingItemForRename(
+                favoriteRecords[index].item,
+                newTitle: newTitle,
+                oldRootPath: pathDidChange ? oldRootPath : nil,
+                newRootPath: pathDidChange ? newRootPath : nil
+            )
+            favoriteRecords[index].metadata.markLocalMutation(deleted: false)
+        }
+
+        for index in matchingRecentIndices {
+            recentItems[index] = Self.rewritingItemForRename(
+                recentItems[index],
+                newTitle: newTitle,
+                oldRootPath: pathDidChange ? oldRootPath : nil,
+                newRootPath: pathDidChange ? newRootPath : nil
+            )
+        }
+
+        var persistenceOK = true
+        if !matchingDownloadIndices.isEmpty {
+            for index in matchingDownloadIndices {
+                if !saveDlToCache(downloadRecords[index]) {
+                    persistenceOK = false
+                    break
+                }
+            }
+            if persistenceOK, !syncDlIndex() {
+                persistenceOK = false
+            }
+        }
+        if persistenceOK, !matchingFavoriteIndices.isEmpty {
+            for index in matchingFavoriteIndices {
+                if !saveFavToCache(favoriteRecords[index]) {
+                    persistenceOK = false
+                    break
+                }
+            }
+            if persistenceOK, !syncFavIndex() {
+                persistenceOK = false
+            }
+        }
+
+        guard persistenceOK else {
+            downloadRecords = previousDownloads
+            favoriteRecords = previousFavorites
+            recentItems = previousRecents
+            for index in matchingDownloadIndices {
+                _ = saveDlToCache(downloadRecords[index])
+            }
+            if !matchingDownloadIndices.isEmpty { _ = syncDlIndex() }
+            for index in matchingFavoriteIndices {
+                _ = saveFavToCache(favoriteRecords[index])
+            }
+            if !matchingFavoriteIndices.isEmpty { _ = syncFavIndex() }
+            throw NSError(
+                domain: "MediaLibraryService",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: t("保存媒体重命名记录失败")]
+            )
+        }
+
+        if !matchingRecentIndices.isEmpty {
+            persistRecents()
+        }
+
+        if pathDidChange {
+            for path in invalidatedPaths {
+                fileCache.invalidate(atPath: path)
+            }
+            if let oldRootPath, !oldRootPath.isEmpty {
+                fileCache.invalidateDirectory(oldRootPath)
+            }
+            for path in existingNewPaths {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+                    if isDir.boolValue {
+                        fileCache.markDirectory(atPath: path)
+                    } else {
+                        fileCache.markExisting(atPath: path)
+                    }
+                }
+            }
+        }
+
+        if !matchingDownloadIndices.isEmpty {
+            downloadRecords = Array(downloadRecords)
+        }
+        if !matchingFavoriteIndices.isEmpty {
+            favoriteRecords = Array(favoriteRecords)
+        }
+        if !matchingRecentIndices.isEmpty {
+            recentItems = Array(recentItems)
+        }
+        return true
+    }
+
+    private static func rewritingItemForRename(
+        _ item: MediaItem,
+        newTitle: String,
+        oldRootPath: String?,
+        newRootPath: String?
+    ) -> MediaItem {
+        let titled = item.applyingCustomTitle(newTitle)
+        guard let oldRootPath, let newRootPath, oldRootPath != newRootPath else {
+            return titled
+        }
+
+        func rewriteURL(_ url: URL) -> URL {
+            guard url.isFileURL,
+                  let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldRootPath, to: newRootPath) else {
+                return url
+            }
+            return URL(fileURLWithPath: updated)
+        }
+
+        return MediaItem(
+            slug: titled.slug,
+            title: titled.title,
+            pageURL: rewriteURL(titled.pageURL),
+            thumbnailURL: rewriteURL(titled.thumbnailURL),
+            resolutionLabel: titled.resolutionLabel,
+            collectionTitle: titled.collectionTitle,
+            summary: titled.summary,
+            previewVideoURL: titled.previewVideoURL.map(rewriteURL),
+            previewVideoFallbackURL: titled.previewVideoFallbackURL.map(rewriteURL),
+            posterURL: titled.posterURL.map(rewriteURL),
+            tags: titled.tags,
+            exactResolution: titled.exactResolution,
+            durationSeconds: titled.durationSeconds,
+            downloadOptions: titled.downloadOptions,
+            sourceName: titled.sourceName,
+            isAnimatedImage: titled.isAnimatedImage,
+            subscriptionCount: titled.subscriptionCount,
+            favoriteCount: titled.favoriteCount,
+            viewCount: titled.viewCount,
+            ratingScore: titled.ratingScore,
+            authorName: titled.authorName,
+            authorSteamID: titled.authorSteamID,
+            authorAvatarURL: titled.authorAvatarURL,
+            fileSize: titled.fileSize,
+            createdAt: titled.createdAt,
+            updatedAt: titled.updatedAt,
+            customTitle: titled.customTitle
+        )
     }
 
     /// 更新下载记录的本地文件路径
@@ -2136,6 +2466,24 @@ final class WallpaperLibraryService: ObservableObject {
         return url
     }
 
+    private static func preservingCustomTitle(_ incoming: Wallpaper, from existing: Wallpaper) -> Wallpaper {
+        let incomingCustom = incoming.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let incomingCustom, !incomingCustom.isEmpty {
+            var copy = incoming
+            copy.customTitle = incomingCustom
+            copy.title = incomingCustom
+            return copy
+        }
+        let existingCustom = existing.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existingCustom, !existingCustom.isEmpty {
+            var copy = incoming
+            copy.customTitle = existingCustom
+            copy.title = existingCustom
+            return copy
+        }
+        return incoming
+    }
+
     /// 登记下载记录。
     /// - Parameter folderID: 可选目标文件夹。传入时写入/覆盖归属；
     ///   不传时保留已有 folderID（避免二次 record 把作者批量下载归夹冲掉）。
@@ -2143,8 +2491,16 @@ final class WallpaperLibraryService: ObservableObject {
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("library.wallpaper.recordDownload0", ["wallpaper": try? JSONEncoder().encode(wallpaper), "fileURL": fileURL, "folderID": folderID]); return }
 
         let targetFolderID = Self.normalizedFolderID(folderID)
+        var persistedWallpaper = wallpaper
+        if let dlIndex = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
+            persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: downloadRecords[dlIndex].wallpaper)
+        }
+        if let favIndex = favoriteRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
+            persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: favoriteRecords[favIndex].wallpaper)
+        }
+
         if let index = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
-            downloadRecords[index].wallpaper = wallpaper
+            downloadRecords[index].wallpaper = persistedWallpaper
             downloadRecords[index].localFilePath = fileURL.path
             downloadRecords[index].downloadedAt = .now
             downloadRecords[index].metadata.markLocalMutation(deleted: false)
@@ -2155,7 +2511,7 @@ final class WallpaperLibraryService: ObservableObject {
         } else {
             downloadRecords.insert(
                 WallpaperDownloadRecord(
-                    wallpaper: wallpaper,
+                    wallpaper: persistedWallpaper,
                     localFilePath: fileURL.path,
                     folderID: targetFolderID
                 ),
@@ -2171,21 +2527,29 @@ final class WallpaperLibraryService: ObservableObject {
         if let record { saveDlToCache(record) }
         syncDlIndex()
         downloadRecords = Array(downloadRecords)
-        upsert(wallpaper)
+        upsert(persistedWallpaper)
     }
 
     func upsert(_ wallpaper: Wallpaper) {
         if BackgroundRuntimeRole.isRemoteUI { BackgroundRuntimeBridge.send("library.wallpaper.upsert0", ["wallpaper": try? JSONEncoder().encode(wallpaper)]); return }
 
+        var persistedWallpaper = wallpaper
         if let favoriteIndex = favoriteRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
-            favoriteRecords[favoriteIndex].wallpaper = wallpaper
+            persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: favoriteRecords[favoriteIndex].wallpaper)
+        }
+        if let downloadIndex = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
+            persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: downloadRecords[downloadIndex].wallpaper)
+        }
+
+        if let favoriteIndex = favoriteRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
+            favoriteRecords[favoriteIndex].wallpaper = persistedWallpaper
             saveFavToCache(favoriteRecords[favoriteIndex])
             syncFavIndex()
             favoriteRecords = Array(favoriteRecords)
         }
 
         if let downloadIndex = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
-            downloadRecords[downloadIndex].wallpaper = wallpaper
+            downloadRecords[downloadIndex].wallpaper = persistedWallpaper
             saveDlToCache(downloadRecords[downloadIndex])
             syncDlIndex()
             downloadRecords = Array(downloadRecords)
@@ -2200,13 +2564,24 @@ final class WallpaperLibraryService: ObservableObject {
         var downloadsChanged = false
 
         for wallpaper in wallpapers {
-            if let favoriteIndex = favoriteRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
-                favoriteRecords[favoriteIndex].wallpaper = wallpaper
+            var persistedWallpaper = wallpaper
+            let favoriteIndex = favoriteRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id })
+            let downloadIndex = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id })
+
+            if let favoriteIndex {
+                persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: favoriteRecords[favoriteIndex].wallpaper)
+            }
+            if let downloadIndex {
+                persistedWallpaper = Self.preservingCustomTitle(persistedWallpaper, from: downloadRecords[downloadIndex].wallpaper)
+            }
+
+            if let favoriteIndex {
+                favoriteRecords[favoriteIndex].wallpaper = persistedWallpaper
                 favoritesChanged = true
             }
 
-            if let downloadIndex = downloadRecords.firstIndex(where: { $0.wallpaper.id == wallpaper.id }) {
-                downloadRecords[downloadIndex].wallpaper = wallpaper
+            if let downloadIndex {
+                downloadRecords[downloadIndex].wallpaper = persistedWallpaper
                 downloadsChanged = true
             }
         }
@@ -2220,6 +2595,152 @@ final class WallpaperLibraryService: ObservableObject {
             rebuildDlCache()
             downloadRecords = Array(downloadRecords)
         }
+    }
+
+    /// 仅由 `LibraryItemRenameService` 在 Helper / 单进程内调用的原子持久化入口。
+    /// 更新所有匹配下载/收藏记录的自定义标题与路径引用，并标记云同步增量变更。
+    @discardableResult
+    func applyRenamePersistence(
+        wallpaperID: String,
+        newTitle: String,
+        oldPath: String?,
+        newPath: String?
+    ) throws -> Bool {
+        let matchingDownloadIndices = downloadRecords.indices.filter {
+            downloadRecords[$0].wallpaper.id == wallpaperID && downloadRecords[$0].isActive
+        }
+        let matchingFavoriteIndices = favoriteRecords.indices.filter {
+            favoriteRecords[$0].wallpaper.id == wallpaperID && favoriteRecords[$0].isActive
+        }
+
+        guard !matchingDownloadIndices.isEmpty || !matchingFavoriteIndices.isEmpty else {
+            return false
+        }
+
+        let previousDownloads = downloadRecords
+        let previousFavorites = favoriteRecords
+
+        let pathDidChange = oldPath != nil && newPath != nil && oldPath != newPath
+        var invalidatedPaths = Set<String>()
+        var existingNewPaths = Set<String>()
+
+        if let oldPath, !oldPath.isEmpty { invalidatedPaths.insert(oldPath) }
+        if let newPath, !newPath.isEmpty {
+            invalidatedPaths.insert(newPath)
+            existingNewPaths.insert(newPath)
+        }
+
+        func rewriteWallpaper(_ wallpaper: Wallpaper) -> Wallpaper {
+            var updated = wallpaper.applyingCustomTitle(newTitle)
+            if pathDidChange, let oldPath, let newPath {
+                if let rewritten = WorkshopPathIdentity.replacingFileURLPrefix(updated.url, from: oldPath, to: newPath) {
+                    updated.url = rewritten
+                }
+                if let rewritten = WorkshopPathIdentity.replacingFileURLPrefix(updated.path, from: oldPath, to: newPath) {
+                    updated.path = rewritten
+                }
+                if let rewritten = WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.large, from: oldPath, to: newPath) {
+                    updated.thumbs.large = rewritten
+                }
+                if let rewritten = WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.original, from: oldPath, to: newPath) {
+                    updated.thumbs.original = rewritten
+                }
+                if let rewritten = WorkshopPathIdentity.replacingFileURLPrefix(updated.thumbs.small, from: oldPath, to: newPath) {
+                    updated.thumbs.small = rewritten
+                }
+            }
+            return updated
+        }
+
+        for index in matchingDownloadIndices {
+            var record = downloadRecords[index]
+            record.wallpaper = rewriteWallpaper(record.wallpaper)
+            if pathDidChange, let oldPath, let newPath {
+                invalidatedPaths.insert(record.localFilePath)
+                if let rewrittenPath = WorkshopPathIdentity.replacingPathPrefix(
+                    record.localFilePath,
+                    from: oldPath,
+                    to: newPath
+                ) {
+                    record.localFilePath = rewrittenPath
+                    invalidatedPaths.insert(rewrittenPath)
+                    existingNewPaths.insert(rewrittenPath)
+                }
+            }
+            record.metadata.markLocalMutation(deleted: false)
+            downloadRecords[index] = record
+        }
+
+        for index in matchingFavoriteIndices {
+            favoriteRecords[index].wallpaper = rewriteWallpaper(favoriteRecords[index].wallpaper)
+            favoriteRecords[index].metadata.markLocalMutation(deleted: false)
+        }
+
+        var persistenceOK = true
+        if !matchingDownloadIndices.isEmpty {
+            for index in matchingDownloadIndices {
+                if !saveDlToCache(downloadRecords[index]) {
+                    persistenceOK = false
+                    break
+                }
+            }
+            if persistenceOK, !syncDlIndex() {
+                persistenceOK = false
+            }
+        }
+        if persistenceOK, !matchingFavoriteIndices.isEmpty {
+            for index in matchingFavoriteIndices {
+                if !saveFavToCache(favoriteRecords[index]) {
+                    persistenceOK = false
+                    break
+                }
+            }
+            if persistenceOK, !syncFavIndex() {
+                persistenceOK = false
+            }
+        }
+
+        guard persistenceOK else {
+            downloadRecords = previousDownloads
+            favoriteRecords = previousFavorites
+            for index in matchingDownloadIndices {
+                _ = saveDlToCache(downloadRecords[index])
+            }
+            if !matchingDownloadIndices.isEmpty { _ = syncDlIndex() }
+            for index in matchingFavoriteIndices {
+                _ = saveFavToCache(favoriteRecords[index])
+            }
+            if !matchingFavoriteIndices.isEmpty { _ = syncFavIndex() }
+            throw NSError(
+                domain: "WallpaperLibraryService",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: t("保存壁纸重命名记录失败")]
+            )
+        }
+
+        if pathDidChange {
+            for path in invalidatedPaths {
+                fileCache.invalidate(atPath: path)
+            }
+            for path in existingNewPaths {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+                    if isDir.boolValue {
+                        fileCache.markDirectory(atPath: path)
+                    } else {
+                        fileCache.markExisting(atPath: path)
+                    }
+                }
+            }
+        }
+
+        if !matchingDownloadIndices.isEmpty {
+            downloadRecords = Array(downloadRecords)
+        }
+        if !matchingFavoriteIndices.isEmpty {
+            favoriteRecords = Array(favoriteRecords)
+        }
+        return true
     }
 
     /// 更新下载记录的本地文件路径

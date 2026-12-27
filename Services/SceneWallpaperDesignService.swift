@@ -107,6 +107,43 @@ enum SceneWallpaperDesignService {
         try? FileManager.default.removeItem(at: folderURL)
     }
 
+    /// 迁移壁纸路径对应的 Scene 动态文字设计文件（含更新文档内 `wallpaperPath` 字段）。
+    /// 幂等安全：若源路径与目标路径规范化后一致，或源目录不存在，直接返回。
+    static func migratePath(from oldPath: String, to newPath: String) {
+        let oldCanonical = URL(fileURLWithPath: oldPath).standardizedFileURL.path
+        let newCanonical = URL(fileURLWithPath: newPath).standardizedFileURL.path
+        guard !oldCanonical.isEmpty, !newCanonical.isEmpty, oldCanonical != newCanonical else { return }
+
+        let oldFolder = designFolderURL(for: oldCanonical)
+        let newFolder = designFolderURL(for: newCanonical)
+        guard oldFolder != newFolder else { return }
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: oldFolder.path) else { return }
+
+        try? fm.createDirectory(at: newFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: newFolder.path) {
+            try? fm.removeItem(at: newFolder)
+        }
+        do {
+            try fm.moveItem(at: oldFolder, to: newFolder)
+        } catch {
+            if (try? fm.copyItem(at: oldFolder, to: newFolder)) != nil {
+                try? fm.removeItem(at: oldFolder)
+            } else {
+                return
+            }
+        }
+
+        let newFile = newFolder.appendingPathComponent("design.json")
+        if let data = try? Data(contentsOf: newFile),
+           var document = try? JSONDecoder().decode(SceneWallpaperDesignDocument.self, from: data),
+           document.wallpaperPath != newCanonical {
+            document.wallpaperPath = newCanonical
+            try? saveDocument(document, for: newCanonical)
+        }
+    }
+
     static func resolveDesignedInfo(
         from info: WallpaperDynamicTextsInfo,
         wallpaperPath: String

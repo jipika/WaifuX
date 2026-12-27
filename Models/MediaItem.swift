@@ -84,7 +84,8 @@ extension MediaDownloadOption {
 struct MediaItem: Identifiable, Codable, Hashable {
     let id: String
     let slug: String
-    let title: String
+    var title: String
+    var customTitle: String? = nil
     var pageURL: URL
     let thumbnailURL: URL
     let resolutionLabel: String
@@ -142,11 +143,13 @@ struct MediaItem: Identifiable, Codable, Hashable {
         authorAvatarURL: URL? = nil,
         fileSize: Int64? = nil,
         createdAt: Date? = nil,
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        customTitle: String? = nil
     ) {
         self.id = slug
         self.slug = slug
         self.title = title
+        self.customTitle = customTitle
         self.pageURL = pageURL
         self.thumbnailURL = thumbnailURL
         self.resolutionLabel = resolutionLabel
@@ -171,6 +174,23 @@ struct MediaItem: Identifiable, Codable, Hashable {
         self.fileSize = fileSize
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    var displayTitle: String {
+        if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        return title
+    }
+
+    func applyingCustomTitle(_ newTitle: String) -> MediaItem {
+        var copy = self
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            copy.customTitle = trimmed
+            copy.title = trimmed
+        }
+        return copy
     }
 
     var primaryBadgeText: String {
@@ -304,10 +324,22 @@ extension MediaItem {
         let resolvedPageURL = pageURL.isFileURL && !existing.pageURL.isFileURL
             ? existing.pageURL
             : pageURL
+        let incomingCustom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingCustom = existing.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCustomTitle: String? = {
+            if let incomingCustom, !incomingCustom.isEmpty {
+                return incomingCustom
+            }
+            if let existingCustom, !existingCustom.isEmpty {
+                return existingCustom
+            }
+            return nil
+        }()
+        let resolvedTitle = resolvedCustomTitle ?? title
 
         return MediaItem(
             slug: slug,
-            title: title,
+            title: resolvedTitle,
             pageURL: resolvedPageURL,
             thumbnailURL: thumbnailURL,
             resolutionLabel: resolutionLabel,
@@ -331,7 +363,8 @@ extension MediaItem {
             authorAvatarURL: authorAvatarURL ?? existing.authorAvatarURL,
             fileSize: fileSize ?? existing.fileSize,
             createdAt: createdAt ?? existing.createdAt,
-            updatedAt: updatedAt ?? existing.updatedAt
+            updatedAt: updatedAt ?? existing.updatedAt,
+            customTitle: resolvedCustomTitle
         )
     }
 
@@ -477,13 +510,27 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         guard item.id.hasPrefix("workshop_") else { return false }
 
         let workshopID = String(item.id.dropFirst("workshop_".count))
-        let workshopRootName = "workshop_\(workshopID)"
         let recordedComponents = (recordedPath as NSString).pathComponents
         let candidateComponents = (candidatePath as NSString).pathComponents
 
-        // 同一 workshop_xxx 下载树：根目录与 content 目录视为同一来源
-        if recordedComponents.contains(workshopRootName),
-           candidateComponents.contains(workshopRootName) {
+        let recordedRootParent = Self.workshopRootParentPath(
+            in: recordedComponents,
+            itemID: item.id,
+            workshopID: workshopID
+        )
+        let candidateRootParent = Self.workshopRootParentPath(
+            in: candidateComponents,
+            itemID: item.id,
+            workshopID: workshopID
+        )
+
+        // 同一 Workshop 下载树（含重命名后的 `标题 [<id>]` 与旧 `workshop_<id>`）：
+        // 根目录、重命名目录与内部 content 目录视为同一来源
+        if let recordedRootParent, let candidateRootParent, recordedRootParent == candidateRootParent {
+            return true
+        }
+
+        if recordedRootParent != nil, candidateRootParent != nil {
             // 一方是另一方的路径前缀（按组件边界，避免 workshop_12 vs workshop_123 误匹配）
             if Self.isPathPrefix(recordedPath, of: candidatePath)
                 || Self.isPathPrefix(candidatePath, of: recordedPath) {
@@ -507,6 +554,22 @@ struct MediaDownloadRecord: Identifiable, Codable, Hashable {
         )
         return (recordedContentURL.path as NSString).standardizingPath
             == (candidateContentURL.path as NSString).standardizingPath
+    }
+
+    /// 从 pathComponents 定位匹配当前 Workshop ID 的外层目录（如 `workshop_<id>` 或 `标题 [<id>]`）并返回其父目录路径。
+    private static func workshopRootParentPath(
+        in components: [String],
+        itemID: String,
+        workshopID: String
+    ) -> String? {
+        for (index, component) in components.enumerated() {
+            if WorkshopPathIdentity.folderName(component, matchesItemID: itemID)
+                || WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: component) == workshopID {
+                guard index > 0 else { return "/" }
+                return NSString.path(withComponents: Array(components.prefix(index)))
+            }
+        }
+        return nil
     }
 
     /// parent 是否为 child 的目录前缀（组件边界）。

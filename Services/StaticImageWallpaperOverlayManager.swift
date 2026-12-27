@@ -327,6 +327,126 @@ final class StaticImageWallpaperOverlayManager {
         return imageByScreen[screenID] ?? imageByScreenFingerprint[fingerprint]
     }
 
+    private static func rewrittenFileURL(_ url: URL, from oldPath: String, to newPath: String) -> URL? {
+        guard url.isFileURL,
+              let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath)
+    }
+
+    private static func rewrittenURLString(_ raw: String, from oldPath: String, to newPath: String) -> String? {
+        if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(url.path, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return URL(fileURLWithPath: updated, isDirectory: url.hasDirectoryPath).absoluteString
+        }
+        return WorkshopPathIdentity.replacingPathPrefix(raw, from: oldPath, to: newPath)
+    }
+
+    private static func rewrittenLetterboxCacheKey(_ key: String, from oldPath: String, to newPath: String) -> String? {
+        if let pipeIndex = key.firstIndex(of: "|") {
+            let pathPart = String(key[..<pipeIndex])
+            guard let updated = WorkshopPathIdentity.replacingPathPrefix(pathPart, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return updated + String(key[pipeIndex...])
+        }
+        return rewrittenURLString(key, from: oldPath, to: newPath)
+    }
+
+    /// 单个库条目或目录重命名后，更新静态 overlay 的内存/持久化路径，并重定位竖图模糊填充派生缓存。
+    @MainActor
+    func updateItemPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+
+        var memoryChanged = false
+        for (screenID, url) in Array(imageByScreen) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                imageByScreen[screenID] = updated
+                memoryChanged = true
+            }
+        }
+        for (fingerprint, url) in Array(imageByScreenFingerprint) {
+            if let updated = Self.rewrittenFileURL(url, from: oldPath, to: newPath) {
+                imageByScreenFingerprint[fingerprint] = updated
+                memoryChanged = true
+            }
+        }
+
+        let cropMatches = imageLetterboxCropCache.keys.compactMap { key -> (String, String)? in
+            guard let updated = Self.rewrittenLetterboxCacheKey(key, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return (key, updated)
+        }
+        for (oldKey, newKey) in cropMatches {
+            if let crop = imageLetterboxCropCache.removeValue(forKey: oldKey) {
+                imageLetterboxCropCache[newKey] = crop
+            }
+        }
+        let noCropMatches = imageLetterboxNoCropCache.compactMap { key -> (String, String)? in
+            guard let updated = Self.rewrittenLetterboxCacheKey(key, from: oldPath, to: newPath) else {
+                return nil
+            }
+            return (key, updated)
+        }
+        for (oldKey, newKey) in noCropMatches {
+            imageLetterboxNoCropCache.remove(oldKey)
+            imageLetterboxNoCropCache.insert(newKey)
+        }
+
+        if !BackgroundRuntimeRole.isRemoteUI {
+            // 直接更新持久化记录（覆盖内存未加载的离线屏条目）
+            if var saved = loadState() {
+                var changed = false
+                for (k, raw) in Array(saved) {
+                    if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                        saved[k] = updated
+                        changed = true
+                    }
+                }
+                if changed,
+                   let data = try? JSONSerialization.data(withJSONObject: saved),
+                   let str = String(data: data, encoding: .utf8) {
+                    WaifuXPreferences.shared.set(str, forKey: Self.stateKey)
+                }
+            }
+            if var savedFP = loadFingerprintState() {
+                var changed = false
+                for (k, raw) in Array(savedFP) {
+                    if let updated = Self.rewrittenURLString(raw, from: oldPath, to: newPath) {
+                        savedFP[k] = updated
+                        changed = true
+                    }
+                }
+                if changed,
+                   let data = try? JSONSerialization.data(withJSONObject: savedFP),
+                   let str = String(data: data, encoding: .utf8) {
+                    WaifuXPreferences.shared.set(str, forKey: Self.fingerprintStateKey)
+                }
+            }
+            if memoryChanged {
+                persistState()
+            }
+        }
+
+        if memoryChanged {
+            stateChangeSignal &+= 1
+        }
+
+        // 重定位竖图模糊填充的派生图映射，确保后续命中缓存以及删除原图时能精确清理
+        let derivedDirectory = DownloadPathManager.shared.derivedWallpapersFolderURL
+        Task {
+            await PortraitBlurFillWallpaperService.shared.rebaseItemArtifacts(
+                from: oldPath,
+                to: newPath,
+                derivedWallpapersDirectory: derivedDirectory
+            )
+        }
+    }
+
     func hasActiveWallpaper(on screens: [NSScreen]) -> Bool {
         if BackgroundRuntimeRole.isRemoteUI { return screens.contains { remoteActiveScreens.contains($0.wallpaperScreenIdentifier) } }
         return screens.contains { screen in
@@ -1450,6 +1570,82 @@ actor PortraitBlurFillWallpaperService {
         }
         artifacts = rebased
         try? persistArtifacts(to: mappingURL)
+    }
+
+    /// 单个原图或目录重命名后，更新 mapping.json 中匹配条目的源路径与缓存键，
+    /// 确保后续命中缓存及删除原图时能准确清理对应派生文件。
+    func rebaseItemArtifacts(
+        from oldPath: String,
+        to newPath: String,
+        derivedWallpapersDirectory: URL
+    ) {
+        guard !oldPath.isEmpty, !newPath.isEmpty, oldPath != newPath else { return }
+        let artifactDirectory = derivedWallpapersDirectory
+            .appendingPathComponent(Self.artifactDirectoryName, isDirectory: true)
+        let mappingURL = artifactDirectory.appendingPathComponent(Self.mappingFileName)
+        guard (try? loadArtifactsIfNeeded(from: mappingURL)) != nil else { return }
+
+        var changed = false
+        var rebased: [String: Artifact] = [:]
+        for (existingKey, artifact) in artifacts {
+            var next = artifact
+            var itemChanged = false
+
+            if let updatedSource = WorkshopPathIdentity.replacingPathPrefix(
+                artifact.sourcePath,
+                from: oldPath,
+                to: newPath
+            ) {
+                let originalSourcePath = artifact.sourcePath
+                next.sourcePath = updatedSource
+                if artifact.sourceFingerprint.hasPrefix(originalSourcePath + "|") {
+                    next.sourceFingerprint = updatedSource
+                        + String(artifact.sourceFingerprint.dropFirst(originalSourcePath.count))
+                } else if let pipeIndex = artifact.sourceFingerprint.firstIndex(of: "|") {
+                    let fpPath = String(artifact.sourceFingerprint[..<pipeIndex])
+                    if let updatedFPPath = WorkshopPathIdentity.replacingPathPrefix(
+                        fpPath,
+                        from: oldPath,
+                        to: newPath
+                    ) {
+                        next.sourceFingerprint = updatedFPPath + String(artifact.sourceFingerprint[pipeIndex...])
+                    }
+                } else if let updatedFP = WorkshopPathIdentity.replacingPathPrefix(
+                    artifact.sourceFingerprint,
+                    from: oldPath,
+                    to: newPath
+                ) {
+                    next.sourceFingerprint = updatedFP
+                }
+                itemChanged = true
+            }
+
+            if let updatedOutput = WorkshopPathIdentity.replacingPathPrefix(
+                artifact.outputPath,
+                from: oldPath,
+                to: newPath
+            ) {
+                next.outputPath = updatedOutput
+                itemChanged = true
+            }
+
+            if itemChanged {
+                changed = true
+                let newKey = Self.artifactKey(
+                    sourceFingerprint: next.sourceFingerprint,
+                    targetWidth: next.targetWidth,
+                    targetHeight: next.targetHeight
+                )
+                rebased[newKey] = next
+            } else {
+                rebased[existingKey] = artifact
+            }
+        }
+
+        if changed {
+            artifacts = rebased
+            try? persistArtifacts(to: mappingURL)
+        }
     }
 
     private func loadArtifactsIfNeeded(from mappingURL: URL) throws {

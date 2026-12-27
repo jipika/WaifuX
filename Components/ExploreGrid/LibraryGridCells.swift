@@ -657,7 +657,7 @@ final class LibraryWallpaperGridCell: ExploreGridItem {
             clearHover(animated: false)
         }
 
-        titleLabel.stringValue = model.wallpaper.uploader?.username ?? model.wallpaper.categoryDisplayName
+        titleLabel.stringValue = model.wallpaper.displayTitle ?? model.wallpaper.uploader?.username ?? model.wallpaper.categoryDisplayName
         categoryBadge.configure(text: model.wallpaper.categoryDisplayName)
         purityBadge.configure(text: model.wallpaper.purityDisplayName)
         resolutionBadge.configure(text: model.wallpaper.resolution)
@@ -1451,7 +1451,9 @@ final class LibraryMediaGridCell: ExploreGridItem {
 
     override func configure(with item: Any, isFavorite: Bool) {
         guard let model = item as? LibraryMediaCellModel else { return }
-        if currentModel?.itemID != model.itemID || currentModel?.mediaItem.id != model.mediaItem.id {
+        let isDifferentItem = currentModel?.itemID != model.itemID || currentModel?.mediaItem.id != model.mediaItem.id
+        let localURLChanged = currentModel?.localFileURL != model.localFileURL
+        if isDifferentItem {
             if let id = currentModel?.mediaItem.id { WallpaperTransitionImageLoader.cancelPrewarm(itemID: id) }
             // 复用时不能把旧卡的 hover 直接带给新项目；滚动中的 hover
             // 由 coordinator 在滚停后根据真实鼠标位置统一恢复。
@@ -1482,10 +1484,29 @@ final class LibraryMediaGridCell: ExploreGridItem {
             resolvedGIFItemID = nil
             resolvedGIFData = nil
             resolvedThumbnailURL = nil
+        } else if localURLChanged {
+            coverImageView.kf.cancelDownloadTask()
+            coverRetryTask?.cancel()
+            coverRetryTask = nil
+            coverSourceKey = nil
+            coverLoadGeneration &+= 1
+            coverRetryCount = 0
+            coverRetrySourceKey = nil
+            thumbnailRefreshTask?.cancel()
+            thumbnailRefreshTask = nil
+            if let token = thumbnailIdleToken {
+                LibraryScrollHoverGate.shared.cancelIdleWork(token: token)
+                thumbnailIdleToken = nil
+            }
+            teardownHoverGIFPlayback()
+            resolvedGIFURL = nil
+            resolvedGIFItemID = nil
+            resolvedGIFData = nil
+            resolvedThumbnailURL = nil
         }
         currentModel = model
 
-        titleLabel.stringValue = model.mediaItem.title
+        titleLabel.stringValue = model.mediaItem.displayTitle
         subtitleBadge.configure(text: model.mediaItem.subtitle)
         let showTrailing = !model.badgeText.isEmpty && model.badgeText != model.mediaItem.subtitle
         trailingBadge.configure(text: showTrailing ? model.badgeText : nil)

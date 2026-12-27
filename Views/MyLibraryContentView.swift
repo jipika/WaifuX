@@ -284,6 +284,7 @@ struct MyLibraryContentView: View {
     @State private var newFolderName = ""
     @State private var renamingFolder: LibraryFolder?
     @State private var renameFolderName = ""
+    @State private var renamingLibraryItem: LibraryRenameTarget?
     @State private var pendingRedownloadMediaFolder: LibraryFolder?
     @State private var showRedownloadMediaFolderConfirm = false
     @State private var pendingRedownloadMediaItem: MediaItem?
@@ -1006,6 +1007,34 @@ struct MyLibraryContentView: View {
                 }
             )
         }
+        .sheet(item: $renamingLibraryItem) { target in
+            LibraryItemRenameSheet(
+                itemID: target.itemID,
+                currentLocalFilePath: target.localFilePath,
+                initialName: target.initialName,
+                onSubmit: { newTitle, renameLocalFile in
+                    switch target {
+                    case .wallpaper(let wallpaper, _):
+                        _ = try await LibraryItemRenameService.shared.renameWallpaper(
+                            wallpaperID: wallpaper.id,
+                            newTitle: newTitle,
+                            renameLocalFile: renameLocalFile
+                        )
+                    case .media(let item, _):
+                        _ = try await LibraryItemRenameService.shared.renameMedia(
+                            itemID: item.id,
+                            newTitle: newTitle,
+                            renameLocalFile: renameLocalFile
+                        )
+                    }
+                    renamingLibraryItem = nil
+                    rebuildCurrentLibraryLists(reason: "item-rename")
+                },
+                onCancel: {
+                    renamingLibraryItem = nil
+                }
+            )
+        }
         .sheet(isPresented: $showAddToFolderSheet) {
             addToFolderSheetContent
         }
@@ -1272,6 +1301,8 @@ struct MyLibraryContentView: View {
         isEditing = false
         showNewFolderSheet = false
         newFolderName = ""
+        renamingFolder = nil
+        renamingLibraryItem = nil
         libraryScrollRuntimeState.lastWallpaperPrefetchBucket = nil
         libraryScrollRuntimeState.lastMediaPrefetchBucket = nil
         libraryScrollRuntimeState.lastAnimePrefetchBucket = nil
@@ -1579,18 +1610,30 @@ struct MyLibraryContentView: View {
                 )
             }
             if let videoURL = VideoOptimizationQueueService.shared.optimizableVideoURL(from: item.localFileURL) {
-                menuEntries.append(.divider)
+                if !menuEntries.isEmpty {
+                    menuEntries.append(.divider)
+                }
                 menuEntries.append(
                     .item(title: t("videoOptimizationOptimizeVideo"), icon: "sparkles", destructive: false) {
                         _ = VideoOptimizationQueueService.shared.enqueueOptimizeVideo(
                             videoURL: videoURL,
-                            title: item.wallpaper.title,
+                            title: item.wallpaper.displayTitle,
                             targetFPS: FrameInterpolationTargetFPSResolver.targetFPSForManualAction(),
                             source: .manual
                         )
                     }
                 )
             }
+            if !menuEntries.isEmpty {
+                menuEntries.append(.divider)
+            }
+            menuEntries.append(
+                .item(title: t("library.rename.action"), icon: "pencil", destructive: false) {
+                    let localPath = WallpaperLibraryService.shared.downloadRecord(for: item.id)?.localFilePath
+                        ?? item.localFileURL?.path
+                    renamingLibraryItem = .wallpaper(item.wallpaper, localFilePath: localPath)
+                }
+            )
             menuEntries.append(.divider)
             menuEntries.append(
                 .item(title: t("delete"), icon: "trash", destructive: true) {
@@ -1861,6 +1904,7 @@ struct MyLibraryContentView: View {
     private var isPresentingLibraryModal: Bool {
         showNewFolderSheet ||
         renamingFolder != nil ||
+        renamingLibraryItem != nil ||
         showAddToFolderSheet ||
         showRedownloadMediaFolderConfirm ||
         showRedownloadMediaItemConfirm ||
@@ -1944,9 +1988,10 @@ struct MyLibraryContentView: View {
             case "f": isLibrarySearchFocused = true; return true
             case "z": return event.isARepeat || undoLibraryChange()
             case "a":
-                guard !libraryGridPlaceholderVisible, !currentItemIDs.isEmpty else { return false }
+                let allIDs = selectAllItemIDs
+                guard !libraryGridPlaceholderVisible, !allIDs.isEmpty else { return false }
                 isEditing = true
-                selectedItems = Set(currentItemIDs)
+                selectedItems = Set(allIDs)
                 return true
             default: return false
             }
@@ -2044,7 +2089,7 @@ struct MyLibraryContentView: View {
     private func moveWallpapersToFolder(ids: [String], folderID: String?, fromRoot: Bool = false) {
         // 空字符串不是合法文件夹 ID，统一视为根目录 nil，避免写入 "" 后变成“幽灵归属”
         let normalizedFolderID = WallpaperLibraryService.normalizedFolderID(folderID)
-        // 「全选」会连文件夹卡一起选中，但文件夹不能被收纳进文件夹（本 App 不做嵌套）：
+        // 多选（如手动勾选或 Shift 框选）可能包含文件夹卡，但文件夹不能被收纳进文件夹（本 App 不做嵌套）：
         // 过滤掉，顺带避免 gridOrderStore 连带清掉文件夹自己的排序记录。
         guard selectedContentType == .wallpaper,
               let move = prepareMove(ids, to: normalizedFolderID, fromRoot: fromRoot) else { return }
@@ -2362,15 +2407,32 @@ struct MyLibraryContentView: View {
                                page: page, orderRevision: gridOrderStore.revision)
     }
 
-    /// 当前内容类型下可选中的项目总数（用于全选/取消全选判断）
+    /// 当前内容类型下「全选」包含的项目总数（不包含文件夹）
     private var selectableItemCount: Int {
         switch selectedContentType {
         case .wallpaper:
-            return wallpaperGrid.entries.count
+            return wallpaperGrid.orderedItems.count
         case .video:
-            return mediaGrid.entries.count
+            return mediaGrid.orderedItems.count
         case .anime:
             return selectedSubTab == .downloads ? currentAnimeDownloadItems.count : currentAnimeItems.count
+        }
+    }
+
+    /// 当前是否已选中全部非文件夹项目（用于全选/取消全选按钮文案及切换判断）
+    private var isAllSelectableItemsSelected: Bool {
+        let totalCount = selectableItemCount
+        guard totalCount > 0, selectedItems.count >= totalCount else { return false }
+        switch selectedContentType {
+        case .wallpaper:
+            return wallpaperGrid.orderedItems.allSatisfy { selectedItems.contains($0.id) }
+        case .video:
+            return mediaGrid.orderedItems.allSatisfy { selectedItems.contains($0.id) }
+        case .anime:
+            if selectedSubTab == .downloads {
+                return currentAnimeDownloadItems.allSatisfy { selectedItems.contains($0.id) }
+            }
+            return currentAnimeItems.allSatisfy { selectedItems.contains($0.id) }
         }
     }
 
@@ -2393,11 +2455,11 @@ struct MyLibraryContentView: View {
             let downloads = WallpaperLibraryService.shared.downloadedWallpapers(inFolder: nil)
             let scanned = viewModel.allLocalWallpapers.filter { $0.downloadRecord == nil }
             var result = downloads.map {
-                (id: $0.wallpaper.id, name: $0.wallpaper.id, thumbURL: $0.wallpaper.thumbURL, localFileURL: $0.localFileURL)
+                (id: $0.wallpaper.id, name: $0.wallpaper.displayTitle ?? $0.wallpaper.id, thumbURL: $0.wallpaper.thumbURL, localFileURL: $0.localFileURL)
             }
             for s in scanned {
                 guard !result.contains(where: { $0.id == s.id }) else { continue }
-                result.append((id: s.id, name: s.wallpaper.id, thumbURL: s.wallpaper.thumbURL, localFileURL: s.fileURL))
+                result.append((id: s.id, name: s.wallpaper.displayTitle ?? s.wallpaper.id, thumbURL: s.wallpaper.thumbURL, localFileURL: s.fileURL))
             }
             return result
         }
@@ -2408,17 +2470,17 @@ struct MyLibraryContentView: View {
         switch selectedSubTab {
         case .favorites:
             return MediaLibraryService.shared.favoriteItems(inFolder: nil).map {
-                (id: $0.id, name: $0.title, thumbURL: $0.libraryGridThumbnailURL(localFileURL: nil))
+                (id: $0.id, name: $0.displayTitle, thumbURL: $0.libraryGridThumbnailURL(localFileURL: nil))
             }
         case .downloads:
             let downloads = MediaLibraryService.shared.downloadedItems(inFolder: nil)
             let scanned = mediaViewModel.allLocalMedia.filter { $0.downloadRecord == nil }
             var result = downloads.map {
-                (id: $0.item.id, name: $0.item.title, thumbURL: $0.item.libraryGridThumbnailURL(localFileURL: $0.localFileURL))
+                (id: $0.item.id, name: $0.item.displayTitle, thumbURL: $0.item.libraryGridThumbnailURL(localFileURL: $0.localFileURL))
             }
             for s in scanned {
                 guard !result.contains(where: { $0.id == s.id }) else { continue }
-                result.append((id: s.id, name: s.mediaItem.title, thumbURL: s.mediaItem.libraryGridThumbnailURL(localFileURL: s.fileURL)))
+                result.append((id: s.id, name: s.mediaItem.displayTitle, thumbURL: s.mediaItem.libraryGridThumbnailURL(localFileURL: s.fileURL)))
             }
             return result
         }
@@ -2697,18 +2759,30 @@ struct MyLibraryContentView: View {
                 forMediaItem: item.mediaItem,
                 localURL: item.localFileURL
             ) {
-                menuEntries.append(.divider)
+                if !menuEntries.isEmpty {
+                    menuEntries.append(.divider)
+                }
                 menuEntries.append(
                     .item(title: t("videoOptimizationOptimizeVideo"), icon: "sparkles", destructive: false) {
                         _ = VideoOptimizationQueueService.shared.enqueueOptimizeVideo(
                             videoURL: videoURL,
-                            title: item.mediaItem.title,
+                            title: item.mediaItem.displayTitle,
                             targetFPS: FrameInterpolationTargetFPSResolver.targetFPSForManualAction(),
                             source: .manual
                         )
                     }
                 )
             }
+            if !menuEntries.isEmpty {
+                menuEntries.append(.divider)
+            }
+            menuEntries.append(
+                .item(title: t("library.rename.action"), icon: "pencil", destructive: false) {
+                    let localPath = MediaLibraryService.shared.downloadRecord(for: item.id)?.localFilePath
+                        ?? item.localFileURL?.path
+                    renamingLibraryItem = .media(item.mediaItem, localFilePath: localPath)
+                }
+            )
             menuEntries.append(.divider)
             menuEntries.append(
                 .item(title: t("delete"), icon: "trash", destructive: true) {
@@ -4172,12 +4246,12 @@ struct MyLibraryContentView: View {
             }
             // 编辑模式下：全选 + 删除 放在完成左边
             if isEditing {
-                let totalCount = selectableItemCount
+                let hasSelectableItems = selectableItemCount > 0
                 // 全选/取消全选
                 Button {
                     toggleSelectAll()
                 } label: {
-                    Text(selectedItems.count == totalCount ? t("deselect.all") : t("select.all"))
+                    Text(isAllSelectableItemsSelected ? t("deselect.all") : t("select.all"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(themeColors.textPrimary.opacity(0.88))
                         .padding(.horizontal, 12)
@@ -4191,6 +4265,8 @@ struct MyLibraryContentView: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandCursor()
+                .disabled(!hasSelectableItems)
+                .opacity(hasSelectableItems ? 1 : 0.5)
 
                 // 删除按钮
                 Button {
@@ -4563,13 +4639,26 @@ struct MyLibraryContentView: View {
     }
 
     private func toggleSelectAll() {
-        let allIDs = Set(currentItemIDs)
-        selectedItems = selectedItems.count == allIDs.count ? [] : allIDs
+        let allIDs = Set(selectAllItemIDs)
+        guard !allIDs.isEmpty else { return }
+        selectedItems = isAllSelectableItemsSelected ? [] : allIDs
     }
 
     private func syncSelectionWithVisibleItems() {
         guard isEditing else { return }
         selectedItems = selectedItems.intersection(Set(currentItemIDs))
+    }
+
+    /// 「全选」目标 ID（不包含文件夹，避免误选文件夹）
+    private var selectAllItemIDs: [String] {
+        switch selectedContentType {
+        case .wallpaper:
+            return wallpaperGrid.orderedItems.map(\.id)
+        case .video:
+            return mediaGrid.orderedItems.map(\.id)
+        case .anime:
+            return selectedSubTab == .downloads ? currentAnimeDownloadItems.map(\.id) : currentAnimeItems.map(\.id)
+        }
     }
 
     private var currentItemIDs: [String] {
@@ -4830,6 +4919,8 @@ struct MyLibraryContentView: View {
         let directMatches = [
             item.localFileURL?.deletingPathExtension().lastPathComponent,
             wallpaper.id,
+            wallpaper.displayTitle,
+            wallpaper.customTitle,
             wallpaper.title,
             wallpaper.category,
             wallpaper.categoryDisplayName,
@@ -4853,6 +4944,8 @@ struct MyLibraryContentView: View {
         let directMatches = [
             item.localFileURL?.deletingPathExtension().lastPathComponent,
             media.id,
+            media.displayTitle,
+            media.customTitle,
             media.title,
             media.collectionTitle,
             media.summary,
@@ -4873,6 +4966,8 @@ struct MyLibraryContentView: View {
         let directMatches = [
             item.localFileURL?.deletingPathExtension().lastPathComponent,
             wallpaper.id,
+            wallpaper.displayTitle,
+            wallpaper.customTitle,
             wallpaper.title,
             wallpaper.category,
             wallpaper.categoryDisplayName,
@@ -4898,6 +4993,8 @@ struct MyLibraryContentView: View {
         let directMatches = [
             item.localFileURL?.deletingPathExtension().lastPathComponent,
             media.id,
+            media.displayTitle,
+            media.customTitle,
             media.title,
             media.collectionTitle,
             media.summary,
@@ -5731,6 +5828,47 @@ struct AnimeLibraryCard: View {
             } else if let lastEp = summary.lastEpisodeNumber {
                 progressText = String(format: t("episode.watchedThrough"), lastEp)
             }
+        }
+    }
+}
+
+// MARK: - LibraryRenameTarget
+private enum LibraryRenameTarget: Identifiable {
+    case wallpaper(Wallpaper, localFilePath: String?)
+    case media(MediaItem, localFilePath: String?)
+
+    var id: String {
+        switch self {
+        case .wallpaper(let wallpaper, _): return "wallpaper:\(wallpaper.id)"
+        case .media(let item, _): return "media:\(item.id)"
+        }
+    }
+
+    var itemID: String {
+        switch self {
+        case .wallpaper(let wallpaper, _): return wallpaper.id
+        case .media(let item, _): return item.id
+        }
+    }
+
+    var localFilePath: String? {
+        switch self {
+        case .wallpaper(_, let path), .media(_, let path): return path
+        }
+    }
+
+    var initialName: String {
+        switch self {
+        case .wallpaper(let wallpaper, _):
+            if let display = wallpaper.displayTitle, !display.isEmpty {
+                return display
+            }
+            if let tag = wallpaper.tags?.first(where: { !$0.name.isEmpty && $0.name.lowercased() != "wallpaper" })?.name {
+                return tag
+            }
+            return wallpaper.uploader?.username ?? "Wallpaper \(wallpaper.id.uppercased())"
+        case .media(let item, _):
+            return item.displayTitle
         }
     }
 }

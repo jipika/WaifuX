@@ -464,6 +464,8 @@ targets:
       - path: Services/KonachanAuthService.swift
       - path: Services/KonachanService.swift
       - path: Services/LibraryFolderStore.swift
+      - path: Services/LibraryItemRenameService.swift
+      - path: Services/WorkshopPathIdentity.swift
       - path: Services/WallpaperClockTicker.swift
       - path: Services/WallpaperTimeVariantScheduler.swift
       - path: Services/LiquidGlassClockOverlayManager.swift

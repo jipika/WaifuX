@@ -968,9 +968,14 @@ final class ImportService: ObservableObject {
             }
         }
         if workshopID == nil || workshopID!.isEmpty {
-            let numeric = sourceName.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-            if !numeric.isEmpty {
-                workshopID = numeric
+            if let extracted = WorkshopPathIdentity.extractNumericWorkshopID(fromFolderName: sourceName),
+               !extracted.isEmpty {
+                workshopID = extracted
+            } else {
+                let numeric = sourceName.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+                if !numeric.isEmpty {
+                    workshopID = numeric
+                }
             }
         }
 
@@ -979,10 +984,14 @@ final class ImportService: ObservableObject {
             !id.isEmpty && id.allSatisfy(\.isNumber) ? id : nil
         }
 
-        // 本地 slug：有真实 ID 就用，没有就生成稳定的本地 hash（仅用于目录名/去重，不暴露为 Steam 链接）
+        // 本地 slug：有真实 ID 就用；否则先尝试从目录名（含重命名 `<name> [workshop_<slug>]`）还原，
+        // 最后才生成稳定的本地 hash（仅用于目录名/去重，不暴露为 Steam 链接）
         let preferredLocalSlug: String
         if let realSteamID {
             preferredLocalSlug = realSteamID
+        } else if let extractedSlug = WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: sourceName),
+                  !extractedSlug.isEmpty {
+            preferredLocalSlug = extractedSlug
         } else {
             let hash = String(format: "%08x", sourceDir.absoluteString.hashValue & 0xFFFFFFFF)
             preferredLocalSlug = hash.isEmpty ? String(UUID().uuidString.prefix(8)) : hash
@@ -1005,10 +1014,13 @@ final class ImportService: ObservableObject {
             return .skipped
         }
         let destDir = resolved.url
-        // 目录名去掉 `workshop_` 前缀后作为记录 slug，保证保留副本时 id 不冲突
+        // 目录名提取原始 slug（支持 `workshop_<slug>` 与 `<name> [<id>]` / `<name> [workshop_<slug>]`），保证保留副本时 id 不冲突
         let folderName = destDir.lastPathComponent
         let localSlug: String
-        if folderName.hasPrefix("workshop_") {
+        if let extracted = WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: folderName),
+           !extracted.isEmpty {
+            localSlug = extracted
+        } else if folderName.hasPrefix("workshop_") {
             localSlug = String(folderName.dropFirst("workshop_".count))
         } else {
             localSlug = folderName
@@ -1064,27 +1076,58 @@ final class ImportService: ObservableObject {
     @discardableResult
     func reindexWorkshopDirectories(_ directoryURLs: [URL]) -> Int {
         var indexed = 0
-        for dir in directoryURLs {
-            let folderName = dir.lastPathComponent
-            let localSlug = folderName.hasPrefix("workshop_")
-                ? String(folderName.dropFirst("workshop_".count))
-                : folderName
+        let activePaths = mediaLibrary.downloadedItems.map {
+            ($0.localFilePath as NSString).standardizingPath
+        }
 
-            // 已有记录不动：避免覆盖用户改过的标题 / 文件夹归属等状态
-            guard mediaLibrary.downloadRecord(for: "workshop_\(localSlug)") == nil else { continue }
+        for dir in directoryURLs {
+            let dirPath = (dir.path as NSString).standardizingPath
+            // 1) 已有活跃记录直接指向本目录或其子路径（兼容任意重命名目录），跳过不重复建档
+            if activePaths.contains(where: { $0 == dirPath || $0.hasPrefix(dirPath + "/") }) {
+                continue
+            }
+
+            let folderName = dir.lastPathComponent
+            let slugFromFolderName = WorkshopPathIdentity.extractWorkshopSlug(fromFolderName: folderName)
+            if let slugFromFolderName,
+               !slugFromFolderName.isEmpty,
+               mediaLibrary.downloadRecord(for: "workshop_\(slugFromFolderName)") != nil {
+                continue
+            }
 
             // 顶层不一定有 project.json：Steam 下载的工程结构是
             // `workshop_<id>/steamapps/workshop/content/431960/<id>/project.json`，
             // 顶层只有一层壳（`ls` 的 link count = 3 就是这种）。
             // 复用导入路径同一套工程根解析（findWorkshopItems →
             // WorkshopService.resolveWallpaperEngineProjectRoot），不再写第二份形态判断。
-            guard case .workshop(_, _, let json)? = findWorkshopItems(in: dir).first?.type else {
+            guard case .workshop(let projectRoot, _, let json)? = findWorkshopItems(in: dir).first?.type else {
                 continue
             }
 
+            let steamID = Self.resolveWorkshopSteamID(
+                from: json,
+                folderName: folderName,
+                projectRoot: projectRoot
+            )
+            let localSlug: String
+            if let slugFromFolderName, !slugFromFolderName.isEmpty {
+                localSlug = slugFromFolderName
+            } else if let steamID, !steamID.isEmpty {
+                localSlug = steamID
+            } else if let nestedID = Self.nestedSteamContentWorkshopID(from: projectRoot) {
+                localSlug = nestedID
+            } else if folderName.hasPrefix("workshop_") {
+                localSlug = String(folderName.dropFirst("workshop_".count))
+            } else {
+                localSlug = folderName
+            }
+
+            // 已有记录不动：避免覆盖用户改过的标题 / 文件夹归属等状态
+            guard mediaLibrary.downloadRecord(for: "workshop_\(localSlug)") == nil else { continue }
+
             let item = makeImportedWorkshopItem(
                 localSlug: localSlug,
-                steamID: Self.resolveWorkshopSteamID(from: json, folderName: folderName),
+                steamID: steamID,
                 title: (json["title"] as? String) ?? localSlug,
                 projectJSON: json,
                 destDir: dir,
@@ -1096,10 +1139,14 @@ final class ImportService: ObservableObject {
         return indexed
     }
 
-    /// 从 project.json 解析真实 Steam Workshop ID（只认纯数字）。
+    /// 从 project.json、嵌套 `steamapps/workshop/content/431960/<id>` 或目录名解析真实 Steam Workshop ID（只认纯数字）。
     /// 优先级与 `importWorkshop` 一致：workshopid → publishedfileid → id →
-    /// workshopurl 里的 ID → 文件夹名里的数字。
-    private static func resolveWorkshopSteamID(from json: [String: Any], folderName: String) -> String? {
+    /// workshopurl 里的 ID → 嵌套 431960 目录名 → WorkshopPathIdentity 目录名提取。
+    private static func resolveWorkshopSteamID(
+        from json: [String: Any],
+        folderName: String,
+        projectRoot: URL? = nil
+    ) -> String? {
         var candidate = (json["workshopid"] as? String)
             ?? (json["publishedfileid"] as? String)
             ?? (json["id"] as? String)
@@ -1111,13 +1158,36 @@ final class ImportService: ObservableObject {
            !extracted.isEmpty {
             candidate = extracted
         }
-        if candidate?.isEmpty != false {
-            let numeric = folderName.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-            if !numeric.isEmpty { candidate = numeric }
+        if candidate?.isEmpty != false,
+           let projectRoot,
+           let nestedID = Self.nestedSteamContentWorkshopID(from: projectRoot) {
+            candidate = nestedID
+        }
+        if candidate?.isEmpty != false,
+           let fromName = WorkshopPathIdentity.extractNumericWorkshopID(fromFolderName: folderName),
+           !fromName.isEmpty {
+            candidate = fromName
         }
 
         guard let id = candidate, !id.isEmpty, id.allSatisfy(\.isNumber) else { return nil }
         return id
+    }
+
+    /// 从 `.../steamapps/workshop/content/431960/<id>(/...)` 路径提取嵌套 Workshop ID。
+    private static func nestedSteamContentWorkshopID(from projectRoot: URL) -> String? {
+        let components = (projectRoot.path as NSString).standardizingPath
+            .split(separator: "/")
+            .map(String.init)
+        for index in components.indices where components[index] == "431960" {
+            let nextIndex = index + 1
+            if nextIndex < components.count {
+                let candidate = components[nextIndex]
+                if !candidate.isEmpty && candidate.allSatisfy(\.isNumber) {
+                    return candidate
+                }
+            }
+        }
+        return nil
     }
 
     /// 在指定目录中递归查找预览图

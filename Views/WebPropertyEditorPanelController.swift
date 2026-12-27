@@ -23,9 +23,16 @@ final class WebPropertyEditorPanelController: NSObject, NSPopoverDelegate {
     private var navigationDelegate: PropertyEditorNavigationDelegate?
     private var pageIsReady = false
     private var activeLoadID = UUID()
+    private nonisolated(unsafe) var pathChangeObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
+    }
+
+    deinit {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Public API
@@ -69,7 +76,12 @@ final class WebPropertyEditorPanelController: NSObject, NSPopoverDelegate {
     }
 
     private func resetPanelState() {
+        stopObservingPathChanges()
         activeLoadID = UUID()
+        applyTask?.cancel()
+        applyTask = nil
+        rebuildTask?.cancel()
+        rebuildTask = nil
         pendingInject = nil
         pageIsReady = false
         webView?.stopLoading()
@@ -80,6 +92,45 @@ final class WebPropertyEditorPanelController: NSObject, NSPopoverDelegate {
         contentViewController = nil
         popover = nil
         currentPath = nil
+    }
+
+    private func startObservingPathChangesIfNeeded() {
+        guard pathChangeObserver == nil else { return }
+        pathChangeObserver = NotificationCenter.default.addObserver(
+            forName: .libraryItemPathDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let oldPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.oldPath] as? String,
+                  let newPath = notification.userInfo?[LibraryItemPathChangeUserInfoKey.newPath] as? String else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleLibraryItemPathDidChange(oldPath: oldPath, newPath: newPath)
+            }
+        }
+    }
+
+    private func stopObservingPathChanges() {
+        if let observer = pathChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            pathChangeObserver = nil
+        }
+    }
+
+    private func handleLibraryItemPathDidChange(oldPath: String, newPath: String) {
+        guard let activePath = currentPath,
+              let updatedPath = WorkshopPathIdentity.replacingPathPrefix(activePath, from: oldPath, to: newPath) else {
+            return
+        }
+        applyTask?.cancel()
+        applyTask = nil
+        rebuildTask?.cancel()
+        rebuildTask = nil
+        currentPath = updatedPath
+        if webView != nil {
+            Task { await loadAndInjectData() }
+        }
     }
 
     // MARK: - Internal Present
@@ -138,6 +189,7 @@ final class WebPropertyEditorPanelController: NSObject, NSPopoverDelegate {
         self.navigationDelegate = navigationDelegate
         self.contentViewController = contentViewController
         self.popover = popover
+        startObservingPathChangesIfNeeded()
 
         // Menu item actions run while the status menu is tracking. Defer until
         // it has dismissed, otherwise AppKit closes a newly shown popover.

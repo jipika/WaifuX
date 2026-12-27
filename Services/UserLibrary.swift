@@ -194,7 +194,15 @@ actor UserLibrary {
         downloads = loadData(from: downloadsPath) ?? []
         var changed = false
         for index in downloads.indices {
-            if let localPath = downloads[index].localPath, localPath.hasPrefix(oldPrefix) {
+            guard let localPath = downloads[index].localPath else { continue }
+            if let replaced = WorkshopPathIdentity.replacingPathPrefix(
+                localPath,
+                from: oldPrefix,
+                to: newPrefix
+            ) {
+                downloads[index].localPath = replaced
+                changed = true
+            } else if oldPrefix.hasSuffix("/"), localPath.hasPrefix(oldPrefix) {
                 downloads[index].localPath = newPrefix + String(localPath.dropFirst(oldPrefix.count))
                 changed = true
             }
@@ -202,6 +210,34 @@ actor UserLibrary {
         if changed {
             try? saveItems(downloads, to: downloadsPath)
             print("[UserLibrary] Bulk updated download paths from \(oldPrefix) to \(newPrefix)")
+        }
+    }
+
+    /// 更新单条文件或目录前缀对应的下载路径（精确匹配文件或替换 `oldPath/` 下所有子路径）。
+    func updatePath(from oldPath: String, to newPath: String) async {
+        let normalizedOld = (oldPath as NSString).standardizingPath
+        let normalizedNew = (newPath as NSString).standardizingPath
+        guard !normalizedOld.isEmpty, !normalizedNew.isEmpty, normalizedOld != normalizedNew else {
+            return
+        }
+        if downloads.isEmpty, let persisted: [DownloadRecord] = loadData(from: downloadsPath) {
+            downloads = persisted
+        }
+        var changed = false
+        for index in downloads.indices {
+            guard let localPath = downloads[index].localPath else { continue }
+            if let updated = WorkshopPathIdentity.replacingPathPrefix(
+                localPath,
+                from: normalizedOld,
+                to: normalizedNew
+            ) {
+                downloads[index].localPath = updated
+                changed = true
+            }
+        }
+        if changed {
+            try? saveItems(downloads, to: downloadsPath)
+            print("[UserLibrary] Updated download paths from \(normalizedOld) to \(normalizedNew)")
         }
     }
 
