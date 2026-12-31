@@ -225,6 +225,8 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
     private static let wakeRecoveryGeneration = OSAllocatedUnfairLock(initialState: 0)
     @MainActor private static var helperPIDs: Set<Int32> = []
     @MainActor private static var session = PlaybackPolicy.Session()
+    @MainActor private static var lastPresentationLocked = false
+    @MainActor private static var lockHandoffGeneration: UInt64 = 0
     private struct AgentHint {
         weak var renderer: VideoRenderer?
         var mode = "active"
@@ -520,6 +522,68 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         WallpaperState.shared.isScreenLocked = locked
         recomputeAndApplyPolicy(animateResume: true)
         extLog("[Extension] Screen locked=\(locked) — recomputed policy")
+    }
+
+    /// Both lock notifications and CGSession reconciliation end up here. Agent
+    /// mode hints, duplicate policy commits and the initial desktop are not edges.
+    @MainActor private static func reconcileLockPresentation() {
+        if WallpaperState.shared.isDisplayAsleep {
+            lockHandoffGeneration &+= 1
+            lastPresentationLocked = session.locked ?? lastPresentationLocked
+            return // display wake has its own remount and recovery sequence
+        }
+        guard let locked = session.locked, locked != lastPresentationLocked else { return }
+        lastPresentationLocked = locked
+        lockHandoffGeneration &+= 1
+        let generation = lockHandoffGeneration
+        checkLockPresentation(locked: locked, initial: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard generation == lockHandoffGeneration, session.locked == locked,
+                  !WallpaperState.shared.isDisplayAsleep else { return }
+            // Never capture layers: acquire, replacement or invalidation may have raced us.
+            checkLockPresentation(locked: locked, initial: false)
+        }
+    }
+
+    @MainActor private static func checkLockPresentation(locked: Bool, initial: Bool) {
+        let state = WallpaperState.shared
+        let contexts = state.activeContextsSnapshot()
+        var reports: [String] = []
+        var checked = 0, remounted = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for context in contexts {
+            // A sole desktop (or unclassified) instance can serve both modes.
+            guard context.role != .preview, let id = context.displayID, id != 0, CGDisplayIsOnline(id) != 0,
+                  let remote = context.caContext as? CAContext, remote.contextId == context.contextId,
+                  state.isContextSetupCurrent(contextId: context.contextId, generation: context.sourceGeneration) else { continue }
+            let mounted = remote.layer
+            guard mounted == nil || mounted === context.rootLayer else { continue }
+            let status: String
+            if let renderer = context.renderer {
+                guard let video = renderer.refreshLockPresentation(initial: initial) else { continue }
+                status = video
+            } else {
+                guard context.presentedImagePath != nil else { continue } // acquire placeholder
+                status = "static"
+            }
+            // Re-submit once at lock even when local identity looks correct.
+            // Never detach first, or bounce a healthy layer during unlock.
+            let submit = mounted == nil || (initial && locked)
+            if submit {
+                remote.layer = context.rootLayer
+                remounted += 1
+            }
+            checked += 1
+            if reports.count < 8 {
+                reports.append("display=\(id) context=\(context.contextId) role=\(context.role.rawValue) gen=\(context.sourceGeneration) submitted=\(submit) \(status)")
+            }
+        }
+        CATransaction.commit()
+        if remounted > 0 { CATransaction.flush() }
+        let phase = initial ? "edge" : "check"
+        extLogThrottled(key: "lock-handoff-\(locked)-\(phase)", interval: 1,
+            "[LockHandoff] locked=\(locked) phase=\(phase) checked=\(checked)/\(contexts.count) remounted=\(remounted) \(reports.joined(separator: "; "))")
     }
 
     // MARK: - Power State Changes
@@ -970,6 +1034,7 @@ final class WaifuXWallpaperExtension: NSObject, AppExtension {
         for (context, policy) in zip(installed, policies) where policy != .paused {
             context.renderer?.applyPolicy(policy, animated: animateResume)
         }
+        reconcileLockPresentation()
     }
 }
 

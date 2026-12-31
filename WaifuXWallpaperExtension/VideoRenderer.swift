@@ -60,6 +60,35 @@ final class VideoRenderer: @unchecked Sendable {
     private let sourceFrameLock = NSLock()
     private var sourceFrameReadiness = VideoSourceFrameReadiness()
     private var intent = VideoRendererPlaybackIntent()
+    // Serialized with media and pause intent. Only the delayed reread can
+    // confirm a candidate; a burst of source_ready polls is still one sample.
+    private struct VideoRevealGate: Sendable {
+        private var media: VideoSourceFrameReadiness.MediaToken?
+        private var intent: UInt64 = 0
+        private var ticket: UInt64 = 0
+        private(set) var confirmed = false
+
+        mutating func reset() { media = nil; confirmed = false }
+
+        func matches(_ token: VideoSourceFrameReadiness.MediaToken, _ generation: UInt64) -> Bool {
+            media == token && intent == generation
+        }
+
+        mutating func begin(_ token: VideoSourceFrameReadiness.MediaToken, _ generation: UInt64) -> UInt64 {
+            media = token
+            intent = generation
+            confirmed = false
+            ticket &+= 1
+            return ticket
+        }
+
+        mutating func confirm(_ id: UInt64, _ token: VideoSourceFrameReadiness.MediaToken, _ generation: UInt64) -> Bool {
+            guard id == ticket, matches(token, generation) else { return false }
+            confirmed = true
+            return true
+        }
+    }
+    private var revealGate = VideoRevealGate()
     var isPaused: Bool { sourceFrameLock.withLock { sourceFrameReadiness.isPaused } }
     private var readyForDisplayObserver: (any NSObjectProtocol)?
     private var primeMedia: VideoSourceFrameReadiness.MediaToken?
@@ -160,6 +189,10 @@ final class VideoRenderer: @unchecked Sendable {
             extLogAggregated(key: "renderer.layout", interval: 60,
                              "[VideoRenderer] video=\(Int(videoSize.width))x\(Int(videoSize.height)) display=\(Int(bounds.width))x\(Int(bounds.height)) fillScale=\(layout.scale)")
 
+            // Transfer the acquire/static image into the video hierarchy atomically.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
             let displayLayer = AVSampleBufferDisplayLayer()
             displayLayer.videoGravity = .resize
             displayLayer.frame = layout.frame
@@ -194,14 +227,20 @@ final class VideoRenderer: @unchecked Sendable {
         backgroundFrameLayer.frame = rootLayer.bounds
         backgroundFrameLayer.contentsGravity = .resize
         backgroundFrameLayer.contentsScale = rootLayer.contentsScale
+        // A non-opaque AV layer can still draw black. Keep it UNDER the poster
+        // until confirmed, even when a crop change reparents the four layers.
+        backgroundFrameLayer.zPosition = 1
         // 即时占位底图：generateBackgroundFrame 是异步的（AVAssetImageGenerator），
         // 期间如果 acquire 后立即被 recomputeAndApplyPolicy() 拉到 .paused（锁屏 /
         // alwaysPauseDesktop / userPaused 等），displayLayer 还没机会渲染第一帧 →
         // backgroundFrameLayer.opacity=0 → 桌面看到的是黑屏，没有底图可见。
         // 用 BMP 缓存（上次会话写入的当前视频快照）做即时兜底，避免暂停态启动黑屏。
         // 异步 generateBackgroundFrame 完成后会用更高质量的视频封面覆盖 contents。
-        if let cachedBMP = ExtCropLayers.staticImage(in: rootLayer) ?? loadCachedSnapshotImage() {
-            backgroundFrameLayer.contents = cachedBMP
+        // acquire may already have installed a valid snapshot on the root.
+        // Transfer it before clearing the root, even if its cache has expired.
+        if let image = ExtCropLayers.staticImage(in: rootLayer)
+            ?? ExtCropLayers.imageContents(in: rootLayer) ?? loadCachedSnapshotImage() {
+            backgroundFrameLayer.contents = image
             backgroundFrameLayer.opacity = 1
         } else {
             backgroundFrameLayer.opacity = 0
@@ -215,6 +254,7 @@ final class VideoRenderer: @unchecked Sendable {
         stillFrameLayer.frame = rootLayer.bounds
         stillFrameLayer.contentsGravity = .resize
         stillFrameLayer.contentsScale = rootLayer.contentsScale
+        stillFrameLayer.zPosition = 3
         stillFrameLayer.opacity = 0
         viewportLayer.addSublayer(stillFrameLayer)
 
@@ -222,6 +262,7 @@ final class VideoRenderer: @unchecked Sendable {
         replacementCoverLayer.frame = rootLayer.bounds
         replacementCoverLayer.contentsGravity = .resize
         replacementCoverLayer.contentsScale = rootLayer.contentsScale
+        replacementCoverLayer.zPosition = 4
         replacementCoverLayer.opacity = 0
         viewportLayer.addSublayer(replacementCoverLayer)
         ExtCropLayers.removeStaticImage(from: rootLayer)
@@ -364,6 +405,7 @@ final class VideoRenderer: @unchecked Sendable {
         }
         let source = sourceFrameLock.withLock { () -> VideoSourceFrameReadiness.SourceToken? in
             guard sourceFrameReadiness.isCurrentRequest(expected), sourceFrameReadiness.isInstalled(expected) else { return nil }
+            guard !sourceFrameReadiness.layerReady else { return nil } // waiting for confirmation, not a stalled decoder
             return sourceFrameReadiness.claimPrime(for: videoURL)
         }
         if let source {
@@ -374,42 +416,74 @@ final class VideoRenderer: @unchecked Sendable {
 
     @MainActor
     @discardableResult
-    private func refreshSourceFrameReadiness(for videoURL: URL? = nil) -> Bool {
+    private func refreshSourceFrameReadiness(for videoURL: URL? = nil, confirmation: UInt64? = nil) -> Bool {
         guard #available(macOS 14.4, *) else { return false }
+        var verify: UInt64?
+        var keepStill = false
+        var lostRetainedImage = false
         let result: (Bool, VideoSourceFrameReadiness.MediaToken?) = sourceFrameLock.withLock {
-            guard let media = sourceFrameReadiness.media,
-                  videoURL == nil || videoURL == media.source.url,
-                  sourceFrameReadiness.isCurrentMedia(media) else { return (false, nil) }
+            let media = sourceFrameReadiness.media
+            guard !sourceFrameReadiness.stopped, videoURL == nil || videoURL == media?.source.url else { return (false, nil) }
+            if let confirmation {
+                guard let media, revealGate.confirm(confirmation, media, intent.rampGeneration) else { return (false, nil) }
+            }
             // isReadyForDisplay is explicitly NOT KVO-compliant in the SDK.
             // Re-read it here; notification arrival alone is not readiness.
             let visibleVideoReady = displayLayer.isReadyForDisplay &&
-                !displayLayer.isOutputObscuredDueToInsufficientExternalProtection
+                !displayLayer.isOutputObscuredDueToInsufficientExternalProtection &&
+                renderer.status != .failed && !renderer.requiresFlushToResumeDecoding
+            guard let media, sourceFrameReadiness.isCurrentMedia(media) else {
+                // A same-URL request revokes proof before the new tracks load.
+                // Keep the previous displayable image, but never certify it.
+                lostRetainedImage = !visibleVideoReady
+                return (false, nil)
+            }
             if !visibleVideoReady {
-                extLogAggregated(key: "source-frame-not-ready", interval: 2,
-                    "  [SourceFrame] layer not ready \(sourceFrameReadiness.diagnostic)")
+                revealGate.reset()
                 _ = sourceFrameReadiness.observeLayerReady(false, for: media)
                 return (false, media)
             }
-            guard sourceFrameReadiness.observeLayerReady(visibleVideoReady, for: media),
-                  sourceFrameReadiness.revealVideo(media) else { return (false, nil) }
+            guard sourceFrameReadiness.observeLayerReady(visibleVideoReady, for: media) else { return (false, nil) }
+            if !revealGate.matches(media, intent.rampGeneration) {
+                verify = revealGate.begin(media, intent.rampGeneration)
+            }
+            guard revealGate.confirmed else { return (false, nil) }
+            // A late AV notification or resume poll must not erase the same
+            // source's frozen frame after unlock. A foreign still must go.
+            keepStill = sourceFrameReadiness.isPaused && sourceFrameReadiness.stillImage == .source(media.source)
+            guard keepStill || sourceFrameReadiness.revealVideo(media) else { return (false, nil) }
             return (sourceFrameReadiness.isReady(for: media.source.url), media)
+        }
+        if lostRetainedImage { restoreBackground(for: nil) }
+        if let verify {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                self?.refreshSourceFrameReadiness(confirmation: verify)
+            }
         }
         if let media = result.1 {
             guard result.0 else {
                 restoreBackground(for: media)
+                let flags = sourceFrameLock.withLock { (sourceFrameReadiness.firstFrameEnqueued, sourceFrameReadiness.isPaused) }
+                extLogAggregated(key: "source-frame-not-ready-\(displayID)", interval: 2,
+                    "  [SourceFrame] layer not ready display=\(displayID) media=\(media.generation) enqueued=\(flags.0) paused=\(flags.1)")
                 return false
             }
-            guard sourceFrameLock.withLock({ sourceFrameReadiness.isCurrentMedia(media) }) else { return false }
+            guard sourceFrameLock.withLock({ sourceFrameReadiness.isCurrentMedia(media) &&
+                revealGate.matches(media, intent.rampGeneration) && revealGate.confirmed }) else { return false }
             // Layer mutations stay on MainActor, outside the state lock.
+            let locked = WallpaperState.shared.isScreenLocked
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            stillFrameLayer.opacity = 0
-            stillFrameLayer.contents = nil
+            if !keepStill {
+                stillFrameLayer.opacity = 0
+                stillFrameLayer.contents = nil
+            }
             clearReplacementCover(for: media.source)
-            // 真实视频帧已就绪：将视频层切为不透明并隐藏底图，
-            // 让 WindowServer 跳过每帧与底层静态图的 Alpha 混合合成。
-            displayLayer.isOpaque = true
-            backgroundFrameLayer.opacity = 0
+            // Keep a real backing image during remote lock-screen composition.
+            // Desktop playback retains its opaque fast path.
+            displayLayer.zPosition = 2
+            displayLayer.isOpaque = !locked
+            backgroundFrameLayer.opacity = locked ? 1 : 0
             CATransaction.commit()
             queue.async { [weak self] in
                 guard let self, self.isRunning,
@@ -421,16 +495,38 @@ final class VideoRenderer: @unchecked Sendable {
         return result.0
     }
 
+    /// Called inside the main-thread handoff transaction. Do not hide a healthy
+    /// video just to recheck it, or start a reader for a paused instance.
+    @MainActor
+    func refreshLockPresentation(initial: Bool) -> String? {
+        guard sourceFrameLock.withLock({
+            guard !sourceFrameReadiness.stopped else { return false }
+            if initial { revealGate.reset() } // policy may be unchanged across lock/unlock
+            return true
+        }) else { return nil }
+        if WallpaperState.shared.isScreenLocked {
+            displayLayer.isOpaque = false
+            if backgroundFrameLayer.contents != nil { backgroundFrameLayer.opacity = 1 }
+        }
+        let confirmed = refreshSourceFrameReadiness()
+        let (ready, paused) = sourceFrameLock.withLock { (sourceFrameReadiness.layerReady, sourceFrameReadiness.isPaused) }
+        let backing = backgroundFrameLayer.contents != nil && backgroundFrameLayer.opacity > 0
+        let fallback = backing && displayLayer.zPosition < backgroundFrameLayer.zPosition
+        return "ready=\(ready) confirmed=\(confirmed) paused=\(paused) backing=\(backing) fallback=\(fallback)"
+            + " still=\(stillFrameLayer.opacity > 0) cover=\(replacementCoverLayer.opacity > 0)"
+    }
+
     /// The opaque fast path is valid only while video is actually displayable.
     /// Keep any still / replacement cover intact until we have fresh evidence.
     @MainActor
     private func restoreBackground(for media: VideoSourceFrameReadiness.MediaToken?) {
         guard sourceFrameLock.withLock({
             !sourceFrameReadiness.stopped && sourceFrameReadiness.media == media && !sourceFrameReadiness.layerReady
-        }), displayLayer.isOpaque || (backgroundFrameLayer.contents != nil && backgroundFrameLayer.opacity == 0) else { return }
+        }), displayLayer.zPosition != 0 || displayLayer.isOpaque || backgroundFrameLayer.opacity == 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.isOpaque = false
+        displayLayer.zPosition = 0
         if backgroundFrameLayer.contents != nil { backgroundFrameLayer.opacity = 1 }
         CATransaction.commit()
     }
@@ -598,7 +694,8 @@ final class VideoRenderer: @unchecked Sendable {
             guard let self, self.isPaused, let url = self.installedSourceURL,
                   !self.refreshSourceFrameReadiness(for: url) else { return }
             let claimed = self.sourceFrameLock.withLock { () -> VideoSourceFrameReadiness.SourceToken? in
-                guard self.sourceFrameReadiness.installedSource == self.sourceFrameReadiness.requestedSource else { return nil }
+                guard self.sourceFrameReadiness.installedSource == self.sourceFrameReadiness.requestedSource,
+                      !self.sourceFrameReadiness.layerReady else { return nil }
                 return self.sourceFrameReadiness.claimPrime(for: url)
             }
             if let source = claimed {
@@ -890,7 +987,10 @@ final class VideoRenderer: @unchecked Sendable {
         // This flush intentionally retains the already certified same-source
         // displayed image. No new media is enqueued until a destructive rebuild.
         renderer.flush()
-        sourceFrameLock.withLock { sourceFrameReadiness.retainImageForDeepPause() }
+        sourceFrameLock.withLock {
+            revealGate.reset()
+            sourceFrameReadiness.retainImageForDeepPause()
+        }
         recoveryWorkItem?.cancel()
         recoveryWorkItem = nil
         preloadTask?.cancel()
@@ -1468,17 +1568,14 @@ final class VideoRenderer: @unchecked Sendable {
                 if current { self.backgroundImageTask = nil }
                 self.imageTaskLock.unlock()
                 guard current else { return }
-                let readiness = self.sourceFrameLock.withLock {
-                    (installed: self.sourceFrameReadiness.isInstalled(source),
-                     ready: self.sourceFrameReadiness.isReady(for: source.url))
-                }
-                guard readiness.installed else { return }
+                guard self.sourceFrameLock.withLock({ self.sourceFrameReadiness.isInstalled(source) }) else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 self.backgroundFrameLayer.contents = cgImage
-                // 若真实视频层已就绪并处于不透明直通态，仅更新底图内容不重新拉高 opacity，
-                // 避免在播放中重新触发 WindowServer Alpha 混合。
-                if !readiness.ready {
+                if !self.displayLayer.isOpaque {
                     self.backgroundFrameLayer.opacity = 1
                 }
+                CATransaction.commit()
                 extLog("  [Renderer] 底图封面已渲染: \(sourceAsset.url.lastPathComponent)")
             }
         }
@@ -1582,11 +1679,12 @@ final class VideoRenderer: @unchecked Sendable {
     // MARK: - Still Frame（静帧）
 
     private func generateStillFrameOnQueue() {
-        guard isRunning, let source = sourceFrameLock.withLock({ () -> VideoSourceFrameReadiness.SourceToken? in
-            guard let source = sourceFrameReadiness.installedSource,
-                  sourceFrameReadiness.isInstalled(source), sourceFrameReadiness.isPaused else { return nil }
-            return source
+        guard isRunning, let (media, pause) = sourceFrameLock.withLock({ () -> (VideoSourceFrameReadiness.MediaToken, UInt64)? in
+            guard let media = sourceFrameReadiness.media,
+                  sourceFrameReadiness.isCurrentMedia(media), sourceFrameReadiness.isPaused else { return nil }
+            return (media, intent.rampGeneration)
         }) else { return }
+        let source = media.source
         let captureTime = CMTimebaseGetTime(timebase)
         let currentAsset = AVURLAsset(url: asset.url)
         imageTaskLock.lock()
@@ -1633,10 +1731,16 @@ final class VideoRenderer: @unchecked Sendable {
                 if current { self.stillImageTask = nil }
                 self.imageTaskLock.unlock()
                 guard current else { return }
-                let shouldShow = self.sourceFrameLock.withLock { self.sourceFrameReadiness.showStill(from: source) }
+                let shouldShow = self.sourceFrameLock.withLock {
+                    self.intent.rampGeneration == pause && self.sourceFrameReadiness.isCurrentMedia(media)
+                        && self.sourceFrameReadiness.showStill(from: source)
+                }
                 guard shouldShow else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 self.stillFrameLayer.contents = cgImage
                 self.stillFrameLayer.opacity = 1
+                CATransaction.commit()
             }
         }
         imageTaskLock.lock()
