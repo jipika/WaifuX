@@ -320,7 +320,7 @@ final class VideoWallpaperManager: ObservableObject {
     private var nativePausedScreenIDs = Set<String>()
     private var nativePausedScreenFingerprints = Set<String>()
 
-    // MARK: - 唤醒后播放推进校验
+    // MARK: - 唤醒及桌面切换后的播放推进校验
     //
     // 唤醒重建窗口 ≠ 画面恢复推进：AVPlayer 在系统休眠后常见 rate=1 但
     // currentTime 不再前进（解码器/音频会话被系统压制）。此时 Release 日志里
@@ -333,8 +333,8 @@ final class VideoWallpaperManager: ObservableObject {
     private static let wakePlaybackMinimumAdvance: Double = 0.02
     private var wakePlaybackWatchdogTask: Task<Void, Never>?
     private var wakePlaybackWatchdogGeneration: UInt64 = 0
-    /// 本轮唤醒周期内已尝试过管线重建的屏；同一视频只重建一次，防死循环。
-    private var wakePlaybackRecoveredScreenIDs = Set<String>()
+    /// 应用切换也会触发校验，不能让切换焦点或重建时的 rate 通知反复拆窗。
+    private var stallRebuildCooldownUntil: [String: TimeInterval] = [:]
     /// 唤醒后锁屏标记残留的对账任务（合盖唤醒常丢失 screenIsUnlocked 通知）。
     private var staleScreenLockReconcileTask: Task<Void, Never>?
     @Published private(set) var volume: Double = 1.0
@@ -1675,6 +1675,24 @@ final class VideoWallpaperManager: ObservableObject {
             name: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handlePlaybackEnvironmentChange),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleVideoWindowVisibility(_:)),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleNativeRateChange(_:)),
+            name: AVPlayer.rateDidChangeNotification,
+            object: nil
+        )
 
         // macOS 26+：监听 WallpaperExtension 锁屏镜像实例状态变化
         if #available(macOS 26.0, *) {
@@ -1682,9 +1700,38 @@ final class VideoWallpaperManager: ObservableObject {
         }
     }
 
+    @objc nonisolated private func handlePlaybackEnvironmentChange() {
+        DispatchQueue.main.async { [weak self] in
+            self?.scheduleWakePlaybackWatchdog(reason: "appActivated", coalesce: true)
+        }
+    }
+
+    @objc nonisolated private func handleVideoWindowVisibility(_ notification: Notification) {
+        // 最小化最后一个窗口时，前台应用可能不变。仅检查重新露出的已交付视频窗。
+        guard let window = notification.object as? WallpaperVideoWindow else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, window.occlusionState.contains(.visible),
+                  self.presentedVideoScreenIDs.contains(where: { self.windows[$0] === window }) else { return }
+            self.scheduleWakePlaybackWatchdog(reason: "desktopVisible", coalesce: true)
+        }
+    }
+
+    @objc nonisolated private func handleNativeRateChange(_ notification: Notification) {
+        guard let player = notification.object as? AVQueuePlayer else { return }
+        // 通知可能来自 AVFoundation 工作线程。等本轮暂停/换片记账完成再判定。
+        DispatchQueue.main.async { [weak self, weak player] in
+            guard let self, let player, player.rate == 0,
+                  self.players.contains(where: { id, current in
+                      current === player && self.canCheckPlayback(screenID: id, player: player)
+                  }) else { return }
+            self.scheduleWakePlaybackWatchdog(reason: "unexpectedZeroRate", coalesce: true)
+        }
+    }
+
     @objc private func handleActiveSpaceChanged() {
         guard !isTerminating, !isScreenLocked, isVideoWallpaperActive else { return }
         reassertVideoWindowsOnCurrentSpace()
+        scheduleWakePlaybackWatchdog(reason: "spaceChanged", coalesce: true)
         pendingSpaceReassertWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             self?.reassertVideoWindowsOnCurrentSpace()
@@ -4224,6 +4271,9 @@ final class VideoWallpaperManager: ObservableObject {
         // 同 pauseWallpaper：单屏恢复清 nativePausedScreenIDs 不发通知，这里补上。
         objectWillChange.send()
         persistState()
+        if persistAsUserRequest {
+            scheduleWakePlaybackWatchdog(reason: "manualResume")
+        }
     }
 
     private func scheduleDeferredResume(
@@ -5403,6 +5453,7 @@ final class VideoWallpaperManager: ObservableObject {
             guard let self = self else { return }
             print("[VideoWallpaperManager] Screen locked, pausing wallpaper")
             self.isScreenLocked = true
+            self.wakePlaybackWatchdogTask?.cancel()
             self.staleScreenLockReconcileTask?.cancel()
             self.pendingWakeRebuildWorkItem?.cancel()
             if self.externalRenderingActive {
@@ -5705,6 +5756,7 @@ final class VideoWallpaperManager: ObservableObject {
     func prepareForAppTermination() {
         guard BackgroundRuntimeRole.isHelper else { return }
         isTerminating = true
+        wakePlaybackWatchdogTask?.cancel()
         capturePlaybackPositions()
         invalidateResumePositionTimer()
         cancelSavedPlaybackPositionRestore()
@@ -8156,15 +8208,42 @@ final class VideoWallpaperManager: ObservableObject {
         return true
     }
 
-    /// 唤醒重建成功不等于画面恢复推进。延迟 2.5s 后对「应当正在播放」的屏
-    /// 采样一次 `currentTime`，0.8s 内推进不足半帧即判定停滞并重建一次管线。
-    private func scheduleWakePlaybackWatchdog(reason: String) {
+    /// 不用 isPaused(on:) 判定播放意图：它也会把 AVFoundation 自行降到 0 的速率算作暂停。
+    private func canCheckPlayback(screenID: String, player: AVQueuePlayer) -> Bool {
+        // 换壁纸期间旧窗口可能仍留在桌面。采样前后都要只读复核目标，不能触发屏幕重关联。
+        guard hasActiveVideoWallpaper, !externalRenderingActive, !isTerminating, !systemSleeping, !screensSleeping,
+              !isRebuilding, !userRequestedPause, shouldPlayNativeVideo(for: screenID),
+              players[screenID] === player, presentedVideoScreenIDs.contains(screenID),
+              !pendingCrossTypeVideoScreenIDs.contains(screenID), playerItemObserverTokens[screenID] == nil,
+              pendingGlobalTransitionPlayer == nil, globalTransitionResourceCleanup == nil,
+              let screen = NSScreen.screens.first(where: { $0.wallpaperScreenIdentifier == screenID }),
+              isVideoWallpaperTarget(screen),
+              let view = windows[screenID]?.contentView as? WallpaperVideoContainerView,
+              !view.hasPreparedPlayerTransitionInFlight, view.playerLayer.player === player else { return false }
+        if let fingerprint = windowFingerprintByScreenID[screenID],
+           nativePausedScreenFingerprints.contains(fingerprint) { return false }
+        // 播完即换会主动停在首帧等待调度器，不能从另一块共享屏抢先续播。
+        return VideoPlaybackResumePolicy.isPlaybackActive(
+            onEndModeScreens: onEndModeScreens, screenIDs: screenIDsReferencingPlayer(player)
+        )
+    }
+
+    /// 合并连续的前台/速率变化，不让频繁切应用把在途校验一直推迟。
+    private func scheduleWakePlaybackWatchdog(reason: String, coalesce: Bool = false) {
         guard !externalRenderingActive, hasActiveVideoWallpaper, !isTerminating else { return }
+        if coalesce {
+            guard !players.isEmpty, !systemSleeping, !screensSleeping, !isPaused, !userRequestedPause else { return }
+            if let task = wakePlaybackWatchdogTask, !task.isCancelled { return }
+        }
         wakePlaybackWatchdogGeneration &+= 1
         let generation = wakePlaybackWatchdogGeneration
-        wakePlaybackRecoveredScreenIDs.removeAll()
         wakePlaybackWatchdogTask?.cancel()
         wakePlaybackWatchdogTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.wakePlaybackWatchdogGeneration == generation {
+                    self?.wakePlaybackWatchdogTask = nil
+                }
+            }
             try? await Task.sleep(
                 nanoseconds: UInt64(Self.wakePlaybackWatchdogDelay * 1_000_000_000)
             )
@@ -8175,26 +8254,46 @@ final class VideoWallpaperManager: ObservableObject {
     }
 
     private func runWakePlaybackWatchdog(reason: String, generation: UInt64) async {
-        guard !externalRenderingActive, !isTerminating, hasActiveVideoWallpaper else { return }
+        guard !externalRenderingActive, !isTerminating, hasActiveVideoWallpaper,
+              !systemSleeping, !screensSleeping else { return }
+        // 解锁可能晚于唤醒后的三轮对账。前台切换只触发复核，不能替代会话的解锁证据。
+        if isScreenLocked, !userRequestedPause, !isPaused,
+           (reason == "appActivated" || reason == "desktopVisible" || reason == "manualResume"),
+           LockScreenWallpaperService.hasAwakeDisplay {
+            clearStaleScreenLockIfSessionUnlocked(source: reason)
+        }
         guard !isScreenLocked else {
             AppLogger.debug(.wallpaper, "唤醒播放校验跳过：仍处于锁屏", metadata: ["reason": reason])
             return
         }
         // 自动暂停残留只诊断不硬清：真正的恢复由 AutoPause 的 reevaluate 决定，
         // 直接改 isPaused 会误放行本该暂停的屏。
-        if isPaused, !userRequestedPause {
+        if isPaused, !userRequestedPause,
+           reason == "screenUnlocked" || reason == "screensWake" || reason == "systemWake" {
             AppLogger.error(.wallpaper, "唤醒后发现全局暂停闸门残留", metadata: [
                 "reason": reason
             ])
             DynamicWallpaperAutoPauseManager.shared.reevaluateCurrentState()
         }
 
-        var candidates: [(screenID: String, player: AVQueuePlayer, seconds: Double)] = []
-        for screen in screensForVideoWallpaperTargets() {
-            let screenID = screen.wallpaperScreenIdentifier
-            guard let player = players[screenID], windows[screenID] != nil else { continue }
-            guard shouldPlayNativeVideo(for: screenID), player.rate > 0 else { continue }
-            candidates.append((screenID, player, player.currentTime().seconds))
+        var candidates: [(screenID: String, player: AVQueuePlayer, item: AVPlayerItem, seconds: Double, retried: Bool)] = []
+        var sampled = Set<ObjectIdentifier>()
+        for (screenID, player) in players {
+            guard canCheckPlayback(screenID: screenID, player: player),
+                  let item = player.currentItem, sampled.insert(ObjectIdentifier(player)).inserted else { continue }
+            let unexpectedPause = player.rate == 0
+            if unexpectedPause {
+                // 内置盘为首帧关闭了防卡顿等待。缓冲耗尽时 AVPlayer 会转为 .paused，
+                // 不会自行恢复。仅在异常停播后启用等待，并按该视频原速续播。
+                AppLogger.error(.wallpaper, "原生视频意外停播，按原速恢复", metadata: [
+                    "reason": reason, "screenID": screenID, "itemStatus": item.status.rawValue,
+                    "timeControlStatus": player.timeControlStatus.rawValue, "bufferEmpty": item.isPlaybackBufferEmpty
+                ])
+                player.automaticallyWaitsToMinimizeStalling = true
+                playWallpaperPlayer(player, screenID: screenID)
+                objectWillChange.send()
+            }
+            candidates.append((screenID, player, item, player.currentTime().seconds, unexpectedPause))
         }
         guard !candidates.isEmpty else { return }
 
@@ -8209,15 +8308,34 @@ final class VideoWallpaperManager: ObservableObject {
 
         var stalledScreenIDs: [String] = []
         var timeline: [String] = []
+        var stoppedDuringSample = false
+        defer {
+            if stoppedDuringSample, wakePlaybackWatchdogGeneration == generation, !Task.isCancelled {
+                scheduleWakePlaybackWatchdog(reason: "unexpectedZeroRate")
+            }
+        }
         for candidate in candidates {
-            // 采样窗口内可能发生重建/换片；引用变了就跳过，避免误判。
-            guard players[candidate.screenID] === candidate.player else { continue }
-            guard shouldPlayNativeVideo(for: candidate.screenID),
-                  candidate.player.rate > 0 else { continue }
+            guard canCheckPlayback(screenID: candidate.screenID, player: candidate.player) else { continue }
+            // 采样期间刚降速的通知已被合并，补一次校验，先尝试续播而不是拆窗。
+            if !candidate.retried, candidate.player.rate == 0 {
+                stoppedDuringSample = true
+                continue
+            }
+            // Looper 正常绕回也会换 item；缓冲等待不是解码器卡死。
+            guard candidate.player.currentItem === candidate.item,
+                  candidate.player.timeControlStatus != .waitingToPlayAtSpecifiedRate else { continue }
             let after = candidate.player.currentTime().seconds
-            let advanced = candidate.seconds.isFinite && after.isFinite
-                && (after - candidate.seconds) >= Self.wakePlaybackMinimumAdvance
-            if !advanced {
+            guard candidate.seconds.isFinite, after.isFinite, after >= candidate.seconds else { continue }
+            let advanced = (after - candidate.seconds) >= Self.wakePlaybackMinimumAdvance
+            if advanced {
+                // 唤醒/解锁交接遗留的封面只能在真实画面可用后撤走。
+                for owner in screenIDsReferencingPlayer(candidate.player) {
+                    guard let view = windows[owner]?.contentView as? WallpaperVideoContainerView,
+                          view.isShowingPoster, view.playerLayer.isReadyForDisplay,
+                          canCheckPlayback(screenID: owner, player: candidate.player) else { continue }
+                    hidePosterImage(for: owner)
+                }
+            } else if windows[candidate.screenID]?.occlusionState.contains(.visible) == true {
                 stalledScreenIDs.append(candidate.screenID)
                 timeline.append(
                     "\(candidate.screenID):\(String(format: "%.2f", candidate.seconds))→\(String(format: "%.2f", after))"
@@ -8226,7 +8344,7 @@ final class VideoWallpaperManager: ObservableObject {
         }
         guard !stalledScreenIDs.isEmpty else { return }
 
-        AppLogger.error(.wallpaper, "唤醒后视频时间轴未推进", metadata: [
+        AppLogger.error(.wallpaper, "原生视频时间轴未推进", metadata: [
             "reason": reason,
             "screens": stalledScreenIDs.sorted().joined(separator: ","),
             "timeline": timeline.joined(separator: " "),
@@ -8242,8 +8360,10 @@ final class VideoWallpaperManager: ObservableObject {
     /// 拆掉停滞屏的窗口并重建解码管线。共享解码管线时绝不为了单屏重建拆整条
     /// 管线（会让引用同一 player 的其它屏一起黑屏），只记日志留给下次设置壁纸。
     private func rebuildStalledVideoPipeline(screenID: String, reason: String) {
-        guard !wakePlaybackRecoveredScreenIDs.contains(screenID) else { return }
-        guard windows[screenID] != nil, let player = players[screenID] else { return }
+        guard let player = players[screenID], canCheckPlayback(screenID: screenID, player: player) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        stallRebuildCooldownUntil = stallRebuildCooldownUntil.filter { $0.value > now }
+        guard stallRebuildCooldownUntil[screenID] == nil else { return }
         let ownerCount = screenIDsReferencingPlayer(player).count
         guard ownerCount <= 1 else {
             AppLogger.error(.wallpaper, "唤醒停滞屏使用共享解码管线，跳过重建", metadata: [
@@ -8253,8 +8373,8 @@ final class VideoWallpaperManager: ObservableObject {
             ])
             return
         }
-        wakePlaybackRecoveredScreenIDs.insert(screenID)
-        AppLogger.error(.wallpaper, "重建唤醒停滞屏的解码管线", metadata: [
+        stallRebuildCooldownUntil[screenID] = now + 30
+        AppLogger.error(.wallpaper, "重建停滞屏的解码管线", metadata: [
             "screenID": screenID,
             "reason": reason
         ])
@@ -8270,7 +8390,8 @@ final class VideoWallpaperManager: ObservableObject {
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     guard !Task.isCancelled else { return }
                 }
-                guard self.hasActiveVideoWallpaper, self.windows[screenID] == nil else { return }
+                guard !self.isTerminating, !self.externalRenderingActive,
+                      self.hasActiveVideoWallpaper, self.windows[screenID] == nil else { return }
                 guard let screen = NSScreen.screens.first(where: {
                     $0.wallpaperScreenIdentifier == screenID
                 }) else {
@@ -8280,6 +8401,7 @@ final class VideoWallpaperManager: ObservableObject {
                     ])
                     return
                 }
+                guard self.isVideoWallpaperTarget(screen) else { return }
                 do {
                     try self.rebuildWindows(targetScreen: screen)
                 } catch {
@@ -10001,15 +10123,13 @@ final class VideoWallpaperManager: ObservableObject {
     /// 全局重建时只返回应显示 MP4 的 `NSScreen`（与 `videoTargetScreenIDs` 对齐）
     private func screensForVideoWallpaperTargets() -> [NSScreen] {
         relinkDisplayStateForCurrentScreens()
+        return NSScreen.screens.filter { isVideoWallpaperTarget($0) }
+    }
 
-        if videoTargetScreenIDs.isEmpty && videoTargetScreenFingerprints.isEmpty {
-            return NSScreen.screens
-        }
-        let matched = NSScreen.screens.filter { screen in
-            videoTargetScreenIDs.contains(screen.wallpaperScreenIdentifier) ||
-            videoTargetScreenFingerprints.contains(screen.wallpaperScreenFingerprint)
-        }
-        return matched
+    private func isVideoWallpaperTarget(_ screen: NSScreen) -> Bool {
+        (videoTargetScreenIDs.isEmpty && videoTargetScreenFingerprints.isEmpty)
+            || videoTargetScreenIDs.contains(screen.wallpaperScreenIdentifier)
+            || videoTargetScreenFingerprints.contains(screen.wallpaperScreenFingerprint)
     }
 
     private struct ExistingVideoWindowEntry {
@@ -10687,6 +10807,8 @@ final class VideoWallpaperManager: ObservableObject {
 
         let queuePlayer = AVQueuePlayer()
         queuePlayer.actionAtItemEnd = .none
+        // Helper 的桌面视频不跟随前台应用切换暂停，显式暂停仍由管理器控制。
+        queuePlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         let screenVolume = volume(for: screen)
         // 先设置播放器级音量；此时队列通常为空，所以还需要单独处理模板 item。
         applyPlayerAudioPolicy(queuePlayer, muted: muted, volume: screenVolume)
